@@ -22,6 +22,7 @@ import com.google.cloud.gcs.analyticscore.client.AnalyticsCacheManager;
 import com.google.cloud.gcs.analyticscore.client.GcsFileInfo;
 import com.google.cloud.gcs.analyticscore.client.GcsItemId;
 import com.google.cloud.gcs.analyticscore.client.GcsItemInfo;
+import com.google.cloud.gcs.analyticscore.client.GcsObjectRange;
 import com.google.cloud.gcs.analyticscore.client.GcsReadOptions;
 import com.google.cloud.gcs.analyticscore.client.VectoredSeekableByteChannel;
 import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants.Metric;
@@ -31,10 +32,17 @@ import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntFunction;
 import javax.annotation.Nullable;
 
-/** A {@link FormatOptimizer} that caches and serves GCS object footers (e.g., for Parquet). */
+/**
+ * A {@link FormatOptimizer} that caches and serves GCS object footers (e.g., for Parquet).
+ *
+ * <p>Instances are bound to a single stream and are not thread-safe.
+ */
 public class GcsFooterOptimizer implements FormatOptimizer {
 
   private static final int LARGE_FILE_SIZE_THRESHOLD = 1024 * 1024 * 1024; // 1 GB
@@ -50,6 +58,7 @@ public class GcsFooterOptimizer implements FormatOptimizer {
   private GcsItemId gcsItemId;
   private long fileSize = -1;
   private long prefetchSize = -1;
+  // Stream-local footer view (single-threaded per stream; shared reads use read-only duplicates).
   private ByteBuffer localFooterBuffer;
   private long localBufferStartPosition = -1;
   private boolean speculativeReadAttempted = false;
@@ -132,6 +141,136 @@ public class GcsFooterOptimizer implements FormatOptimizer {
   private void adoptFooterBuffer(ByteBuffer footer) {
     localFooterBuffer = footer;
     localBufferStartPosition = fileSize - footer.limit();
+  }
+
+  /**
+   * Serves ranges that fall entirely inside the already-cached footer window from memory. Never
+   * triggers a footer load: if neither this stream nor the shared cache holds the footer yet, all
+   * ranges are returned untouched so the delegate fetches them.
+   */
+  @Override
+  public List<GcsObjectRange> readVectored(
+      List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate) throws IOException {
+    return readVectored(ranges, allocate, /* source= */ null);
+  }
+
+  @Override
+  public List<GcsObjectRange> readVectored(
+      List<GcsObjectRange> ranges,
+      IntFunction<ByteBuffer> allocate,
+      @Nullable VectoredSeekableByteChannel source)
+      throws IOException {
+    if (fileSize == -1 && source != null) {
+      resolveFileSizeFromItemInfo(source);
+    }
+    if (fileSize <= 0 || prefetchSize <= 0) {
+      return ranges;
+    }
+    adoptPendingSpeculativeBuffer();
+    if (!anyInFooterWindow(ranges)) {
+      return ranges;
+    }
+    boolean servedFromLocalBuffer = localFooterBuffer != null;
+    if (!servedFromLocalBuffer && !adoptCachedFooterIfPresent()) {
+      return ranges;
+    }
+
+    ImmutableList.Builder<GcsObjectRange> remainingRanges =
+        ImmutableList.builderWithExpectedSize(ranges.size());
+    int attempted = 0;
+    long hits = 0;
+    for (GcsObjectRange range : ranges) {
+      if (!bufferCovers(range)) {
+        remainingRanges.add(range);
+        continue;
+      }
+      attempted++;
+      if (completeFromBuffer(range, allocate)) {
+        hits++;
+      }
+    }
+    if (hits > 0) {
+      telemetry.recordMetric(
+          servedFromLocalBuffer ? Metric.FOOTER_PREFETCH_HIT : Metric.FOOTER_CACHE_HIT,
+          hits,
+          Collections.emptyMap());
+    }
+    // Rebuild only if a future was settled here, so a settled range never reaches the delegate.
+    return attempted == 0 ? ranges : remainingRanges.build();
+  }
+
+  private boolean adoptCachedFooterIfPresent() {
+    Optional<ByteBuffer> footer = cacheManager.getFooter(gcsItemId);
+    if (footer.isEmpty() || footer.get().limit() > fileSize) {
+      return false;
+    }
+    adoptFooterBuffer(footer.get());
+    return true;
+  }
+
+  // Plain loop: this runs on every vectored read, most of which are data pages.
+  private boolean anyInFooterWindow(List<GcsObjectRange> ranges) {
+    for (GcsObjectRange range : ranges) {
+      if (isInFooterWindow(range)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Zero-length ranges are left to the delegate so EOF/validation semantics stay in one place.
+  private boolean isInFooterWindow(GcsObjectRange range) {
+    long offset = range.getOffset();
+    int length = range.getLength();
+    return length > 0
+        && offset >= fileSize - prefetchSize
+        && offset <= fileSize
+        && length <= fileSize - offset;
+  }
+
+  private boolean bufferCovers(GcsObjectRange range) {
+    if (localFooterBuffer == null || localBufferStartPosition < 0) {
+      return false;
+    }
+    long offset = range.getOffset();
+    int length = range.getLength();
+    if (length <= 0 || offset < localBufferStartPosition) {
+      return false;
+    }
+    long bufferOffset = offset - localBufferStartPosition;
+    int bufferLimit = localFooterBuffer.limit();
+    return bufferOffset < bufferLimit && length <= bufferLimit - bufferOffset;
+  }
+
+  // Returns true only when completed normally; failures wrap in IOException like GcsReadChannel.
+  private boolean completeFromBuffer(GcsObjectRange range, IntFunction<ByteBuffer> allocate) {
+    try {
+      ByteBuffer dest = allocate.apply(range.getLength());
+      if (dest == null) {
+        throw new IllegalArgumentException(
+            String.format("Buffer allocation returned null for range: %s", range));
+      }
+      if (dest.remaining() < range.getLength()) {
+        throw new IllegalArgumentException(
+            String.format("Allocated buffer is too small for range: %s", range));
+      }
+      int start = dest.position();
+      dest.limit(start + range.getLength());
+      serveFromBuffer(range.getOffset(), dest);
+      dest.position(start);
+      range.getByteBufferFuture().complete(dest);
+      return true;
+    } catch (Throwable t) {
+      range
+          .getByteBufferFuture()
+          .completeExceptionally(
+              new IOException(
+                  String.format("Error while populating range: %s from cached footer", range), t));
+      if (t instanceof Error) {
+        throw (Error) t;
+      }
+      return false;
+    }
   }
 
   private int readWithUnknownFileSize(
