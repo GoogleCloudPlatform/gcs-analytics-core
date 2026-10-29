@@ -54,6 +54,7 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
 
   private volatile GcsItemId gcsItemId;
   private volatile GcsFileInfo gcsFileInfo;
+  private volatile GcsReadOptions positionalReadOptions;
 
   public static GoogleCloudStorageInputStream create(
       GcsFileSystem gcsFileSystem, GcsFileInfo gcsFileInfo) throws IOException {
@@ -203,11 +204,7 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
   @Override
   public int read(@Nonnull byte[] buffer, int offset, int length) throws IOException {
     checkNotClosed("Cannot read: already closed");
-    checkNotNull(buffer, "buffer must not be null");
-
-    if (offset < 0 || length < 0 || length > buffer.length - offset) {
-      throw new IndexOutOfBoundsException();
-    }
+    validateBufferRange(buffer, offset, length);
     if (length == 0) {
       return 0;
     }
@@ -237,8 +234,22 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
     }
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Opens a temporary channel configured with {@link FileAccessPattern#RANDOM} for bounded,
+   * one-shot random-access reads.
+   */
   @Override
   public void readFully(long position, byte[] buffer, int offset, int length) throws IOException {
+    checkNotClosed("Cannot read: already closed");
+    validateBufferRange(buffer, offset, length);
+    if (position < 0) {
+      throw new EOFException("position can't be negative: " + position);
+    }
+    if (length == 0) {
+      return;
+    }
     gcsFileSystem
         .getTelemetry()
         .measure(
@@ -247,8 +258,20 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
             COMMON_ATTRIBUTES,
             recorder -> {
               adoptResolvedItemInfo(channel);
-              try (VectoredSeekableByteChannel byteChannel =
-                  openPositionalChannel(gcsFileSystem, gcsItemId, gcsFileInfo)) {
+              GcsFileInfo fileInfo = gcsFileInfo;
+              if (fileInfo != null) {
+                long fileSize = fileInfo.getItemInfo().getSize();
+                if (fileSize >= 0) {
+                  long available = Math.max(0L, fileSize - position);
+                  if (length > available) {
+                    throw new EOFException(
+                        "Reached the end of stream with "
+                            + (length - available)
+                            + " bytes left to read");
+                  }
+                }
+              }
+              try (VectoredSeekableByteChannel byteChannel = openPositionalChannel()) {
                 byteChannel.position(position);
                 int numberOfBytesRead =
                     Math.max(
@@ -266,8 +289,19 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
             });
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Opens a temporary channel configured with {@link FileAccessPattern#RANDOM} for bounded,
+   * one-shot random-access reads.
+   */
   @Override
   public int readTail(byte[] buffer, int offset, int length) throws IOException {
+    checkNotClosed("Cannot read: already closed");
+    validateBufferRange(buffer, offset, length);
+    if (length == 0) {
+      return 0;
+    }
     return gcsFileSystem
         .getTelemetry()
         .measure(
@@ -276,17 +310,27 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
             COMMON_ATTRIBUTES,
             recorder -> {
               long size = size();
-              try (VectoredSeekableByteChannel byteChannel =
-                  openPositionalChannel(gcsFileSystem, gcsItemId, gcsFileInfo)) {
-                long startPosition = Math.max(0, size - length);
-                byteChannel.position(startPosition);
-                int bytesRead = readUntilFull(byteChannel, ByteBuffer.wrap(buffer, offset, length));
+              if (size <= 0) {
+                return -1;
+              }
+              int bytesToRead = (int) Math.min(length, size);
+              try (VectoredSeekableByteChannel byteChannel = openPositionalChannel()) {
+                byteChannel.position(size - bytesToRead);
+                int bytesRead =
+                    readUntilFull(byteChannel, ByteBuffer.wrap(buffer, offset, bytesToRead));
                 if (bytesRead > 0) {
                   recorder.record(Metric.READ_BYTES, bytesRead, Collections.emptyMap());
                 }
                 return bytesRead;
               }
             });
+  }
+
+  private static void validateBufferRange(byte[] buffer, int offset, int length) {
+    checkNotNull(buffer, "buffer must not be null");
+    if (offset < 0 || length < 0 || length > buffer.length - offset) {
+      throw new IndexOutOfBoundsException();
+    }
   }
 
   @Override
@@ -325,17 +369,26 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
     return openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, prefetchOptimizer);
   }
 
+  private GcsReadOptions getPositionalReadOptions() {
+    GcsReadOptions options = positionalReadOptions;
+    if (options == null) {
+      options =
+          gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions().toBuilder()
+              .setFileAccessPattern(FileAccessPattern.RANDOM)
+              .build();
+      positionalReadOptions = options;
+    }
+    return options;
+  }
+
   /**
    * Opens a short-lived channel for {@link #readFully} and {@link #readTail} without predictive
    * prefetching, because closing the channel immediately cancels prefetches and would record a
    * single dictionary-page read as a dictionary filter in schema history.
    */
-  private static VectoredSeekableByteChannel openPositionalChannel(
-      GcsFileSystem gcsFileSystem, GcsItemId gcsItemId, GcsFileInfo gcsFileInfo)
-      throws IOException {
-    GcsReadOptions readOptions =
-        gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions();
-    return openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, Optional.empty());
+  private VectoredSeekableByteChannel openPositionalChannel() throws IOException {
+    return openReadChannel(
+        gcsFileSystem, gcsItemId, gcsFileInfo, getPositionalReadOptions(), Optional.empty());
   }
 
   private static VectoredSeekableByteChannel openReadChannel(
