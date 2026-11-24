@@ -22,6 +22,7 @@ import java.io.InterruptedIOException;
 import java.net.URI;
 import java.nio.channels.WritableByteChannel;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.List;
 
@@ -298,5 +299,78 @@ public interface GcsFileSystem extends AutoCloseable {
    */
   default void mkdirs(GcsItemId itemId) throws IOException {
     throw new UnsupportedOperationException("mkdirs is not supported by " + getClass().getName());
+  }
+
+  /**
+   * Deletes the object, directory, or bucket at the specified {@code gs://} URI.
+   *
+   * <p>Semantics follow {@link #delete(GcsItemId, boolean)}. {@code path} is parsed as in {@link
+   * #getFileInfo(URI)}.
+   *
+   * <p>The default implementation parses {@code path} and calls {@link #delete(GcsItemId,
+   * boolean)}.
+   *
+   * @param path the {@code gs://} URI of the object, directory, or bucket to delete
+   * @param recursive if {@code true} and {@code path} is a directory or bucket, recursively deletes
+   *     all contained items
+   * @throws NullPointerException if {@code path} is {@code null}
+   * @throws IllegalArgumentException if {@code path} is the GCS root or not a valid {@code gs://}
+   *     URI
+   * @throws FileNotFoundException if nothing exists at {@code path}
+   * @throws DirectoryNotEmptyException if {@code recursive} is {@code false} and the target
+   *     directory or bucket is not empty
+   * @throws AccessDeniedException if the caller lacks required GCS permissions
+   * @throws InterruptedIOException if the calling thread is interrupted
+   * @throws UnsupportedOperationException if this implementation does not support {@link
+   *     #delete(GcsItemId, boolean)}
+   * @throws IOException if an I/O error occurs
+   */
+  default void delete(URI path, boolean recursive) throws IOException {
+    delete(UriUtil.getItemIdFromUri(path), recursive);
+  }
+
+  /**
+   * Deletes the GCS object, directory, or bucket identified by {@code itemId}:
+   *
+   * <ul>
+   *   <li><b>Object</b>: deletes the object with a generation-match precondition from live
+   *       metadata.
+   *   <li><b>Directory</b>: when {@code recursive} is {@code false}, removes the directory if empty
+   *       (clearing any 0-byte legacy placeholder first on HNS). When {@code recursive} is {@code
+   *       true}, flat buckets delete objects first, then nested markers deepest-first, then the
+   *       target marker; HNS buckets use {@link GcsClient#deleteFolderRecursive(GcsItemId)} when
+   *       {@link GcsFileSystemOptions#isHnsRecursiveDeleteEnabled()} is {@code true}, or delete
+   *       client-side when {@code false}.
+   *   <li><b>Bucket</b>: verifies emptiness or deletes all contents, then calls {@link
+   *       GcsClient#deleteBucket(GcsItemId)} only if {@link
+   *       GcsFileSystemOptions#isBucketDeleteEnabled()} is {@code true} (default {@code false}).
+   *   <li><b>Flat parent repair</b>: when {@link
+   *       GcsFileSystemOptions#isAutoRepairImplicitDirectoriesEnabled()} is {@code true} (default),
+   *       performs best-effort creation of a 0-byte placeholder for an implicit parent directory.
+   * </ul>
+   *
+   * <p>HNS semantics apply only when {@link GcsFileSystemOptions#isHnsApiEnabled()} is {@code true}
+   * and bucket metadata lookup succeeds ({@code 401}/{@code 403} falls back to flat). The default
+   * implementation throws {@link UnsupportedOperationException}; {@link GcsFileSystemImpl}
+   * overrides it.
+   *
+   * @param itemId the object, directory, or bucket to delete; any input content generation is
+   *     ignored
+   * @param recursive if {@code true} and {@code itemId} is a directory or bucket, recursively
+   *     deletes all contained items
+   * @throws NullPointerException if {@code itemId} is {@code null}
+   * @throws IllegalArgumentException if {@code itemId} is {@link GcsItemId#ROOT} or has an empty
+   *     bucket name
+   * @throws FileNotFoundException if nothing exists at {@code itemId}
+   * @throws DirectoryNotEmptyException if {@code recursive} is {@code false} and the target
+   *     directory or bucket is not empty
+   * @throws AccessDeniedException if the caller lacks required GCS permissions
+   * @throws InterruptedIOException if the calling thread is interrupted (interrupt status stays
+   *     set)
+   * @throws UnsupportedOperationException if this implementation does not support deleting items
+   * @throws IOException if an I/O error occurs
+   */
+  default void delete(GcsItemId itemId, boolean recursive) throws IOException {
+    throw new UnsupportedOperationException("delete is not supported by " + getClass().getName());
   }
 }

@@ -21,21 +21,31 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.google.api.gax.rpc.UnimplementedException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.InOrder;
 
 class HierarchicalNamespaceStrategyImplTest {
 
@@ -296,7 +306,381 @@ class HierarchicalNamespaceStrategyImplTest {
     verify(mockClient, never()).getFolderInfo(any());
   }
 
+  @Test
+  void shouldRepairImplicitParentDirectory_returnsFalse() {
+    assertThat(strategy.shouldRepairImplicitParentDirectory()).isFalse();
+  }
+
+  @Test
+  void deleteDirectory_nonRecursiveEmptyFolder_deletesFolder() throws IOException {
+    GcsItemId folderId = createFolderId(TEST_FOLDER + "/");
+    when(mockClient.listObjectsPage(eq(folderId), any(GcsListOptions.class)))
+        .thenReturn(GcsListPage.<GcsItemInfo>builder().build());
+
+    strategy.deleteDirectory(folderInfo(folderId), /* recursive= */ false);
+
+    verify(mockClient).deleteFolder(folderId);
+    verify(mockClient, never()).deleteObject(any());
+  }
+
+  @ParameterizedTest
+  @MethodSource("nonEmptyHnsDirectoryPages")
+  void deleteDirectory_nonRecursiveNonEmpty_throwsDirectoryNotEmptyException(
+      GcsListPage<GcsItemInfo> page) throws IOException {
+    GcsItemId folderId = createFolderId(TEST_FOLDER + "/");
+    when(mockClient.listObjectsPage(eq(folderId), any(GcsListOptions.class))).thenReturn(page);
+
+    DirectoryNotEmptyException e =
+        assertThrows(
+            DirectoryNotEmptyException.class,
+            () -> strategy.deleteDirectory(folderInfo(folderId), /* recursive= */ false));
+
+    assertThat(e.getFile()).isEqualTo("gs://" + TEST_BUCKET + "/" + TEST_FOLDER + "/");
+    verify(mockClient, never()).deleteObject(any());
+    verify(mockClient, never()).deleteFolder(any());
+  }
+
+  private static Stream<GcsListPage<GcsItemInfo>> nonEmptyHnsDirectoryPages() {
+    GcsItemId folderId = createFolderId(TEST_FOLDER + "/");
+    return Stream.of(
+        GcsListPage.<GcsItemInfo>builder()
+            .setItems(
+                List.of(
+                    GcsItemInfo.builder()
+                        .setItemId(createFolderId(TEST_FOLDER + "/file.txt"))
+                        .setSize(5L)
+                        .build()))
+            .build(),
+        GcsListPage.<GcsItemInfo>builder()
+            .setPrefixes(List.of(createFolderId(TEST_FOLDER + "/child/")))
+            .build(),
+        GcsListPage.<GcsItemInfo>builder()
+            .setPrefixObject(
+                GcsItemInfo.builder()
+                    .setItemId(folderId)
+                    .setSize(42L)
+                    .setItemType(GcsItemInfo.ItemType.PLACEHOLDER_DIRECTORY)
+                    .build())
+            .build(),
+        GcsListPage.<GcsItemInfo>builder()
+            .setPrefixObject(
+                GcsItemInfo.builder()
+                    .setItemId(folderId)
+                    .setSize(-1L)
+                    .setItemType(GcsItemInfo.ItemType.PLACEHOLDER_DIRECTORY)
+                    .build())
+            .build());
+  }
+
+  @Test
+  void deleteDirectory_nonRecursiveZeroByteLegacyPrefixObject_deletesObjectBeforeFolder()
+      throws IOException {
+    GcsItemId folderId = createFolderId(TEST_FOLDER + "/");
+    GcsItemId legacyId = itemIdWithGen(TEST_FOLDER + "/", 77L);
+    when(mockClient.listObjectsPage(eq(folderId), any(GcsListOptions.class)))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder().setPrefixObject(placeholderInfo(legacyId)).build());
+
+    strategy.deleteDirectory(folderInfo(folderId), /* recursive= */ false);
+
+    InOrder order = inOrder(mockClient);
+    order.verify(mockClient).deleteObject(legacyId);
+    order.verify(mockClient).deleteFolder(folderId);
+  }
+
+  @Test
+  void deleteDirectory_nonRecursiveZeroByteLegacyPrefixWithChildOnSecondPage_doesNotDeleteLegacy()
+      throws IOException {
+    GcsItemId folderId = createFolderId(TEST_FOLDER + "/");
+    GcsListOptions page1Options =
+        GcsListOptions.LIST_DIRECTORY_HNS.toBuilder()
+            .setPageSize(2)
+            .setFields(
+                GcsListOptions.ListField.NAME,
+                GcsListOptions.ListField.SIZE,
+                GcsListOptions.ListField.GENERATION)
+            .build();
+    when(mockClient.listObjectsPage(folderId, page1Options))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setPrefixObject(GcsItemInfo.createPlaceholderDirectory(folderId))
+                .setNextPageToken("next")
+                .build());
+    when(mockClient.listObjectsPage(
+            folderId, page1Options.toBuilder().setPageToken("next").build()))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setPrefixes(List.of(createFolderId(TEST_FOLDER + "/sub/")))
+                .build());
+
+    DirectoryNotEmptyException e =
+        assertThrows(
+            DirectoryNotEmptyException.class,
+            () -> strategy.deleteDirectory(folderInfo(folderId), /* recursive= */ false));
+
+    assertThat(e.getFile()).isEqualTo("gs://" + TEST_BUCKET + "/" + TEST_FOLDER + "/");
+    verify(mockClient, never()).deleteObject(any());
+    verify(mockClient, never()).deleteFolder(any());
+  }
+
+  @Test
+  void deleteDirectory_nonRecursiveInterruptedAfterListingOrLegacyDelete_stopsAndPreservesFlag()
+      throws IOException {
+    GcsItemId folderId = createFolderId(TEST_FOLDER + "/");
+    GcsItemInfo legacyPlaceholder = GcsItemInfo.createPlaceholderDirectory(folderId);
+    when(mockClient.listObjectsPage(eq(folderId), any(GcsListOptions.class)))
+        .thenAnswer(
+            inv -> {
+              Thread.currentThread().interrupt();
+              return GcsListPage.<GcsItemInfo>builder().setPrefixObject(legacyPlaceholder).build();
+            });
+
+    assertInterruptedIOException(
+        () -> strategy.deleteDirectory(folderInfo(folderId), /* recursive= */ false));
+    verify(mockClient, never()).deleteObject(any());
+    verify(mockClient, never()).deleteFolder(any());
+
+    when(mockClient.listObjectsPage(eq(folderId), any(GcsListOptions.class)))
+        .thenReturn(GcsListPage.<GcsItemInfo>builder().setPrefixObject(legacyPlaceholder).build());
+    doAnswer(
+            inv -> {
+              Thread.currentThread().interrupt();
+              return null;
+            })
+        .when(mockClient)
+        .deleteObject(folderId);
+
+    assertInterruptedIOException(
+        () -> strategy.deleteDirectory(folderInfo(folderId), /* recursive= */ false));
+    verify(mockClient).deleteObject(folderId);
+    verify(mockClient, never()).deleteFolder(any());
+  }
+
+  @Test
+  void deleteDirectory_recursiveEnabled_usesDeleteFolderRecursive() throws IOException {
+    GcsItemId folderId = createFolderId(TEST_FOLDER + "/");
+
+    strategy.deleteDirectory(folderInfo(folderId), /* recursive= */ true);
+
+    verify(mockClient).deleteFolderRecursive(folderId);
+    verify(mockClient, never()).listObjectsPage(any(), any());
+    verify(mockClient, never()).listFolders(any());
+  }
+
+  @Test
+  void deleteDirectory_recursiveDisabled_deletesObjectsThenFoldersDeepestFirst()
+      throws IOException {
+    GcsItemId rootFolder = createFolderId("root/");
+    GcsItemId subFolder = createFolderId("root/sub/");
+    GcsItemId deepFolder = createFolderId("root/sub/deep/");
+    GcsItemId legacyObject = itemIdWithGen("root/", 10L);
+    GcsItemId fileObject = itemIdWithGen("root/sub/deep/file.txt", 20L);
+    when(mockClient.listObjectsPage(rootFolder, NamespaceStrategy.DELETE_LIST_OPTIONS))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setPrefixObject(placeholderInfo(legacyObject))
+                .setItems(List.of(objectInfo(fileObject)))
+                .build());
+    when(mockClient.listFolders(rootFolder))
+        .thenReturn(List.of(folderInfo(rootFolder), folderInfo(subFolder), folderInfo(deepFolder)));
+    List<String> operations = new ArrayList<>();
+    doAnswer(
+            inv -> {
+              operations.add(
+                  "deleteObject:" + inv.getArgument(0, GcsItemId.class).getObjectName().get());
+              return null;
+            })
+        .when(mockClient)
+        .deleteObject(any());
+    doAnswer(
+            inv -> {
+              operations.add(
+                  "deleteFolder:" + inv.getArgument(0, GcsItemId.class).getObjectName().get());
+              return null;
+            })
+        .when(mockClient)
+        .deleteFolder(any());
+
+    createSyncStrategy(/* recursiveDeleteEnabled= */ false)
+        .deleteDirectory(folderInfo(rootFolder), /* recursive= */ true);
+
+    verify(mockClient, never()).deleteFolderRecursive(any());
+    assertThat(operations)
+        .containsExactly(
+            "deleteObject:root/",
+            "deleteObject:root/sub/deep/file.txt",
+            "deleteFolder:root/sub/deep/",
+            "deleteFolder:root/sub/",
+            "deleteFolder:root/")
+        .inOrder();
+  }
+
+  @ParameterizedTest
+  @MethodSource("recursiveDeleteErrors")
+  void deleteDirectory_recursiveEnabled_propagatesErrorsWithoutFallback(IOException failure)
+      throws IOException {
+    GcsItemId folderId = createFolderId(TEST_FOLDER + "/");
+    doThrow(failure).when(mockClient).deleteFolderRecursive(folderId);
+
+    IOException thrown =
+        assertThrows(
+            IOException.class,
+            () -> strategy.deleteDirectory(folderInfo(folderId), /* recursive= */ true));
+
+    assertThat(thrown).isSameInstanceAs(failure);
+    verify(mockClient, never()).listObjectsPage(any(), any());
+    verify(mockClient, never()).listFolders(any());
+  }
+
+  private static Stream<IOException> recursiveDeleteErrors() {
+    GcsItemId folderId = createFolderId(TEST_FOLDER + "/");
+    return Stream.of(
+        GcsExceptionUtil.translateDeleteFolderRecursiveException(
+            mock(UnimplementedException.class), folderId),
+        new AccessDeniedException("gs://" + TEST_BUCKET + "/" + TEST_FOLDER + "/"),
+        new IOException("Timed out waiting to delete folder recursively"),
+        new InterruptedIOException("interrupted"));
+  }
+
+  @Test
+  void deleteDirectory_recursiveDisabled_runsClientSideDirectly() throws IOException {
+    GcsItemId rootFolder = createFolderId("root/");
+    GcsItemId childFolder = createFolderId("root/child/");
+    when(mockClient.listObjectsPage(rootFolder, NamespaceStrategy.DELETE_LIST_OPTIONS))
+        .thenReturn(GcsListPage.<GcsItemInfo>builder().build());
+    // Omit rootFolder from listFolders to verify includeRootFolder adds it.
+    when(mockClient.listFolders(rootFolder)).thenReturn(List.of(folderInfo(childFolder)));
+
+    createSyncStrategy(/* recursiveDeleteEnabled= */ false)
+        .deleteDirectory(folderInfo(rootFolder), /* recursive= */ true);
+
+    verify(mockClient, never()).deleteFolderRecursive(any());
+    InOrder order = inOrder(mockClient);
+    order.verify(mockClient).deleteFolder(childFolder);
+    order.verify(mockClient).deleteFolder(rootFolder);
+  }
+
+  @Test
+  void deleteDirectory_recursiveClientSidePhase1Failure_skipsPhase2FolderDeletion()
+      throws IOException {
+    GcsItemId rootFolder = createFolderId("root/");
+    GcsItemId childFile = itemIdWithGen("root/child.txt", 11L);
+    when(mockClient.listObjectsPage(rootFolder, NamespaceStrategy.DELETE_LIST_OPTIONS))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder().setItems(List.of(objectInfo(childFile))).build());
+    doThrow(new IOException("object delete failed")).when(mockClient).deleteObject(childFile);
+
+    IOException e =
+        assertThrows(
+            IOException.class,
+            () ->
+                createSyncStrategy(/* recursiveDeleteEnabled= */ false)
+                    .deleteDirectory(folderInfo(rootFolder), /* recursive= */ true));
+
+    assertThat(e).hasMessageThat().isEqualTo("object delete failed");
+    verify(mockClient, never()).listFolders(any());
+    verify(mockClient, never()).deleteFolder(any());
+  }
+
+  @Test
+  void deleteBucketContents_nonRecursive_checksEmptiness() throws IOException {
+    GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    when(mockClient.listObjectsPage(bucketId, GcsListOptions.EMPTINESS_CHECK_HNS))
+        .thenReturn(GcsListPage.<GcsItemInfo>builder().build());
+
+    strategy.deleteBucketContents(bucketId, /* recursive= */ false);
+    verify(mockClient, never()).deleteFolder(any());
+
+    when(mockClient.listObjectsPage(bucketId, GcsListOptions.EMPTINESS_CHECK_HNS))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setPrefixes(List.of(createFolderId("empty-folder/")))
+                .build());
+
+    DirectoryNotEmptyException e =
+        assertThrows(
+            DirectoryNotEmptyException.class,
+            () -> strategy.deleteBucketContents(bucketId, /* recursive= */ false));
+    assertThat(e.getFile()).isEqualTo("gs://" + TEST_BUCKET);
+  }
+
+  @Test
+  void deleteBucketContents_recursive_clearsClientSideNeverCallsDeleteFolderRecursive()
+      throws IOException {
+    GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    GcsItemId fileId = itemIdWithGen("a/b/file.txt", 9L);
+    GcsItemId folderA = createFolderId("a/");
+    GcsItemId folderAB = createFolderId("a/b/");
+    when(mockClient.listObjectsPage(bucketId, NamespaceStrategy.DELETE_LIST_OPTIONS))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder().setItems(List.of(objectInfo(fileId))).build());
+    when(mockClient.listFolders(bucketId))
+        .thenReturn(List.of(folderInfo(folderA), folderInfo(folderAB)));
+
+    createSyncStrategy(/* recursiveDeleteEnabled= */ true)
+        .deleteBucketContents(bucketId, /* recursive= */ true);
+
+    verify(mockClient, never()).deleteFolderRecursive(any());
+    InOrder order = inOrder(mockClient);
+    order.verify(mockClient).deleteObject(fileId);
+    order.verify(mockClient).deleteFolder(folderAB);
+    order.verify(mockClient).deleteFolder(folderA);
+  }
+
+  private HierarchicalNamespaceStrategyImpl createSyncStrategy(boolean recursiveDeleteEnabled) {
+    return new HierarchicalNamespaceStrategyImpl(
+        mockClient,
+        GcsFileSystemOptions.builder()
+            .setHnsRecursiveDeleteEnabled(recursiveDeleteEnabled)
+            .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(0).build())
+            .build());
+  }
+
+  private static GcsItemId itemIdWithGen(String objectName, long gen) {
+    return GcsItemId.builder()
+        .setBucketName(TEST_BUCKET)
+        .setObjectName(objectName)
+        .setContentGeneration(gen)
+        .build();
+  }
+
+  private static GcsItemInfo folderInfo(GcsItemId folderId) {
+    return GcsItemInfo.createFolder(folderId, 0L, 0L, 1L);
+  }
+
+  private static GcsItemInfo objectInfo(GcsItemId itemId) {
+    return GcsItemInfo.builder()
+        .setItemId(itemId)
+        .setSize(5L)
+        .setContentGeneration(itemId.getContentGeneration().orElse(1L))
+        .build();
+  }
+
+  private static GcsItemInfo placeholderInfo(GcsItemId itemId) {
+    return GcsItemInfo.builder()
+        .setItemId(itemId)
+        .setSize(0L)
+        .setContentGeneration(itemId.getContentGeneration().orElse(1L))
+        .setItemType(GcsItemInfo.ItemType.PLACEHOLDER_DIRECTORY)
+        .build();
+  }
+
+  private static void assertInterruptedIOException(
+      org.junit.jupiter.api.function.Executable action) {
+    boolean stillInterrupted;
+    try {
+      assertThrows(InterruptedIOException.class, action);
+    } finally {
+      stillInterrupted = Thread.interrupted();
+    }
+    assertThat(stillInterrupted).isTrue();
+  }
+
   private static GcsItemId createGcsItemId(String objectName) {
     return GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(objectName).build();
+  }
+
+  private static GcsItemId createFolderId(String name) {
+    return createGcsItemId(name);
   }
 }
