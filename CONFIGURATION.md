@@ -125,16 +125,17 @@ These settings control how many times the underlying Cloud Storage client retrie
 
 ### Directory Operations
 
-These settings control how `mkdirs` and `delete` manage directories and buckets.
+These settings control how `mkdirs`, `delete`, and `rename` manage directories and buckets.
 
 | Property | Description | Default Value |
 | :--- | :--- | :--- |
 | `analytics-core.create.items.conflict.check.enable` | Before `mkdirs` creates a directory, checks that no file exists at the target path or any of its parent paths, with one `storage.objects.get` request per path level. The check is best-effort: it isn't atomic with concurrent writes, and it skips paths that the caller can't read. | `true` |
-| `analytics-core.directory.implicit-repair.enable` | When deleting an object or directory on a flat-namespace bucket, performs a best-effort repair to create a 0-byte directory marker for its immediate parent directory if the parent was implicit. Ignored on HNS buckets. | `true` |
+| `analytics-core.directory.implicit-repair.enable` | When deleting or renaming an object or directory on a flat-namespace bucket, performs a best-effort repair to create a 0-byte directory marker for the source's immediate parent directory if the parent was implicit. Ignored on HNS buckets. | `true` |
 | `analytics-core.bucket.delete.enable` | Controls whether `delete` removes the bucket resource itself after verifying emptiness (non-recursive) or clearing contents (recursive). | `false` |
 | `analytics-core.hierarchical.namespace.recursive-delete.enable` | Controls whether recursive directory deletes on HNS buckets use the Storage Control `DeleteFolderRecursive` long-running operation. Set to `false` for synchronous client-side deletion. | `true` |
 | `analytics-core.batch.threads` | Maximum number of threads that send the requests of one batch operation, such as the object deletes of a recursive `delete`. `0` sends them on the calling thread. Must be between `0` and `1024`. | `15` |
 | `analytics-core.max.requests.per.batch` | Maximum number of object deletes sent in one HTTP batch request, so that up to `batch.threads` times this many deletes are in flight. `1` sends every delete in its own request. Applies only when `client.protocol` is `HTTP`; over gRPC each object is deleted with its own request. Must be between `1` and `100`. | `15` |
+| `analytics-core.directory.marker-file-pattern` | Regular expression matching relative filenames (for example, `_SUCCESS`) moved in a second phase after non-marker files during flat-namespace directory renames. Compiled as `^(.+/)?(?:<pattern>)$`. Ignored on HNS buckets. | - |
 
 ### Telemetry and Monitoring
 

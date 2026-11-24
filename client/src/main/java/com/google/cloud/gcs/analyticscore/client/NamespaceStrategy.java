@@ -33,7 +33,6 @@ import java.util.Optional;
  *
  * <ul>
  *   <li>{@code boolean isDirectoryEmpty(GcsItemId id) throws IOException;}
- *   <li>{@code void renameDirectory(GcsItemId src, GcsItemId dst) throws IOException;}
  *   <li>{@code java.util.List<GcsItemInfo> listRecursive(GcsItemId id) throws IOException;}
  * </ul>
  */
@@ -142,9 +141,9 @@ interface NamespaceStrategy {
       throws IOException;
 
   /**
-   * Returns {@code true} if deleting an object or directory under this namespace model and current
-   * {@link GcsFileSystemOptions} should repair an implicit parent directory by creating a 0-byte
-   * placeholder marker.
+   * Returns {@code true} if deleting or renaming an object or directory under this namespace model
+   * and current {@link GcsFileSystemOptions} should repair an implicit source parent directory by
+   * creating a 0-byte placeholder marker.
    */
   boolean shouldRepairImplicitParentDirectory();
 
@@ -173,6 +172,16 @@ interface NamespaceStrategy {
    * @throws IOException if an I/O error occurs
    */
   void deleteBucketContents(GcsItemId bucketId, boolean recursive) throws IOException;
+
+  /**
+   * Renames an existing directory (and all of its contents) to a non-existent destination directory
+   * within the same bucket.
+   *
+   * @param srcDirId the existing source directory identifier
+   * @param dstDirId the target destination directory identifier
+   * @throws IOException if the directory cannot be renamed
+   */
+  void renameDirectory(GcsItemId srcDirId, GcsItemId dstDirId) throws IOException;
 
   /**
    * Throws {@link InterruptedIOException} (preserving the thread's interrupt status) if the current

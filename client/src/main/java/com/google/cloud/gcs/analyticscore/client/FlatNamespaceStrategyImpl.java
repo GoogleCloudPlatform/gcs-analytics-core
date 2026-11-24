@@ -21,17 +21,35 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.NavigableMap;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 import javax.annotation.Nullable;
 
 final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
+
+  private static final GcsListOptions RENAME_LIST_OPTIONS =
+      GcsListOptions.LIST_RECURSIVE.toBuilder()
+          .setFields(
+              GcsListOptions.ListField.NAME,
+              GcsListOptions.ListField.GENERATION,
+              GcsListOptions.ListField.CRC32C,
+              GcsListOptions.ListField.MD5HASH)
+          .build();
+
+  private static final Comparator<MovePair> MOVE_PAIR_COMPARATOR =
+      Comparator.comparing(
+          pair -> pair.srcItemInfo.getItemId().getObjectName().orElse(""),
+          (a, b) ->
+              a.length() == b.length() ? a.compareTo(b) : Integer.compare(a.length(), b.length()));
 
   private final GcsClient gcsClient;
   private final GcsFileSystemOptions fileSystemOptions;
@@ -164,6 +182,76 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
     deleteFlatSubtree(bucketId, /* initialSelfPlaceholder= */ null);
   }
 
+  @Override
+  public void renameDirectory(GcsItemId srcDirId, GcsItemId dstDirId) throws IOException {
+    checkNotNull(srcDirId, "srcDirId must not be null");
+    checkNotNull(dstDirId, "dstDirId must not be null");
+    checkArgument(srcDirId.isGcsObject(), "Expected GCS object srcDirId, got: %s", srcDirId);
+    UriUtil.validateDirectoryItemId(dstDirId);
+    checkArgument(
+        srcDirId.getBucketName().equals(dstDirId.getBucketName()),
+        "Source and destination directories must be in the same bucket: %s, %s",
+        srcDirId,
+        dstDirId);
+
+    GcsItemId normalizedSrcDir = UriUtil.withoutContentGeneration(srcDirId).toDirectoryId();
+    GcsItemId normalizedDstDir = UriUtil.withoutContentGeneration(dstDirId).toDirectoryId();
+    String dstPrefix = normalizedDstDir.getObjectName().get();
+    if (UriUtil.hasDotSegment(dstPrefix)) {
+      throw new IOException(
+          String.format(
+              "Refusing to rename '%s' to '%s': destination contains '.' or '..' path segment",
+              UriUtil.getStringPath(normalizedSrcDir), UriUtil.getStringPath(normalizedDstDir)));
+    }
+
+    GcsItemInfo selfPlaceholder = null;
+    List<GcsItemInfo> listedChildren = new ArrayList<>();
+    GcsListOptions listOptions = RENAME_LIST_OPTIONS;
+    while (true) {
+      if (Thread.currentThread().isInterrupted()) {
+        throw new InterruptedIOException(
+            String.format(
+                "Interrupted while listing directory '%s' for rename",
+                UriUtil.getStringPath(normalizedSrcDir)));
+      }
+      GcsListPage<GcsItemInfo> page = gcsClient.listObjectsPage(normalizedSrcDir, listOptions);
+      if (selfPlaceholder == null && page.getPrefixObject().isPresent()) {
+        selfPlaceholder = page.getPrefixObject().get();
+      }
+      listedChildren.addAll(page.getItems());
+      if (!page.hasNextPage()) {
+        break;
+      }
+      listOptions =
+          RENAME_LIST_OPTIONS.toBuilder()
+              .setPageToken(page.getNextPageToken().orElseThrow())
+              .build();
+    }
+
+    List<MovePair> nonMarkerMoves = new ArrayList<>();
+    List<MovePair> markerMoves = new ArrayList<>();
+    partitionAndValidateMoves(
+        normalizedSrcDir,
+        normalizedDstDir,
+        selfPlaceholder,
+        listedChildren,
+        nonMarkerMoves,
+        markerMoves);
+
+    if (nonMarkerMoves.isEmpty() && markerMoves.isEmpty()) {
+      return;
+    }
+
+    nonMarkerMoves.sort(MOVE_PAIR_COMPARATOR);
+    markerMoves.sort(MOVE_PAIR_COMPARATOR);
+
+    try (BatchExecutor batchExecutor =
+        new BatchExecutor(fileSystemOptions.getGcsClientOptions().getBatchThreads())) {
+      executeMovePhase(batchExecutor, nonMarkerMoves);
+      executeMovePhase(batchExecutor, markerMoves);
+    }
+  }
+
   private boolean isDirectoryEmpty(GcsItemId dirOrBucketId) throws IOException {
     GcsItemId prefixId = dirOrBucketId.isBucket() ? dirOrBucketId : dirOrBucketId.toDirectoryId();
     GcsListOptions listOptions = GcsListOptions.EMPTINESS_CHECK_FLAT;
@@ -235,6 +323,86 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
     if (selfPlaceholder != null) {
       NamespaceStrategy.checkNotInterrupted(prefixId);
       gcsClient.deleteObject(selfPlaceholder);
+    }
+  }
+
+  private void partitionAndValidateMoves(
+      GcsItemId normalizedSrcDir,
+      GcsItemId normalizedDstDir,
+      GcsItemInfo selfPlaceholder,
+      List<GcsItemInfo> listedChildren,
+      List<MovePair> nonMarkerMoves,
+      List<MovePair> markerMoves)
+      throws IOException {
+    String bucketName = normalizedSrcDir.getBucketName();
+    String srcPrefix = normalizedSrcDir.getObjectName().get();
+    String dstPrefix = normalizedDstDir.getObjectName().get();
+    Optional<Pattern> markerFilePattern = fileSystemOptions.getMarkerFilePattern();
+
+    boolean selfPlaceholderAdded = false;
+    if (selfPlaceholder != null) {
+      nonMarkerMoves.add(new MovePair(selfPlaceholder, normalizedDstDir));
+      selfPlaceholderAdded = true;
+    }
+
+    for (GcsItemInfo child : listedChildren) {
+      String srcObjectName = child.getItemId().getObjectName().orElse(null);
+      if (srcObjectName == null || !srcObjectName.startsWith(srcPrefix)) {
+        throw new IOException(
+            String.format(
+                "Refusing to rename '%s': object name '%s' is outside source '%s'",
+                UriUtil.getStringPath(child.getItemId()),
+                srcObjectName,
+                UriUtil.getStringPath(normalizedSrcDir)));
+      }
+      if (srcObjectName.equals(srcPrefix)) {
+        if (!selfPlaceholderAdded) {
+          nonMarkerMoves.add(new MovePair(child, normalizedDstDir));
+          selfPlaceholderAdded = true;
+        }
+        continue;
+      }
+      String relativePath = srcObjectName.substring(srcPrefix.length());
+      UriUtil.validateRelativeChildPath(relativePath, child.getItemId(), normalizedDstDir);
+      GcsItemId dstChildId =
+          GcsItemId.builder()
+              .setBucketName(bucketName)
+              .setObjectName(dstPrefix + relativePath)
+              .build();
+      MovePair movePair = new MovePair(child, dstChildId);
+      if (markerFilePattern.isPresent()
+          && markerFilePattern.get().matcher(relativePath).matches()) {
+        markerMoves.add(movePair);
+      } else {
+        nonMarkerMoves.add(movePair);
+      }
+    }
+  }
+
+  private void executeMovePhase(BatchExecutor batchExecutor, List<MovePair> moves)
+      throws IOException {
+    if (moves.isEmpty()) {
+      return;
+    }
+    for (MovePair pair : moves) {
+      batchExecutor.queue(
+          () -> {
+            GcsFileSystemImpl.moveObjectWithRetryRecovery(
+                gcsClient, pair.srcItemInfo, pair.dstItemId);
+            return null;
+          },
+          null);
+    }
+    batchExecutor.awaitRequestsCompletion();
+  }
+
+  private static final class MovePair {
+    private final GcsItemInfo srcItemInfo;
+    private final GcsItemId dstItemId;
+
+    private MovePair(GcsItemInfo srcItemInfo, GcsItemId dstItemId) {
+      this.srcItemInfo = srcItemInfo;
+      this.dstItemId = dstItemId;
     }
   }
 }

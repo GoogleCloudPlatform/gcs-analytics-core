@@ -146,6 +146,31 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
     deleteHnsSubtreeClientSide(bucketId, /* includeRootFolder= */ false);
   }
 
+  @Override
+  public void renameDirectory(GcsItemId srcDirId, GcsItemId dstDirId) throws IOException {
+    checkNotNull(srcDirId, "srcDirId must not be null");
+    checkNotNull(dstDirId, "dstDirId must not be null");
+    checkArgument(srcDirId.isGcsObject(), "Expected GCS object srcDirId, got: %s", srcDirId);
+    UriUtil.validateDirectoryItemId(dstDirId);
+    String srcObjectName = srcDirId.getObjectName().get();
+    String dstObjectName = dstDirId.getObjectName().get();
+    if (UriUtil.hasDotSegment(srcObjectName)) {
+      throw new IOException(
+          String.format(
+              "Refusing to rename '%s' to '%s': source contains '.' or '..' path segment",
+              UriUtil.getStringPath(srcDirId), UriUtil.getStringPath(dstDirId)));
+    }
+    if (UriUtil.hasDotSegment(dstObjectName)) {
+      throw new IOException(
+          String.format(
+              "Refusing to rename '%s' to '%s': destination contains '.' or '..' path segment",
+              UriUtil.getStringPath(srcDirId), UriUtil.getStringPath(dstDirId)));
+    }
+    gcsClient.renameFolder(
+        UriUtil.withoutContentGeneration(srcDirId).toDirectoryId(),
+        UriUtil.withoutContentGeneration(dstDirId).toDirectoryId());
+  }
+
   private void deleteDirectoryNonRecursive(GcsItemId dirId) throws IOException {
     GcsItemId legacySelfPlaceholder = null;
     GcsListOptions listOptions = HNS_NON_RECURSIVE_CHECK_OPTIONS;

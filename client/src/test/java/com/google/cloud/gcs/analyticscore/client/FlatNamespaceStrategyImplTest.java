@@ -39,6 +39,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
@@ -612,6 +616,255 @@ class FlatNamespaceStrategyImplTest {
       stillInterrupted = Thread.interrupted();
     }
     assertThat(stillInterrupted).isTrue();
+  }
+
+  @Test
+  void renameDirectory_emptyDirWithOnlyPlaceholder_movesPlaceholderInSingleRpc()
+      throws IOException {
+    GcsItemId srcDir = createGcsItemId("src/");
+    when(mockClient.listObjectsPage(srcDir, RENAME_LIST_OPTIONS))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setPrefixObject(createObjectInfo(createGcsItemIdWithGen("src/", 10L)))
+                .build());
+
+    strategy.renameDirectory(srcDir, createGcsItemId("dst/"));
+
+    verify(mockClient)
+        .moveObject(createGcsItemIdWithGen("src/", 10L), createGcsItemIdWithGen("dst/", 0L));
+  }
+
+  @Test
+  void renameDirectory_multiPageWithMarkerFiles_movesNonMarkersBeforeMarkersInDeterministicOrder()
+      throws IOException {
+    GcsItemId srcDir = createGcsItemId("src/");
+    when(mockClient.listObjectsPage(srcDir, RENAME_LIST_OPTIONS))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setPrefixObject(createObjectInfo(createGcsItemIdWithGen("src/", 1L)))
+                .setItems(
+                    List.of(
+                        createObjectInfo(createGcsItemIdWithGen("src/sub/data.parquet", 2L)),
+                        createObjectInfo(createGcsItemIdWithGen("src/_SUCCESS", 3L))))
+                .setNextPageToken("page-2")
+                .build());
+    when(mockClient.listObjectsPage(
+            srcDir, RENAME_LIST_OPTIONS.toBuilder().setPageToken("page-2").build()))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(
+                    List.of(
+                        createObjectInfo(createGcsItemIdWithGen("src/a.txt", 4L)),
+                        createObjectInfo(createGcsItemIdWithGen("src/sub/.done", 5L))))
+                .build());
+    List<String> movedOrder = new ArrayList<>();
+    doAnswer(
+            inv -> {
+              movedOrder.add(inv.getArgument(1, GcsItemId.class).getObjectName().get());
+              return null;
+            })
+        .when(mockClient)
+        .moveObject(any(), any());
+
+    createRenameStrategy("_SUCCESS|\\.done", 0).renameDirectory(srcDir, createGcsItemId("dst/"));
+
+    assertThat(movedOrder)
+        .containsExactly(
+            "dst/", "dst/a.txt", "dst/sub/data.parquet", "dst/_SUCCESS", "dst/sub/.done")
+        .inOrder();
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, 4})
+  void renameDirectory_phase1Failure_doesNotMoveMarkerFiles(int batchThreads) throws IOException {
+    GcsItemId srcDir = createGcsItemId("src/");
+    when(mockClient.listObjectsPage(eq(srcDir), any()))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(
+                    List.of(
+                        createObjectInfo(createGcsItemIdWithGen("src/part-0.parquet", 1L)),
+                        createObjectInfo(createGcsItemIdWithGen("src/part-1.parquet", 2L)),
+                        createObjectInfo(createGcsItemIdWithGen("src/_SUCCESS", 3L))))
+                .build());
+    doThrow(new IOException("Phase 1 failure"))
+        .when(mockClient)
+        .moveObject(
+            createGcsItemIdWithGen("src/part-1.parquet", 2L),
+            createGcsItemIdWithGen("dst/part-1.parquet", 0L));
+
+    IOException e =
+        assertThrows(
+            IOException.class,
+            () ->
+                createRenameStrategy("_SUCCESS", batchThreads)
+                    .renameDirectory(srcDir, createGcsItemId("dst/")));
+
+    assertThat(e).hasMessageThat().isEqualTo("Phase 1 failure");
+    verify(mockClient, never())
+        .moveObject(
+            createGcsItemIdWithGen("src/_SUCCESS", 3L), createGcsItemIdWithGen("dst/_SUCCESS", 0L));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"src/sub/../evil.txt", "src/a//b.txt"})
+  void renameDirectory_invalidChildPath_failsBeforeAnyMoveRpc(String badChild) throws IOException {
+    GcsItemId srcDir = createGcsItemId("src/");
+    when(mockClient.listObjectsPage(eq(srcDir), any()))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(
+                    List.of(
+                        createObjectInfo(createGcsItemIdWithGen("src/valid.txt", 1L)),
+                        createObjectInfo(createGcsItemIdWithGen(badChild, 2L))))
+                .build());
+
+    IOException e =
+        assertThrows(
+            IOException.class, () -> strategy.renameDirectory(srcDir, createGcsItemId("dst/")));
+
+    assertThat(e).hasMessageThat().contains("invalid relative path");
+    verify(mockClient, never()).moveObject(any(), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"/", "/dst/", "a//", "a//b/"})
+  void renameDirectory_malformedDestinationSlashes_throwsIllegalArgumentException(
+      String invalidDst) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId("src/"), createGcsItemId(invalidDst)));
+    verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  void renameDirectory_interruptedWhileListing_throwsInterruptedIOExceptionBeforeAnyMove() {
+    Thread.currentThread().interrupt();
+    assertInterruptedIOException(
+        () -> strategy.renameDirectory(createGcsItemId("src/"), createGcsItemId("dst/")));
+    verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  void renameDirectory_multiThreadedBatchExecutor_completesPhase1BeforePhase2() throws IOException {
+    GcsItemId srcDir = createGcsItemId("src/");
+    when(mockClient.listObjectsPage(eq(srcDir), any()))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(
+                    List.of(
+                        createObjectInfo(createGcsItemIdWithGen("src/part-0.parquet", 1L)),
+                        createObjectInfo(createGcsItemIdWithGen("src/part-1.parquet", 2L)),
+                        createObjectInfo(createGcsItemIdWithGen("src/part-2.parquet", 3L)),
+                        createObjectInfo(createGcsItemIdWithGen("src/_SUCCESS", 4L))))
+                .build());
+    AtomicInteger phase1Completed = new AtomicInteger();
+    AtomicBoolean markerRanEarly = new AtomicBoolean(false);
+    List<String> moved = Collections.synchronizedList(new ArrayList<>());
+    doAnswer(
+            inv -> {
+              String name = inv.getArgument(1, GcsItemId.class).getObjectName().get();
+              if (name.endsWith("_SUCCESS")) {
+                if (phase1Completed.get() < 3) {
+                  markerRanEarly.set(true);
+                }
+              } else {
+                phase1Completed.incrementAndGet();
+              }
+              moved.add(name);
+              return null;
+            })
+        .when(mockClient)
+        .moveObject(any(), any());
+
+    createRenameStrategy("_SUCCESS", 4).renameDirectory(srcDir, createGcsItemId("dst/"));
+
+    assertThat(markerRanEarly.get()).isFalse();
+    assertThat(moved)
+        .containsExactly(
+            "dst/part-0.parquet", "dst/part-1.parquet", "dst/part-2.parquet", "dst/_SUCCESS");
+    assertThat(moved.get(moved.size() - 1)).isEqualTo("dst/_SUCCESS");
+  }
+
+  @Test
+  void renameDirectory_multiThreadedBatchExecutor_propagatesError() throws IOException {
+    GcsItemId srcDir = createGcsItemId("src/");
+    when(mockClient.listObjectsPage(eq(srcDir), any()))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(
+                    List.of(createObjectInfo(createGcsItemIdWithGen("src/part-0.parquet", 1L))))
+                .build());
+    AssertionError fatalError = new AssertionError("worker fatal error");
+    doThrow(fatalError).when(mockClient).moveObject(any(), any());
+
+    AssertionError thrown =
+        assertThrows(
+            AssertionError.class,
+            () -> createRenameStrategy(null, 2).renameDirectory(srcDir, createGcsItemId("dst/")));
+
+    assertThat(thrown).isSameInstanceAs(fatalError);
+  }
+
+  @Test
+  void renameDirectory_multiThreadedBatchExecutor_interruptedWhileAwaiting_throwsInterruptedIO()
+      throws Exception {
+    GcsItemId srcDir = createGcsItemId("src/");
+    when(mockClient.listObjectsPage(eq(srcDir), any()))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(
+                    List.of(createObjectInfo(createGcsItemIdWithGen("src/part-0.parquet", 1L))))
+                .build());
+    CountDownLatch moveStarted = new CountDownLatch(1);
+    CountDownLatch releaseMove = new CountDownLatch(1);
+    doAnswer(
+            inv -> {
+              moveStarted.countDown();
+              releaseMove.await(5, TimeUnit.SECONDS);
+              return null;
+            })
+        .when(mockClient)
+        .moveObject(any(), any());
+
+    Thread callerThread = Thread.currentThread();
+    Thread interrupter =
+        new Thread(
+            () -> {
+              try {
+                if (moveStarted.await(5, TimeUnit.SECONDS)) {
+                  callerThread.interrupt();
+                }
+              } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+              }
+            });
+    interrupter.start();
+    try {
+      assertInterruptedIOException(
+          () -> createRenameStrategy(null, 2).renameDirectory(srcDir, createGcsItemId("dst/")));
+    } finally {
+      releaseMove.countDown();
+      interrupter.join(5_000);
+    }
+  }
+
+  private static final GcsListOptions RENAME_LIST_OPTIONS =
+      GcsListOptions.LIST_RECURSIVE.toBuilder()
+          .setFields(
+              GcsListOptions.ListField.NAME,
+              GcsListOptions.ListField.GENERATION,
+              GcsListOptions.ListField.CRC32C,
+              GcsListOptions.ListField.MD5HASH)
+          .build();
+
+  private FlatNamespaceStrategyImpl createRenameStrategy(String markerPattern, int batchThreads) {
+    return new FlatNamespaceStrategyImpl(
+        mockClient,
+        GcsFileSystemOptions.builder()
+            .setMarkerFilePattern(markerPattern)
+            .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(batchThreads).build())
+            .build());
   }
 
   private static GcsItemId createGcsItemId(String objectName) {

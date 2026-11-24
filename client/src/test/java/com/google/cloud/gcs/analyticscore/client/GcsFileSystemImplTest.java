@@ -61,17 +61,22 @@ import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -3760,6 +3765,997 @@ class GcsFileSystemImplTest {
       stillInterrupted = Thread.interrupted();
     }
     assertThat(stillInterrupted).isTrue();
+  }
+
+  @Test
+  void rename_invalidInputs_rejectBeforeAnyRpc() {
+    GcsItemId bucket = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    GcsItemId otherBucket = GcsItemId.builder().setBucketName("other-bucket").build();
+
+    assertThrows(
+        NullPointerException.class,
+        () -> gcsFileSystem.rename((GcsItemId) null, deleteItemId(TEST_BUCKET, "dst")));
+    assertThrows(
+        NullPointerException.class,
+        () -> gcsFileSystem.rename(deleteItemId(TEST_BUCKET, "src"), (GcsItemId) null));
+    assertThrows(
+        NullPointerException.class,
+        () -> gcsFileSystem.rename((URI) null, URI.create("gs://" + TEST_BUCKET + "/dst")));
+    assertThrows(
+        NullPointerException.class,
+        () -> gcsFileSystem.rename(URI.create("gs://" + TEST_BUCKET + "/src"), (URI) null));
+    assertThat(
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> gcsFileSystem.rename(GcsItemId.ROOT, deleteItemId(TEST_BUCKET, "dst"))))
+        .hasMessageThat()
+        .contains("Root path cannot be renamed");
+    assertThat(
+            assertThrows(
+                UnsupportedOperationException.class,
+                () ->
+                    gcsFileSystem.rename(
+                        deleteItemId(TEST_BUCKET, "a.txt"), deleteItemId("other-bucket", "b.txt"))))
+        .hasMessageThat()
+        .contains("Cross-bucket rename is not supported");
+    for (GcsItemId dst :
+        List.of(
+            otherBucket,
+            GcsItemId.ROOT,
+            bucket,
+            deleteItemId(TEST_BUCKET, "sub/"),
+            deleteItemId(TEST_BUCKET, "existing"))) {
+      assertThrows(UnsupportedOperationException.class, () -> gcsFileSystem.rename(bucket, dst));
+    }
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"gs://test-bucket/a?b.txt", "gs://test-bucket/a#b.txt"})
+  void rename_uriWithRawQueryOrFragment_throwsIllegalArgumentException(String invalidUri) {
+    URI validUri = URI.create("gs://" + TEST_BUCKET + "/clean.txt");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> gcsFileSystem.rename(URI.create(invalidUri), validUri));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> gcsFileSystem.rename(validUri, URI.create(invalidUri)));
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"/", "/dst.txt", "/dst/", "a//", "a//b", "a//b/"})
+  void rename_malformedDestinationSlashes_throwsIllegalArgumentExceptionBeforeAnyRpc(
+      String invalidDst) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            gcsFileSystem.rename(
+                deleteItemId(TEST_BUCKET, "src.txt"), deleteItemId(TEST_BUCKET, invalidDst)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            gcsFileSystem.rename(
+                deleteItemId(TEST_BUCKET, "dir/"), deleteItemId(TEST_BUCKET, invalidDst)));
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {".", "..", "a/./b", "a/../b", "a/.", "a/.."})
+  void rename_dotSegmentInDestination_throwsIOExceptionBeforeAnyRpc(String invalidDst) {
+    IOException e =
+        assertThrows(
+            IOException.class,
+            () ->
+                gcsFileSystem.rename(
+                    deleteItemId(TEST_BUCKET, "src.txt"), deleteItemId(TEST_BUCKET, invalidDst)));
+    assertThat(e).hasMessageThat().contains("destination contains '.' or '..' path segment");
+    verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  void rename_uriEncodingAndInputGenerationStripping_movesWithLiveGeneration() throws IOException {
+    stubRenameDefaults();
+    GcsItemId spaceSrc = deleteItemId(TEST_BUCKET, "src file.txt");
+    stubRenameObject(spaceSrc, renameObjectInfo("src file.txt", 11L));
+    GcsItemId specialSrc = deleteItemId(TEST_BUCKET, "dir/a b?c#d%25e.txt");
+    GcsItemId specialDst = deleteItemId(TEST_BUCKET, "dir/x y?z#1%25.txt");
+    stubRenameObject(specialSrc, renameObjectInfo("dir/a b?c#d%25e.txt", 12L));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "dir/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("dir/", 2L)));
+    stubRenameObject(deleteItemId(TEST_BUCKET, "gen.txt"), renameObjectInfo("gen.txt", 42L));
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build())) {
+      fs.rename(
+          URI.create("gs://" + TEST_BUCKET + "/src%20file.txt"),
+          URI.create("gs://" + TEST_BUCKET + "/dst%20file.txt"));
+      fs.rename(specialSrc.toUri(), specialDst.toUri());
+      fs.rename(
+          deleteItemIdWithGen(TEST_BUCKET, "gen.txt", 999L),
+          deleteItemIdWithGen(TEST_BUCKET, "gen-dst.txt", 888L));
+
+      FileNotFoundException missingEx =
+          assertThrows(
+              FileNotFoundException.class,
+              () ->
+                  fs.rename(
+                      deleteItemIdWithGen(TEST_BUCKET, "missing.txt", 999L),
+                      deleteItemId(TEST_BUCKET, "dst.txt")));
+      assertThat(missingEx).hasMessageThat().doesNotContain("#999");
+      assertThat(missingEx).hasMessageThat().contains("gs://" + TEST_BUCKET + "/missing.txt");
+    }
+
+    verify(mockClient)
+        .moveObject(
+            deleteItemIdWithGen(TEST_BUCKET, "src file.txt", 11L),
+            deleteItemIdWithGen(TEST_BUCKET, "dst file.txt", 0L));
+    verify(mockClient)
+        .moveObject(
+            deleteItemIdWithGen(TEST_BUCKET, "dir/a b?c#d%25e.txt", 12L),
+            deleteItemIdWithGen(TEST_BUCKET, "dir/x y?z#1%25.txt", 0L));
+    verify(mockClient)
+        .moveObject(
+            deleteItemIdWithGen(TEST_BUCKET, "gen.txt", 42L),
+            deleteItemIdWithGen(TEST_BUCKET, "gen-dst.txt", 0L));
+  }
+
+  @Test
+  void rename_toRootAndDotSegmentLeaf_throwsExpectedExceptions() throws IOException {
+    stubRenameDefaults();
+    stubRenameObject(deleteItemId(TEST_BUCKET, "a.txt"), renameObjectInfo("a.txt", 1L));
+    stubRenameObject(deleteItemId(TEST_BUCKET, "a/.."), renameObjectInfo("a/..", 2L));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "dir/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("dir/", 1L)));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "target/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("target/", 2L)));
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build())) {
+      assertThat(
+              assertThrows(
+                  IOException.class,
+                  () -> fs.rename(deleteItemId(TEST_BUCKET, "a.txt"), GcsItemId.ROOT)))
+          .hasMessageThat()
+          .isEqualTo("A file cannot be created in root.");
+      assertThat(
+              assertThrows(
+                  UnsupportedOperationException.class,
+                  () -> fs.rename(deleteItemId(TEST_BUCKET, "dir/"), GcsItemId.ROOT)))
+          .hasMessageThat()
+          .contains("Cannot rename directory into root");
+      assertThat(
+              assertThrows(
+                  IOException.class,
+                  () ->
+                      fs.rename(
+                          deleteItemId(TEST_BUCKET, "a/.."), deleteItemId(TEST_BUCKET, "target/"))))
+          .hasMessageThat()
+          .contains("invalid relative path");
+    }
+    verify(mockClient, never()).moveObject(any(), any());
+    verify(mockClient, never()).renameFolder(any(), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"target", "target/"})
+  void rename_fileIntoExistingDirectory_resolvesChildAndMoves(String dstDirPath)
+      throws IOException {
+    stubRenameDefaults();
+    stubRenameObject(deleteItemId(TEST_BUCKET, "src.txt"), renameObjectInfo("src.txt", 7L));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "target/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("target/", 8L)));
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build())) {
+      fs.rename(deleteItemId(TEST_BUCKET, "src.txt"), deleteItemId(TEST_BUCKET, dstDirPath));
+    }
+
+    verify(mockClient)
+        .moveObject(
+            deleteItemIdWithGen(TEST_BUCKET, "src.txt", 7L),
+            deleteItemIdWithGen(TEST_BUCKET, "target/src.txt", 0L));
+  }
+
+  @Test
+  void rename_noOpSelfAndOwnParent_issuesNoMovesOrBucketInfo() throws IOException {
+    stubRenameDefaults();
+    stubRenameObject(deleteItemId(TEST_BUCKET, "f.txt"), renameObjectInfo("f.txt", 3L));
+    stubRenameObject(deleteItemId(TEST_BUCKET, "a/f.txt"), renameObjectInfo("a/f.txt", 4L));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "a/")))
+        .thenReturn(Optional.of(renameObjectInfo("a/f.txt", 4L)));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "a/d/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("a/d/", 5L)));
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build())) {
+      fs.rename(deleteItemId(TEST_BUCKET, "a/f.txt"), deleteItemId(TEST_BUCKET, "a/f.txt"));
+      fs.rename(deleteItemId(TEST_BUCKET, "a/f.txt"), deleteItemId(TEST_BUCKET, "a"));
+      fs.rename(deleteItemId(TEST_BUCKET, "a/f.txt"), deleteItemId(TEST_BUCKET, "a/"));
+      fs.rename(
+          deleteItemId(TEST_BUCKET, "f.txt"),
+          GcsItemId.builder().setBucketName(TEST_BUCKET).build());
+      fs.rename(deleteItemId(TEST_BUCKET, "a/d/"), deleteItemId(TEST_BUCKET, "a"));
+      fs.rename(deleteItemId(TEST_BUCKET, "a/d/"), deleteItemId(TEST_BUCKET, "a/"));
+    }
+
+    verify(mockClient, never()).moveObject(any(), any());
+    verify(mockClient, never()).renameFolder(any(), any());
+    verify(mockClient, never()).createEmptyObject(any());
+    verify(mockClient, never()).getBucketInfo(any());
+  }
+
+  @Test
+  void rename_directoryToSelfOrSubdirThrows_siblingSharedPrefixAndIntoExistingDirSucceed()
+      throws IOException {
+    stubRenameDefaults();
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "dir/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("dir/", 10L)));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "target/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("target/", 11L)));
+    when(mockClient.listObjectsPage(eq(deleteItemId(TEST_BUCKET, "dir/")), any()))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setPrefixObject(renamePlaceholderInfo("dir/", 10L))
+                .build());
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build())) {
+      assertThat(
+              assertThrows(
+                  IOException.class,
+                  () ->
+                      fs.rename(
+                          deleteItemId(TEST_BUCKET, "dir"), deleteItemId(TEST_BUCKET, "dir/"))))
+          .hasMessageThat()
+          .contains("Rename dir to self is forbidden");
+      for (String sub : List.of("dir/sub", "dir/sub/")) {
+        assertThat(
+                assertThrows(
+                    IOException.class,
+                    () ->
+                        fs.rename(
+                            deleteItemId(TEST_BUCKET, "dir/"), deleteItemId(TEST_BUCKET, sub))))
+            .hasMessageThat()
+            .contains("Rename to subdir is forbidden");
+      }
+
+      fs.rename(deleteItemId(TEST_BUCKET, "dir/"), deleteItemId(TEST_BUCKET, "dir2/"));
+      fs.rename(deleteItemId(TEST_BUCKET, "dir/"), deleteItemId(TEST_BUCKET, "target/"));
+    }
+
+    verify(mockClient)
+        .moveObject(
+            deleteItemIdWithGen(TEST_BUCKET, "dir/", 10L),
+            deleteItemIdWithGen(TEST_BUCKET, "dir2/", 0L));
+    verify(mockClient)
+        .moveObject(
+            deleteItemIdWithGen(TEST_BUCKET, "dir/", 10L),
+            deleteItemIdWithGen(TEST_BUCKET, "target/dir/", 0L));
+  }
+
+  @Test
+  void rename_existingDestinationConflicts_throwsFileAlreadyExistsException() throws IOException {
+    stubRenameDefaults();
+    stubRenameObject(deleteItemId(TEST_BUCKET, "src.txt"), renameObjectInfo("src.txt", 1L));
+    stubRenameObject(deleteItemId(TEST_BUCKET, "dst.txt"), renameObjectInfo("dst.txt", 2L));
+    stubRenameObject(deleteItemId(TEST_BUCKET, "item"), renameObjectInfo("item", 3L));
+    stubRenameObject(deleteItemId(TEST_BUCKET, "dst/src.txt"), renameObjectInfo("dst/src.txt", 4L));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "src/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("src/", 5L)));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "dst/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("dst/", 6L)));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "dst/item/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("dst/item/", 7L)));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "dst/src/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("dst/src/", 8L)));
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build())) {
+      assertThat(
+              assertThrows(
+                      FileAlreadyExistsException.class,
+                      () ->
+                          fs.rename(
+                              deleteItemId(TEST_BUCKET, "src.txt"),
+                              deleteItemId(TEST_BUCKET, "dst.txt")))
+                  .getFile())
+          .isEqualTo("gs://" + TEST_BUCKET + "/dst.txt");
+      assertThat(
+              assertThrows(
+                      FileAlreadyExistsException.class,
+                      () ->
+                          fs.rename(
+                              deleteItemId(TEST_BUCKET, "src/"),
+                              deleteItemId(TEST_BUCKET, "dst.txt")))
+                  .getFile())
+          .isEqualTo("gs://" + TEST_BUCKET + "/dst.txt");
+      assertThat(
+              assertThrows(
+                      FileAlreadyExistsException.class,
+                      () ->
+                          fs.rename(
+                              deleteItemId(TEST_BUCKET, "src.txt"),
+                              deleteItemId(TEST_BUCKET, "dst/")))
+                  .getFile())
+          .isEqualTo("gs://" + TEST_BUCKET + "/dst/src.txt");
+      FileAlreadyExistsException fileIntoChildDir =
+          assertThrows(
+              FileAlreadyExistsException.class,
+              () ->
+                  fs.rename(deleteItemId(TEST_BUCKET, "item"), deleteItemId(TEST_BUCKET, "dst/")));
+      assertThat(fileIntoChildDir.getFile()).isEqualTo("gs://" + TEST_BUCKET + "/dst/item");
+      assertThat(fileIntoChildDir.getOtherFile()).isEqualTo("gs://" + TEST_BUCKET + "/dst/item/");
+      assertThat(
+              assertThrows(
+                      FileAlreadyExistsException.class,
+                      () ->
+                          fs.rename(
+                              deleteItemId(TEST_BUCKET, "src/"), deleteItemId(TEST_BUCKET, "dst/")))
+                  .getFile())
+          .isEqualTo("gs://" + TEST_BUCKET + "/dst/src/");
+    }
+    verify(mockClient, never()).moveObject(any(), any());
+    verify(mockClient, never()).listObjectsPage(any(), any());
+  }
+
+  @Test
+  void rename_missingPathsAndShadowedParentAndObjectOnlyIam_enforcesContract() throws IOException {
+    stubRenameDefaults();
+    stubRenameObject(deleteItemId(TEST_BUCKET, "src.txt"), renameObjectInfo("src.txt", 1L));
+    stubRenameObject(
+        deleteItemId(TEST_BUCKET, "sub/nested.txt"), renameObjectInfo("sub/nested.txt", 2L));
+    stubRenameObject(deleteItemId(TEST_BUCKET, "parent"), renameObjectInfo("parent", 3L));
+    lenient()
+        .when(mockClient.getBucketInfo(any()))
+        .thenThrow(new AccessDeniedException("gs://" + TEST_BUCKET));
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build())) {
+      assertThrows(
+          FileNotFoundException.class,
+          () ->
+              fs.rename(
+                  deleteItemId(TEST_BUCKET, "missing.txt"), deleteItemId(TEST_BUCKET, "dst.txt")));
+      assertThat(
+              assertThrows(
+                  FileNotFoundException.class,
+                  () ->
+                      fs.rename(
+                          deleteItemId(TEST_BUCKET, "src.txt"),
+                          deleteItemId(TEST_BUCKET, "missing/"))))
+          .hasMessageThat()
+          .contains("gs://" + TEST_BUCKET + "/missing/");
+      assertThat(
+              assertThrows(
+                  FileNotFoundException.class,
+                  () ->
+                      fs.rename(
+                          deleteItemId(TEST_BUCKET, "src.txt"),
+                          deleteItemId(TEST_BUCKET, "missing-parent/dst.txt"))))
+          .hasMessageThat()
+          .contains("destination parent does not exist");
+      assertThat(
+              assertThrows(
+                  FileNotFoundException.class,
+                  () ->
+                      fs.rename(
+                          deleteItemId(TEST_BUCKET, "src.txt"),
+                          deleteItemId(TEST_BUCKET, "parent/dst.txt"))))
+          .hasMessageThat()
+          .contains("gs://" + TEST_BUCKET + "/parent/");
+      // Renaming file "parent" to non-existent dir "parent/" must fail with FileNotFoundException.
+      assertThrows(
+          FileNotFoundException.class,
+          () ->
+              fs.rename(deleteItemId(TEST_BUCKET, "parent"), deleteItemId(TEST_BUCKET, "parent/")));
+
+      fs.rename(deleteItemId(TEST_BUCKET, "src.txt"), deleteItemId(TEST_BUCKET, "dst.txt"));
+      fs.rename(
+          deleteItemId(TEST_BUCKET, "sub/nested.txt"),
+          GcsItemId.builder().setBucketName(TEST_BUCKET).build());
+    }
+
+    verify(mockClient)
+        .moveObject(
+            deleteItemIdWithGen(TEST_BUCKET, "src.txt", 1L),
+            deleteItemIdWithGen(TEST_BUCKET, "dst.txt", 0L));
+    verify(mockClient)
+        .moveObject(
+            deleteItemIdWithGen(TEST_BUCKET, "sub/nested.txt", 2L),
+            deleteItemIdWithGen(TEST_BUCKET, "nested.txt", 0L));
+    verify(mockClient, never()).getBucketInfo(any());
+  }
+
+  @Test
+  void rename_flatImplicitDirectory_movesChildrenWithoutPlaceholder() throws IOException {
+    stubRenameDefaults();
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "implicit/")))
+        .thenReturn(Optional.of(renameObjectInfo("implicit/a.txt", 10L)));
+    when(mockClient.listObjectsPage(eq(deleteItemId(TEST_BUCKET, "implicit/")), any()))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(
+                    List.of(
+                        renameObjectInfo("implicit/a.txt", 10L),
+                        renameObjectInfo("implicit/sub/b.txt", 11L)))
+                .build());
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build())) {
+      fs.rename(deleteItemId(TEST_BUCKET, "implicit"), deleteItemId(TEST_BUCKET, "renamed"));
+    }
+
+    verify(mockClient)
+        .moveObject(
+            deleteItemIdWithGen(TEST_BUCKET, "implicit/a.txt", 10L),
+            deleteItemIdWithGen(TEST_BUCKET, "renamed/a.txt", 0L));
+    verify(mockClient)
+        .moveObject(
+            deleteItemIdWithGen(TEST_BUCKET, "implicit/sub/b.txt", 11L),
+            deleteItemIdWithGen(TEST_BUCKET, "renamed/sub/b.txt", 0L));
+    verify(mockClient, never()).moveObject(eq(deleteItemId(TEST_BUCKET, "implicit/")), any());
+  }
+
+  @Test
+  void rename_trailingSlashDstWithCoexistingFile_handlesConflictAndExistingDir()
+      throws IOException {
+    stubRenameDefaults();
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "srcDir/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("srcDir/", 10L)));
+    stubRenameObject(deleteItemId(TEST_BUCKET, "foo"), renameObjectInfo("foo", 20L));
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build())) {
+      FileAlreadyExistsException flatConflict =
+          assertThrows(
+              FileAlreadyExistsException.class,
+              () ->
+                  fs.rename(
+                      deleteItemId(TEST_BUCKET, "srcDir/"), deleteItemId(TEST_BUCKET, "foo/")));
+      assertThat(flatConflict.getFile()).isEqualTo("gs://" + TEST_BUCKET + "/foo/");
+      assertThat(flatConflict.getOtherFile()).isEqualTo("gs://" + TEST_BUCKET + "/foo");
+
+      when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "foo/")))
+          .thenReturn(Optional.of(renamePlaceholderInfo("foo/", 21L)));
+      when(mockClient.listObjectsPage(eq(deleteItemId(TEST_BUCKET, "srcDir/")), any()))
+          .thenReturn(
+              GcsListPage.<GcsItemInfo>builder()
+                  .setPrefixObject(renamePlaceholderInfo("srcDir/", 10L))
+                  .build());
+      fs.rename(deleteItemId(TEST_BUCKET, "srcDir/"), deleteItemId(TEST_BUCKET, "foo/"));
+      verify(mockClient)
+          .moveObject(
+              deleteItemIdWithGen(TEST_BUCKET, "srcDir/", 10L),
+              deleteItemIdWithGen(TEST_BUCKET, "foo/srcDir/", 0L));
+
+      String hnsBucket = stubHnsBucket();
+      doReturn(GcsItemInfo.createFolder(deleteItemId(hnsBucket, "srcDir/"), 1L, 1L, 1L))
+          .when(mockClient)
+          .getFolderInfo(deleteItemId(hnsBucket, "srcDir/"));
+      stubRenameObject(
+          deleteItemId(hnsBucket, "foo"),
+          deleteObjectInfo(deleteItemIdWithGen(hnsBucket, "foo", 20L)));
+      FileAlreadyExistsException hnsConflict =
+          assertThrows(
+              FileAlreadyExistsException.class,
+              () -> fs.rename(deleteItemId(hnsBucket, "srcDir/"), deleteItemId(hnsBucket, "foo/")));
+      assertThat(hnsConflict.getFile()).isEqualTo("gs://" + hnsBucket + "/foo/");
+      assertThat(hnsConflict.getOtherFile()).isEqualTo("gs://" + hnsBucket + "/foo");
+      verify(mockClient, never()).renameFolder(any(), any());
+    }
+  }
+
+  @Test
+  void rename_hnsDirectory_usesRenameFolderPreservesSpacesResolvesChildAndRejectsConflict()
+      throws IOException {
+    stubRenameDefaults();
+    String hnsBucket = stubHnsBucket();
+    doReturn(GcsItemInfo.createFolder(deleteItemId(hnsBucket, "parent/src/"), 1L, 1L, 1L))
+        .when(mockClient)
+        .getFolderInfo(deleteItemId(hnsBucket, "parent/src"));
+    doReturn(GcsItemInfo.createFolder(deleteItemId(hnsBucket, "parent/"), 1L, 1L, 1L))
+        .when(mockClient)
+        .getFolderInfo(deleteItemId(hnsBucket, "parent/"));
+    doReturn(GcsItemInfo.createFolder(deleteItemId(hnsBucket, " dir/"), 1L, 1L, 1L))
+        .when(mockClient)
+        .getFolderInfo(deleteItemId(hnsBucket, " dir/"));
+    doReturn(GcsItemInfo.createFolder(deleteItemId(hnsBucket, "src/"), 1L, 1L, 1L))
+        .when(mockClient)
+        .getFolderInfo(deleteItemId(hnsBucket, "src/"));
+    doReturn(GcsItemInfo.createFolder(deleteItemId(hnsBucket, "target/"), 1L, 1L, 1L))
+        .when(mockClient)
+        .getFolderInfo(deleteItemId(hnsBucket, "target/"));
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build())) {
+      fs.rename(deleteItemId(hnsBucket, "parent/src"), deleteItemId(hnsBucket, "parent/dst"));
+      fs.rename(deleteItemId(hnsBucket, " dir/").toUri(), deleteItemId(hnsBucket, "dir /").toUri());
+      fs.rename(deleteItemId(hnsBucket, "src/"), deleteItemId(hnsBucket, "target/"));
+
+      doReturn(GcsItemInfo.createFolder(deleteItemId(hnsBucket, "target/src/"), 1L, 1L, 1L))
+          .when(mockClient)
+          .getFolderInfo(deleteItemId(hnsBucket, "target/src/"));
+      assertThat(
+              assertThrows(
+                      FileAlreadyExistsException.class,
+                      () ->
+                          fs.rename(
+                              deleteItemId(hnsBucket, "src/"), deleteItemId(hnsBucket, "target/")))
+                  .getFile())
+          .isEqualTo("gs://" + hnsBucket + "/target/src/");
+    }
+
+    verify(mockClient)
+        .renameFolder(
+            deleteItemId(hnsBucket, "parent/src/"), deleteItemId(hnsBucket, "parent/dst/"));
+    verify(mockClient)
+        .renameFolder(deleteItemId(hnsBucket, " dir/"), deleteItemId(hnsBucket, "dir /"));
+    verify(mockClient)
+        .renameFolder(deleteItemId(hnsBucket, "src/"), deleteItemId(hnsBucket, "target/src/"));
+    verify(mockClient, never()).createEmptyObject(any());
+    verify(mockClient, never()).moveObject(any(), any());
+  }
+
+  @Test
+  void rename_flatImplicitParentRepair_handlesSuccessSkipFailuresAndErrorPropagation()
+      throws IOException {
+    stubRenameDefaults();
+    GcsItemId src = deleteItemId(TEST_BUCKET, "parent/src.txt");
+    GcsItemId dst = deleteItemId(TEST_BUCKET, "dst.txt");
+    GcsItemId parent = deleteItemId(TEST_BUCKET, "parent/");
+    stubRenameObject(src, renameObjectInfo("parent/src.txt", 10L));
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build());
+        GcsFileSystemImpl noRepairFs =
+            createSyncRenameFs(
+                renameOptions().setAutoRepairImplicitDirectoriesEnabled(false).build())) {
+      fs.rename(src, dst);
+      verify(mockClient).createEmptyObject(parent);
+
+      noRepairFs.rename(src, dst);
+      verify(mockClient, times(1)).createEmptyObject(parent);
+
+      stubRenameObject(parent, renamePlaceholderInfo("parent/", 5L));
+      fs.rename(src, dst);
+      verify(mockClient, times(1)).createEmptyObject(parent);
+
+      doThrow(new IOException("probe failed")).when(mockClient).getGcsItemInfo(parent);
+      fs.rename(src, dst);
+
+      doThrow(new InterruptedIOException("probe interrupted"))
+          .when(mockClient)
+          .getGcsItemInfo(parent);
+      boolean stillInterrupted;
+      try {
+        fs.rename(src, dst);
+      } finally {
+        stillInterrupted = Thread.interrupted();
+      }
+      assertThat(stillInterrupted).isTrue();
+
+      doThrow(GcsExceptionUtil.createFileNotFoundException(parent))
+          .when(mockClient)
+          .getGcsItemInfo(parent);
+      doThrow(new IOException("create failed")).when(mockClient).createEmptyObject(parent);
+      fs.rename(src, dst);
+
+      AssertionError probeError = new AssertionError("fatal probe");
+      doThrow(probeError).when(mockClient).getGcsItemInfo(parent);
+      assertThat(assertThrows(AssertionError.class, () -> fs.rename(src, dst)))
+          .isSameInstanceAs(probeError);
+
+      AssertionError createError = new AssertionError("fatal create");
+      doThrow(GcsExceptionUtil.createFileNotFoundException(parent))
+          .when(mockClient)
+          .getGcsItemInfo(parent);
+      doThrow(createError).when(mockClient).createEmptyObject(parent);
+      assertThat(assertThrows(AssertionError.class, () -> fs.rename(src, dst)))
+          .isSameInstanceAs(createError);
+
+      doThrow(new IOException("move failed")).when(mockClient).moveObject(any(), any());
+      assertThrows(IOException.class, () -> fs.rename(src, dst));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"/file.txt", "/a/file.txt", "a//file.txt", "staging/../file.txt", "a/./file.txt"})
+  void rename_flatMalformedOrDotSegmentSourceParent_skipsImplicitParentRepair(String srcPath)
+      throws IOException {
+    stubRenameDefaults();
+    stubRenameObject(deleteItemId(TEST_BUCKET, srcPath), renameObjectInfo(srcPath, 31L));
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build())) {
+      fs.rename(deleteItemId(TEST_BUCKET, srcPath), deleteItemId(TEST_BUCKET, "clean.txt"));
+    }
+
+    verify(mockClient)
+        .moveObject(
+            deleteItemIdWithGen(TEST_BUCKET, srcPath, 31L),
+            deleteItemIdWithGen(TEST_BUCKET, "clean.txt", 0L));
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  @Test
+  void rename_prefixScopedCabAccessDeniedOnNonDirProbes_succeedsWhileDirProbeDenialPropagates()
+      throws IOException {
+    stubRenameDefaults();
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "staging/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("staging/", 10L)));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "sub/final/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("sub/final/", 10L)));
+    when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "target/")))
+        .thenReturn(Optional.of(renamePlaceholderInfo("target/", 11L)));
+    when(mockClient.listObjectsPage(eq(deleteItemId(TEST_BUCKET, "staging/")), any()))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setPrefixObject(renamePlaceholderInfo("staging/", 10L))
+                .build());
+    when(mockClient.listObjectsPage(eq(deleteItemId(TEST_BUCKET, "sub/final/")), any()))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setPrefixObject(renamePlaceholderInfo("sub/final/", 10L))
+                .build());
+    doThrow(new AccessDeniedException("gs://" + TEST_BUCKET + "/final"))
+        .when(mockClient)
+        .getGcsItemInfo(deleteItemId(TEST_BUCKET, "final"));
+    doThrow(new AccessDeniedException("gs://" + TEST_BUCKET + "/target/staging"))
+        .when(mockClient)
+        .getGcsItemInfo(deleteItemId(TEST_BUCKET, "target/staging"));
+
+    try (GcsFileSystemImpl fs = createSyncRenameFs(renameOptions().build())) {
+      fs.rename(deleteItemId(TEST_BUCKET, "staging/"), deleteItemId(TEST_BUCKET, "final/"));
+      fs.rename(
+          deleteItemId(TEST_BUCKET, "sub/final/"),
+          GcsItemId.builder().setBucketName(TEST_BUCKET).build());
+      fs.rename(deleteItemId(TEST_BUCKET, "staging/"), deleteItemId(TEST_BUCKET, "target/"));
+
+      String hnsBucket = stubHnsBucket();
+      doReturn(GcsItemInfo.createFolder(deleteItemId(hnsBucket, "staging/"), 1L, 1L, 1L))
+          .when(mockClient)
+          .getFolderInfo(deleteItemId(hnsBucket, "staging/"));
+      doThrow(new AccessDeniedException("gs://" + hnsBucket + "/final"))
+          .when(mockClient)
+          .getGcsItemInfo(deleteItemId(hnsBucket, "final"));
+      fs.rename(deleteItemId(hnsBucket, "staging/"), deleteItemId(hnsBucket, "final/"));
+      verify(mockClient)
+          .renameFolder(deleteItemId(hnsBucket, "staging/"), deleteItemId(hnsBucket, "final/"));
+
+      when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "denied/")))
+          .thenThrow(new AccessDeniedException("gs://" + TEST_BUCKET + "/denied/"));
+      assertThrows(
+          AccessDeniedException.class,
+          () ->
+              fs.rename(
+                  deleteItemId(TEST_BUCKET, "staging/"), deleteItemId(TEST_BUCKET, "denied/")));
+
+      when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "target/staging/")))
+          .thenThrow(new AccessDeniedException("gs://" + TEST_BUCKET + "/target/staging/"));
+      assertThrows(
+          AccessDeniedException.class,
+          () ->
+              fs.rename(
+                  deleteItemId(TEST_BUCKET, "staging/"), deleteItemId(TEST_BUCKET, "target/")));
+    }
+  }
+
+  @Test
+  void moveObjectWithRetryRecovery_404Cases_recoversOnExactChecksumAndRethrowsOtherwise()
+      throws IOException {
+    stubRenameDefaults();
+    GcsItemId srcGen = deleteItemIdWithGen(TEST_BUCKET, "src.txt", 10L);
+    GcsItemId dstZero = deleteItemIdWithGen(TEST_BUCKET, "dst.txt", 0L);
+    GcsItemId dst = deleteItemId(TEST_BUCKET, "dst.txt");
+    FileNotFoundException notFound = GcsExceptionUtil.createFileNotFoundException(srcGen);
+    doThrow(notFound).when(mockClient).moveObject(srcGen, dstZero);
+
+    // Matching CRC-only and MD5-only both recover.
+    stubRenameObject(dst, itemInfoWithChecksums("dst.txt", 10L, null, RENAME_CRC_A));
+    GcsFileSystemImpl.moveObjectWithRetryRecovery(
+        mockClient, itemInfoWithChecksums("src.txt", 10L, null, RENAME_CRC_A), dst);
+    stubRenameObject(dst, itemInfoWithChecksums("dst.txt", 10L, RENAME_MD5_A, null));
+    GcsFileSystemImpl.moveObjectWithRetryRecovery(
+        mockClient, itemInfoWithChecksums("src.txt", 10L, RENAME_MD5_A, null), dst);
+
+    // Mismatched or asymmetric checksums rethrow original 404.
+    for (GcsItemInfo[] pair :
+        List.of(
+            new GcsItemInfo[] {
+              renameObjectInfo("src.txt", 10L),
+              itemInfoWithChecksums("dst.txt", 10L, RENAME_MD5_B, RENAME_CRC_B)
+            },
+            new GcsItemInfo[] {
+              renameObjectInfo("src.txt", 10L),
+              itemInfoWithChecksums("dst.txt", 10L, null, RENAME_CRC_A)
+            },
+            new GcsItemInfo[] {
+              itemInfoWithChecksums("src.txt", 10L, null, RENAME_CRC_A),
+              renameObjectInfo("dst.txt", 10L)
+            })) {
+      stubRenameObject(dst, pair[1]);
+      assertThat(
+              assertThrows(
+                  FileNotFoundException.class,
+                  () -> GcsFileSystemImpl.moveObjectWithRetryRecovery(mockClient, pair[0], dst)))
+          .isSameInstanceAs(notFound);
+    }
+
+    // Missing source checksum skips probing; IOException attaches suppressed; Error propagates.
+    reset(mockClient);
+    doThrow(notFound).when(mockClient).moveObject(srcGen, dstZero);
+    assertThat(
+            assertThrows(
+                FileNotFoundException.class,
+                () ->
+                    GcsFileSystemImpl.moveObjectWithRetryRecovery(
+                        mockClient, itemInfoWithChecksums("src.txt", 10L, null, null), dst)))
+        .isSameInstanceAs(notFound);
+    verify(mockClient, never()).getGcsItemInfo(any());
+
+    IOException probeFail = new IOException("probe failed");
+    doThrow(probeFail).when(mockClient).getGcsItemInfo(dst);
+    FileNotFoundException withSuppressed =
+        assertThrows(
+            FileNotFoundException.class,
+            () ->
+                GcsFileSystemImpl.moveObjectWithRetryRecovery(
+                    mockClient, renameObjectInfo("src.txt", 10L), dst));
+    assertThat(withSuppressed.getSuppressed()).asList().containsExactly(probeFail);
+
+    AssertionError fatal = new AssertionError("fatal probe");
+    doThrow(fatal).when(mockClient).getGcsItemInfo(dst);
+    assertThat(
+            assertThrows(
+                AssertionError.class,
+                () ->
+                    GcsFileSystemImpl.moveObjectWithRetryRecovery(
+                        mockClient, renameObjectInfo("src.txt", 10L), dst)))
+        .isSameInstanceAs(fatal);
+  }
+
+  @Test
+  void moveObjectWithRetryRecovery_412AndOtherErrors_verifiesSourceStateBeforeRecovering()
+      throws IOException {
+    stubRenameDefaults();
+    GcsItemId src = deleteItemId(TEST_BUCKET, "src.txt");
+    GcsItemId srcGen = deleteItemIdWithGen(TEST_BUCKET, "src.txt", 10L);
+    GcsItemId dst = deleteItemId(TEST_BUCKET, "dst.txt");
+    GcsItemId dstZero = deleteItemIdWithGen(TEST_BUCKET, "dst.txt", 0L);
+    IOException precond =
+        GcsExceptionUtil.translateMoveObjectException(
+            new StorageException(412, "Precondition Failed"), srcGen, dstZero);
+    doThrow(precond).when(mockClient).moveObject(srcGen, dstZero);
+
+    // 412 + matching dst + missing source -> recovers.
+    stubRenameObject(dst, renameObjectInfo("dst.txt", 10L));
+    GcsFileSystemImpl.moveObjectWithRetryRecovery(
+        mockClient, renameObjectInfo("src.txt", 10L), dst);
+
+    // 412 + matching dst + source replaced with new generation -> recovers.
+    stubRenameObject(src, renameObjectInfo("src.txt", 99L));
+    GcsFileSystemImpl.moveObjectWithRetryRecovery(
+        mockClient, renameObjectInfo("src.txt", 10L), dst);
+
+    // 412 + matching dst + source still at original generation -> rethrows.
+    stubRenameObject(src, renameObjectInfo("src.txt", 10L));
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    GcsFileSystemImpl.moveObjectWithRetryRecovery(
+                        mockClient, renameObjectInfo("src.txt", 10L), dst)))
+        .isSameInstanceAs(precond);
+
+    // 412 with no source generation and live source -> rethrows FileAlreadyExistsException.
+    GcsItemInfo noGenSrc =
+        GcsItemInfo.builder()
+            .setItemId(src)
+            .setSize(10L)
+            .setVerificationAttributes(VerificationAttributes.create(RENAME_MD5_A, RENAME_CRC_A))
+            .build();
+    IOException alreadyExists =
+        GcsExceptionUtil.translateMoveObjectException(
+            new StorageException(412, "Precondition Failed"), src, dstZero);
+    doThrow(alreadyExists).when(mockClient).moveObject(src, dstZero);
+    assertThat(
+            assertThrows(
+                FileAlreadyExistsException.class,
+                () -> GcsFileSystemImpl.moveObjectWithRetryRecovery(mockClient, noGenSrc, dst)))
+        .isSameInstanceAs(alreadyExists);
+
+    // 412 without checksum and non-412 500 error skip probing entirely.
+    reset(mockClient);
+    doThrow(precond).when(mockClient).moveObject(srcGen, dstZero);
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    GcsFileSystemImpl.moveObjectWithRetryRecovery(
+                        mockClient, itemInfoWithChecksums("src.txt", 10L, null, null), dst)))
+        .isSameInstanceAs(precond);
+    IOException serverError =
+        GcsExceptionUtil.translateMoveObjectException(
+            new StorageException(500, "Internal Error"), srcGen, dstZero);
+    doThrow(serverError).when(mockClient).moveObject(srcGen, dstZero);
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () ->
+                    GcsFileSystemImpl.moveObjectWithRetryRecovery(
+                        mockClient, renameObjectInfo("src.txt", 10L), dst)))
+        .isSameInstanceAs(serverError);
+    verify(mockClient, never()).getGcsItemInfo(any());
+  }
+
+  @Test
+  void rename_statusExecutorRejectionSingleThreadDeadlockFreedomAndLazyMode_succeed()
+      throws Exception {
+    stubRenameDefaults();
+    stubRenameObject(
+        deleteItemId(TEST_BUCKET, "parent/src.txt"), renameObjectInfo("parent/src.txt", 10L));
+    ExecutorService backing = Executors.newSingleThreadExecutor();
+    AtomicInteger submits = new AtomicInteger();
+    ExecutorService rejectingOnParentProbe =
+        new AbstractExecutorService() {
+          @Override
+          public void shutdown() {
+            backing.shutdown();
+          }
+
+          @Override
+          public List<Runnable> shutdownNow() {
+            return backing.shutdownNow();
+          }
+
+          @Override
+          public boolean isShutdown() {
+            return backing.isShutdown();
+          }
+
+          @Override
+          public boolean isTerminated() {
+            return backing.isTerminated();
+          }
+
+          @Override
+          public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+            return backing.awaitTermination(timeout, unit);
+          }
+
+          @Override
+          public void execute(Runnable command) {
+            if (submits.incrementAndGet() >= 4) {
+              throw new RejectedExecutionException("shutting down");
+            }
+            backing.execute(command);
+          }
+        };
+    try (GcsFileSystemImpl customFs =
+        new GcsFileSystemImpl(mockClient, renameOptions().build()) {
+          @Override
+          Supplier<ExecutorService> initializeStatusExecutionServiceSupplier() {
+            return () -> rejectingOnParentProbe;
+          }
+        }) {
+      customFs.rename(
+          deleteItemId(TEST_BUCKET, "parent/src.txt"), deleteItemId(TEST_BUCKET, "dst.txt"));
+      verify(mockClient, never()).createEmptyObject(any());
+    } finally {
+      backing.shutdownNow();
+    }
+
+    // Concurrent renames on a 1-thread status pool must not deadlock.
+    ExecutorService singleThreadPool = Executors.newSingleThreadExecutor();
+    int callerCount = 4;
+    ExecutorService callerPool = Executors.newFixedThreadPool(callerCount);
+    CountDownLatch startGate = new CountDownLatch(1);
+    CountDownLatch readyLatch = new CountDownLatch(callerCount);
+    AtomicInteger movedCount = new AtomicInteger();
+    for (int i = 0; i < callerCount; i++) {
+      String srcName = "dir" + i + "/file" + i + ".txt";
+      stubRenameObject(deleteItemId(TEST_BUCKET, srcName), renameObjectInfo(srcName, i + 1L));
+      when(mockClient.listFirstObjectWithPrefix(deleteItemId(TEST_BUCKET, "dst" + i + "/")))
+          .thenReturn(Optional.of(renamePlaceholderInfo("dst" + i + "/", i + 100L)));
+    }
+    doAnswer(
+            inv -> {
+              movedCount.incrementAndGet();
+              return null;
+            })
+        .when(mockClient)
+        .moveObject(any(), any());
+    try (GcsFileSystemImpl singleThreadFs =
+            new GcsFileSystemImpl(mockClient, renameOptions().build()) {
+              @Override
+              Supplier<ExecutorService> initializeStatusExecutionServiceSupplier() {
+                return () -> singleThreadPool;
+              }
+            };
+        GcsFileSystemImpl lazyFs =
+            createSyncRenameFs(renameOptions().setMetadataLookupParallelEnabled(false).build())) {
+      List<Future<Void>> futures = new ArrayList<>();
+      for (int i = 0; i < callerCount; i++) {
+        int idx = i;
+        futures.add(
+            callerPool.submit(
+                () -> {
+                  readyLatch.countDown();
+                  startGate.await();
+                  singleThreadFs.rename(
+                      deleteItemId(TEST_BUCKET, "dir" + idx + "/file" + idx + ".txt"),
+                      deleteItemId(TEST_BUCKET, "dst" + idx + "/moved" + idx + ".txt"));
+                  return null;
+                }));
+      }
+      assertThat(readyLatch.await(5, TimeUnit.SECONDS)).isTrue();
+      startGate.countDown();
+      for (Future<Void> future : futures) {
+        future.get(5, TimeUnit.SECONDS);
+      }
+      assertThat(movedCount.get()).isEqualTo(callerCount);
+
+      stubRenameObject(deleteItemId(TEST_BUCKET, "lazy.txt"), renameObjectInfo("lazy.txt", 12L));
+      lazyFs.rename(deleteItemId(TEST_BUCKET, "lazy.txt"), deleteItemId(TEST_BUCKET, "lazy2.txt"));
+      assertThat(movedCount.get()).isEqualTo(callerCount + 1);
+    } finally {
+      callerPool.shutdownNow();
+      singleThreadPool.shutdownNow();
+    }
+  }
+
+  private static final byte[] RENAME_CRC_A = new byte[] {1, 2, 3, 4};
+  private static final byte[] RENAME_CRC_B = new byte[] {5, 6, 7, 8};
+  private static final byte[] RENAME_MD5_A = new byte[] {9, 10, 11, 12};
+  private static final byte[] RENAME_MD5_B = new byte[] {13, 14, 15, 16};
+
+  private void stubRenameDefaults() throws IOException {
+    lenient()
+        .doAnswer(
+            inv -> {
+              throw GcsExceptionUtil.createFileNotFoundException(inv.getArgument(0));
+            })
+        .when(mockClient)
+        .getGcsItemInfo(any());
+    lenient().when(mockClient.listFirstObjectWithPrefix(any())).thenReturn(Optional.empty());
+    lenient()
+        .doAnswer(
+            inv -> {
+              throw GcsExceptionUtil.createFileNotFoundException(inv.getArgument(0));
+            })
+        .when(mockClient)
+        .getFolderInfo(any());
+  }
+
+  private GcsFileSystemOptions.Builder renameOptions() {
+    return testOptionsBuilder()
+        .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(0).build());
+  }
+
+  private GcsFileSystemImpl createSyncRenameFs(GcsFileSystemOptions options) {
+    return new GcsFileSystemImpl(mockClient, options);
+  }
+
+  private void stubRenameObject(GcsItemId id, GcsItemInfo info) throws IOException {
+    doReturn(info).when(mockClient).getGcsItemInfo(id);
+  }
+
+  private static GcsItemInfo renameObjectInfo(String objectName, long gen) {
+    return itemInfoWithChecksums(objectName, gen, RENAME_MD5_A, RENAME_CRC_A);
+  }
+
+  private static GcsItemInfo itemInfoWithChecksums(
+      String objectName, long gen, byte[] md5, byte[] crc) {
+    GcsItemInfo.Builder builder =
+        GcsItemInfo.builder()
+            .setItemId(deleteItemIdWithGen(TEST_BUCKET, objectName, gen))
+            .setSize(16L)
+            .setContentGeneration(gen)
+            .setItemType(GcsItemInfo.ItemType.OBJECT);
+    if (md5 != null || crc != null) {
+      builder.setVerificationAttributes(VerificationAttributes.create(md5, crc));
+    }
+    return builder.build();
+  }
+
+  private static GcsItemInfo renamePlaceholderInfo(String dirName, long gen) {
+    return GcsItemInfo.builder()
+        .setItemId(deleteItemIdWithGen(TEST_BUCKET, dirName, gen))
+        .setSize(0L)
+        .setContentGeneration(gen)
+        .setVerificationAttributes(VerificationAttributes.create(RENAME_MD5_A, RENAME_CRC_A))
+        .setItemType(GcsItemInfo.ItemType.PLACEHOLDER_DIRECTORY)
+        .build();
   }
 
   @SuppressWarnings("unchecked")

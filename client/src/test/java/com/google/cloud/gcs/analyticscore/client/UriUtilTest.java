@@ -19,6 +19,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
@@ -556,5 +557,72 @@ class UriUtilTest {
         .isEqualTo(expectedDepth);
     assertThat(UriUtil.directoryDepth(GcsItemId.builder().setBucketName(TEST_BUCKET).build()))
         .isEqualTo(0);
+  }
+
+  @Test
+  void getLeafName_variousItemTypes_returnsExpectedLeafWithoutTrailingSlash() {
+    assertThat(UriUtil.getLeafName(GcsItemId.ROOT)).isEmpty();
+    assertThat(UriUtil.getLeafName(bucketId(TEST_BUCKET))).hasValue(TEST_BUCKET);
+    assertThat(UriUtil.getLeafName(objectId("file.txt"))).hasValue("file.txt");
+    assertThat(UriUtil.getLeafName(objectId("a/b/file.txt"))).hasValue("file.txt");
+    assertThat(UriUtil.getLeafName(objectId("dir/"))).hasValue("dir");
+    assertThat(UriUtil.getLeafName(objectId("a/b/dir/"))).hasValue("dir");
+    assertThat(UriUtil.getLeafName(objectId("/"))).isEmpty();
+    assertThrows(NullPointerException.class, () -> UriUtil.getLeafName(null));
+  }
+
+  @Test
+  void isSubdirectory_sameBucketAndBoundaryCases_returnsExpectedResult() {
+    GcsItemId bucket = bucketId(TEST_BUCKET);
+    GcsItemId otherBucket = bucketId("other-bucket");
+    GcsItemId dirA = objectId("a/");
+    GcsItemId otherBucketChild =
+        GcsItemId.builder().setBucketName("other-bucket").setObjectName("a/sub/").build();
+
+    assertThat(UriUtil.isSubdirectory(dirA, objectId("a/sub/file"))).isTrue();
+    assertThat(UriUtil.isSubdirectory(bucket, dirA)).isTrue();
+    assertThat(UriUtil.isSubdirectory(dirA, dirA)).isFalse();
+    assertThat(UriUtil.isSubdirectory(dirA, objectId("ab/"))).isFalse();
+    assertThat(UriUtil.isSubdirectory(dirA, bucket)).isFalse();
+    assertThat(UriUtil.isSubdirectory(bucket, bucket)).isFalse();
+    assertThat(UriUtil.isSubdirectory(dirA, otherBucketChild)).isFalse();
+    assertThat(UriUtil.isSubdirectory(GcsItemId.ROOT, bucket)).isFalse();
+    assertThat(UriUtil.isSubdirectory(otherBucket, GcsItemId.ROOT)).isFalse();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", "/child", ".", "..", "sub/../escape", "sub/./file", "a//b", "a//"})
+  void validateRelativeChildPath_invalidPaths_throwsIOException(String invalidRelativePath) {
+    IOException e =
+        assertThrows(
+            IOException.class,
+            () ->
+                UriUtil.validateRelativeChildPath(
+                    invalidRelativePath, objectId("src/file"), objectId("dst/")));
+
+    assertThat(e).hasMessageThat().contains("invalid relative path");
+  }
+
+  @Test
+  void resolveChildId_validFileAndDirectoryUnderBucketAndSubdir_resolvesCleanly()
+      throws IOException {
+    GcsItemId src = objectId("src/item");
+
+    assertThat(UriUtil.resolveChildId(bucketId(TEST_BUCKET), "item", src, false))
+        .isEqualTo(objectId("item"));
+    assertThat(UriUtil.resolveChildId(bucketId(TEST_BUCKET), "item", src, true))
+        .isEqualTo(objectId("item/"));
+    assertThat(UriUtil.resolveChildId(objectId("dst/"), "item", src, false))
+        .isEqualTo(objectId("dst/item"));
+    assertThat(UriUtil.resolveChildId(objectId("dst/"), "item", src, true))
+        .isEqualTo(objectId("dst/item/"));
+  }
+
+  private static GcsItemId bucketId(String bucket) {
+    return GcsItemId.builder().setBucketName(bucket).build();
+  }
+
+  private static GcsItemId objectId(String objectName) {
+    return GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(objectName).build();
   }
 }

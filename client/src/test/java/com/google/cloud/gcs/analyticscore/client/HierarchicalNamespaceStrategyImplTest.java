@@ -629,6 +629,46 @@ class HierarchicalNamespaceStrategyImplTest {
     order.verify(mockClient).deleteFolder(folderA);
   }
 
+  @Test
+  void renameDirectory_validAndSpacePaddedFolderIds_delegatesNormalizedToRenameFolder()
+      throws IOException {
+    strategy.renameDirectory(itemIdWithGen("a/src", 5L), createGcsItemId("a/dst"));
+    strategy.renameDirectory(createGcsItemId(" dir/"), createGcsItemId("dir /"));
+
+    verify(mockClient).renameFolder(createGcsItemId("a/src/"), createGcsItemId("a/dst/"));
+    verify(mockClient).renameFolder(createGcsItemId(" dir/"), createGcsItemId("dir /"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {".", "..", "a/./b/", "a/../b/"})
+  void renameDirectory_dotSegmentInSourceOrDestination_throwsIOExceptionWithoutCallingClient(
+      String invalidPath) {
+    IOException srcEx =
+        assertThrows(
+            IOException.class,
+            () ->
+                strategy.renameDirectory(createGcsItemId(invalidPath), createGcsItemId("clean/")));
+    assertThat(srcEx).hasMessageThat().contains("source contains '.' or '..' path segment");
+
+    IOException dstEx =
+        assertThrows(
+            IOException.class,
+            () ->
+                strategy.renameDirectory(createGcsItemId("clean/"), createGcsItemId(invalidPath)));
+    assertThat(dstEx).hasMessageThat().contains("destination contains '.' or '..' path segment");
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"/", "/dst/", "a//", "a//b/"})
+  void renameDirectory_malformedDestinationSlashes_throwsIllegalArgumentException(
+      String invalidDst) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId("clean/"), createGcsItemId(invalidDst)));
+    verifyNoInteractions(mockClient);
+  }
+
   private HierarchicalNamespaceStrategyImpl createSyncStrategy(boolean recursiveDeleteEnabled) {
     return new HierarchicalNamespaceStrategyImpl(
         mockClient,
