@@ -625,6 +625,87 @@ class FakeGcsClientImplTest {
   }
 
   @Test
+  void getFolderInfo_folderWithSpaces_returnsFolderInfo() throws IOException {
+    String bucketName = "hns-get-space-bucket";
+    fakeGcsClient.createFolder(id(bucketName, " a / b /"), true);
+
+    GcsItemInfo folderInfo = fakeGcsClient.getFolderInfo(id(bucketName, " a / b "));
+
+    assertThat(folderInfo.getItemType()).isEqualTo(GcsItemInfo.ItemType.NATIVE_FOLDER);
+    assertThat(folderInfo.getItemId()).isEqualTo(id(bucketName, " a / b /"));
+  }
+
+  @Test
+  void getFolderInfo_trailingDoubleSlash_doesNotMatchParentFolder() throws IOException {
+    String bucketName = "hns-get-double-slash-bucket";
+    fakeGcsClient.createFolder(id(bucketName, "x/"), true);
+
+    assertThrows(
+        FileNotFoundException.class, () -> fakeGcsClient.getFolderInfo(id(bucketName, "x//")));
+  }
+
+  @Test
+  void getFolderInfo_emptySegmentFolder_returnsFolderInfo() throws IOException {
+    String bucketName = "hns-get-empty-segment-bucket";
+    Instant t1 = Instant.ofEpochSecond(1_700_000_000L);
+    Instant t2 = t1.plusSeconds(60L);
+    AtomicReference<Instant> currentInstant = new AtomicReference<>(t1);
+    FakeGcsClientImpl clockedClient = newClockedClient(currentInstant);
+    try {
+      clockedClient.createFolder(id(bucketName, "x/"), false);
+      currentInstant.set(t2);
+      clockedClient
+          .lazyGetStorageControlClient()
+          .createFolder(
+              CreateFolderRequest.newBuilder()
+                  .setParent("projects/_/buckets/" + bucketName)
+                  .setFolderId("x//")
+                  .setRecursive(false)
+                  .build());
+
+      GcsItemInfo folderInfo = clockedClient.getFolderInfo(id(bucketName, "x//"));
+
+      assertThat(folderInfo.getItemType()).isEqualTo(GcsItemInfo.ItemType.NATIVE_FOLDER);
+      assertThat(folderInfo.getItemId()).isEqualTo(id(bucketName, "x//"));
+      // Distinct creation times prove the lookup resolved "x//" itself, not its parent "x/".
+      assertThat(folderInfo.getCreationTime()).isEqualTo(t2.toEpochMilli());
+    } finally {
+      clockedClient.close();
+    }
+  }
+
+  private static FakeGcsClientImpl newClockedClient(AtomicReference<Instant> currentInstant) {
+    Clock clock =
+        new Clock() {
+          @Override
+          public ZoneId getZone() {
+            return ZoneOffset.UTC;
+          }
+
+          @Override
+          public Clock withZone(ZoneId zone) {
+            return this;
+          }
+
+          @Override
+          public Instant instant() {
+            return currentInstant.get();
+          }
+        };
+    GcsFileSystemOptions options = GcsFileSystemOptions.builder().build();
+    return new FakeGcsClientImpl(
+        options.getGcsClientOptions(),
+        Suppliers.ofInstance(Executors.newSingleThreadExecutor()),
+        new Telemetry(ImmutableList.of()),
+        new AnalyticsCacheManager(options.getGcsCacheOptions()).getBucketPropertiesCache()) {
+      @Override
+      protected StorageControlClient createStorageControlClient(Optional<Credentials> credentials) {
+        return StorageControlClient.create(new FakeStorageControlStub(storage, clock));
+      }
+    };
+  }
+
+  @Test
   void createFolder_duplicateFolder_throwsFileAlreadyExistsException() throws IOException {
     GcsItemId folderId =
         GcsItemId.builder().setBucketName("hns-fake-bucket").setObjectName("dup/").build();
