@@ -2110,6 +2110,88 @@ class GcsReadChannelTest {
     assertThat(exception).hasMessageThat().contains("Invalid encryption key");
   }
 
+  @Test
+  void readVectored_allocatorThrowsOutOfMemoryError_failsRangeWithError() throws Exception {
+    GcsItemId itemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
+    String objectData = "hello world";
+    GcsItemInfo itemInfo =
+        GcsItemInfo.builder()
+            .setItemId(itemId)
+            .setSize(objectData.length())
+            .setContentGeneration(0L)
+            .build();
+    StorageTestUtils.createBlobInStorage(
+        storage, BlobId.of(TEST_BUCKET, TEST_OBJECT, 0L), objectData);
+    OutOfMemoryError error = new OutOfMemoryError("simulated OOM");
+    ExecutorService directExecutor = MoreExecutors.newDirectExecutorService();
+    ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5));
+
+    OutOfMemoryError thrown;
+    try (GcsReadChannel gcsReadChannel =
+        new GcsReadChannel(
+            storage, itemInfo, TEST_GCS_READ_OPTIONS, () -> directExecutor, telemetry)) {
+      thrown =
+          assertThrows(
+              OutOfMemoryError.class,
+              () ->
+                  gcsReadChannel.readVectored(
+                      ranges,
+                      size -> {
+                        throw error;
+                      }));
+    }
+
+    assertThat(thrown).isSameInstanceAs(error);
+    ExecutionException rangeException =
+        assertThrows(
+            ExecutionException.class,
+            () -> ranges.get(0).getByteBufferFuture().get(5, TimeUnit.SECONDS));
+    assertThat(rangeException).hasCauseThat().isSameInstanceAs(error);
+  }
+
+  @Test
+  void readVectored_metadataAccessorThrowsError_failsRangeWithError() throws Exception {
+    GcsItemId itemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
+    Storage mockStorage = Mockito.mock(Storage.class);
+    ReflectiveReadChannel mockReadChannel = Mockito.mock(ReflectiveReadChannel.class);
+    Mockito.when(
+            mockStorage.reader(
+                Mockito.any(BlobId.class), Mockito.any(Storage.BlobSourceOption[].class)))
+        .thenReturn(Mockito.mock(ReadChannel.class), mockReadChannel);
+    Mockito.when(mockReadChannel.isOpen()).thenReturn(true);
+    Mockito.when(mockReadChannel.read(Mockito.any(ByteBuffer.class)))
+        .thenAnswer(
+            invocation -> {
+              ByteBuffer buf = invocation.getArgument(0);
+              int bytesToRead = buf.remaining();
+              buf.put(new byte[bytesToRead]);
+              return bytesToRead;
+            });
+    LinkageError error = new LinkageError("metadata linkage error");
+    Mockito.when(mockReadChannel.getStorageObject()).thenThrow(error);
+    ExecutorService directExecutor = MoreExecutors.newDirectExecutorService();
+    ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5));
+
+    LinkageError thrown;
+    try (GcsReadChannel gcsReadChannel =
+        new GcsReadChannel(
+            mockStorage, itemId, TEST_GCS_READ_OPTIONS, () -> directExecutor, telemetry)) {
+      thrown =
+          assertThrows(
+              LinkageError.class, () -> gcsReadChannel.readVectored(ranges, ByteBuffer::allocate));
+    }
+
+    assertThat(thrown).isSameInstanceAs(error);
+    ExecutionException rangeException =
+        assertThrows(
+            ExecutionException.class,
+            () -> ranges.get(0).getByteBufferFuture().get(5, TimeUnit.SECONDS));
+    assertThat(rangeException).hasCauseThat().isSameInstanceAs(error);
+    Mockito.verify(mockReadChannel).close();
+  }
+
   private static Storage storageReturningBytesThenEof(int bytesBeforeEof, long objectSize)
       throws IOException {
     StorageObject storageObject =
