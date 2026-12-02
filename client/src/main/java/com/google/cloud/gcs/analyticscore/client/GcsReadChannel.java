@@ -461,14 +461,16 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
 
   protected void updateGcsItemMetadata(ExtractedMetadata metadata) throws IOException {
     Optional<Long> pinnedGeneration = itemId.getContentGeneration().filter(gen -> gen > 0L);
-    long genToSet =
-        metadata.getGeneration() > 0
-            ? metadata.getGeneration()
-            : pinnedGeneration.orElseGet(
-                () ->
-                    metadata.getGeneration() >= 0
-                        ? metadata.getGeneration()
-                        : itemId.getContentGeneration().orElse(-1L));
+    long genToSet;
+    if (metadata.getGeneration() > 0) {
+      genToSet = metadata.getGeneration();
+    } else if (pinnedGeneration.isPresent()) {
+      genToSet = pinnedGeneration.get();
+    } else if (metadata.getGeneration() >= 0) {
+      genToSet = metadata.getGeneration();
+    } else {
+      genToSet = itemId.getContentGeneration().orElse(-1L);
+    }
 
     GcsItemId.Builder itemIdBuilder = GcsItemId.builder().setBucketName(itemId.getBucketName());
     itemId.getObjectName().ifPresent(itemIdBuilder::setObjectName);

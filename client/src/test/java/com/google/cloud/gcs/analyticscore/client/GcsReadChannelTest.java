@@ -1559,8 +1559,9 @@ class GcsReadChannelTest {
         .thenAnswer(
             invocation -> {
               ByteBuffer dst = invocation.getArgument(0);
-              dst.put(payload, 0, Math.min(dst.remaining(), payload.length));
-              return Math.min(dst.capacity(), payload.length);
+              int bytesToCopy = Math.min(dst.remaining(), payload.length);
+              dst.put(payload, 0, bytesToCopy);
+              return bytesToCopy;
             });
     Mockito.when(mockReadChannel.getStorageObject()).thenReturn(storageObject);
 
