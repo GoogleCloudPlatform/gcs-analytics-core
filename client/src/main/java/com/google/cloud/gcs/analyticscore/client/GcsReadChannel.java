@@ -36,6 +36,7 @@ import java.nio.channels.ClosedChannelException;
 import java.nio.channels.SeekableByteChannel;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.function.IntFunction;
 import javax.annotation.Nullable;
@@ -157,6 +158,7 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
 
   private int readNextChunk(ByteBuffer dst) throws IOException {
     syncStrategyItemInfo();
+    int startPosition = dst.position();
     int bytesRead;
     try {
       ReadChannel sdkChannel = strategy.getReadChannel(gcsReadChannelPosition, dst.remaining());
@@ -165,7 +167,12 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
       rethrowAsFileNotFoundIf404(e);
       throw e;
     }
-    extractMetadataAfterRead(this.strategy, /* responseReceived= */ true);
+    try {
+      extractMetadataAfterRead(this.strategy, /* responseReceived= */ true);
+    } catch (IOException | RuntimeException e) {
+      dst.position(startPosition);
+      throw e;
+    }
     if (bytesRead >= 0) {
       gcsReadChannelPosition += bytesRead;
       strategy.position(gcsReadChannelPosition);
@@ -431,7 +438,8 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     }
   }
 
-  private boolean extractMetadataAfterRead(ReadStrategy strategy, boolean responseReceived) {
+  private boolean extractMetadataAfterRead(ReadStrategy strategy, boolean responseReceived)
+      throws IOException {
     if (hasResolvedSize(itemInfo) || metadataExtractionAttempted) {
       return hasResolvedSize(itemInfo);
     }
@@ -451,11 +459,16 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     }
   }
 
-  protected void updateGcsItemMetadata(ExtractedMetadata metadata) {
+  protected void updateGcsItemMetadata(ExtractedMetadata metadata) throws IOException {
+    Optional<Long> pinnedGeneration = itemId.getContentGeneration().filter(gen -> gen > 0L);
     long genToSet =
-        metadata.getGeneration() >= 0
+        metadata.getGeneration() > 0
             ? metadata.getGeneration()
-            : itemId.getContentGeneration().orElse(-1L);
+            : pinnedGeneration.orElseGet(
+                () ->
+                    metadata.getGeneration() >= 0
+                        ? metadata.getGeneration()
+                        : itemId.getContentGeneration().orElse(-1L));
 
     GcsItemId.Builder itemIdBuilder = GcsItemId.builder().setBucketName(itemId.getBucketName());
     itemId.getObjectName().ifPresent(itemIdBuilder::setObjectName);
@@ -470,7 +483,20 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     applyItemInfo(itemInfoBuilder.setItemId(itemIdBuilder.build()).build());
   }
 
-  private void applyItemInfo(GcsItemInfo resolvedItemInfo) {
+  private void applyItemInfo(GcsItemInfo resolvedItemInfo) throws IOException {
+    Optional<Long> pinnedGeneration = itemId.getContentGeneration().filter(gen -> gen > 0L);
+    if (pinnedGeneration.isPresent()
+        && (!pinnedGeneration.equals(resolvedItemInfo.getContentGeneration())
+            || !pinnedGeneration.equals(resolvedItemInfo.getItemId().getContentGeneration()))) {
+      throw new IOException(
+          String.format(
+              "Resolved item info generation mismatch for %s: expected %d, got itemInfo=%s,"
+                  + " itemId=%s",
+              itemId,
+              pinnedGeneration.get(),
+              resolvedItemInfo.getContentGeneration().orElse(null),
+              resolvedItemInfo.getItemId().getContentGeneration().orElse(null)));
+    }
     itemInfo = resolvedItemInfo;
     itemId = resolvedItemInfo.getItemId();
   }

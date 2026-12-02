@@ -55,6 +55,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -1329,6 +1330,319 @@ class GcsReadChannelTest {
 
     assertThat(gcsReadChannel.size()).isEqualTo(objectData.length());
     assertThat(gcsReadChannel.getItemInfo().getContentGeneration()).isEqualTo(Optional.of(123L));
+  }
+
+  @Test
+  void size_pinnedItemId_providerReturnsMismatchedGeneration_throwsIOExceptionAndPreservesPin()
+      throws IOException {
+    GcsItemId mismatchedItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(2L)
+            .build();
+    GcsItemInfo mismatchedInfo =
+        GcsItemInfo.builder()
+            .setItemId(mismatchedItemId)
+            .setSize(11L)
+            .setContentGeneration(2L)
+            .build();
+
+    assertPinnedProviderRejectionPreservesPin(mismatchedInfo);
+  }
+
+  @Test
+  void size_pinnedItemId_providerReturnsEmptyGeneration_throwsIOExceptionAndPreservesPin()
+      throws IOException {
+    GcsItemId unversionedItemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
+    GcsItemInfo unversionedInfo =
+        GcsItemInfo.builder().setItemId(unversionedItemId).setSize(11L).build();
+
+    assertPinnedProviderRejectionPreservesPin(unversionedInfo);
+  }
+
+  @Test
+  void size_pinnedItemId_extractedMetadataHasMismatchedGeneration_throwsIOException()
+      throws IOException {
+    GcsItemId pinnedItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(1L)
+            .build();
+    StorageObject storageObject =
+        new StorageObject().setSize(BigInteger.valueOf(11L)).setGeneration(2L);
+    Storage mockStorage = Mockito.mock(Storage.class);
+    ReflectiveReadChannel mockReadChannel = Mockito.mock(ReflectiveReadChannel.class);
+    Mockito.when(
+            mockStorage.reader(
+                Mockito.eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)),
+                Mockito.any(BlobSourceOption[].class)))
+        .thenReturn(mockReadChannel);
+    Mockito.when(mockReadChannel.isOpen()).thenReturn(true);
+    Mockito.when(mockReadChannel.getStorageObject()).thenReturn(storageObject);
+
+    try (GcsReadChannel channel =
+        new GcsReadChannel(
+            mockStorage, pinnedItemId, TEST_GCS_READ_OPTIONS, executorServiceSupplier, telemetry)) {
+      IOException e = assertThrows(IOException.class, channel::size);
+
+      assertThat(e).hasMessageThat().contains("generation mismatch");
+      assertThat(channel.getItemInfo()).isNull();
+    }
+  }
+
+  @Test
+  void size_zeroContentGeneration_providerReturnsPositiveGeneration_succeedsAndAdoptsGeneration()
+      throws IOException {
+    GcsItemId zeroGenItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(0L)
+            .build();
+    GcsItemId liveItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(2L)
+            .build();
+    byte[] liveBytes = "live-object".getBytes(StandardCharsets.UTF_8);
+    GcsItemInfo liveInfo =
+        GcsItemInfo.builder()
+            .setItemId(liveItemId)
+            .setSize(liveBytes.length)
+            .setContentGeneration(2L)
+            .build();
+    Storage mockStorage = Mockito.mock(Storage.class);
+    ReadChannel mockReadChannel = Mockito.mock(ReadChannel.class);
+    Mockito.when(
+            mockStorage.reader(
+                Mockito.eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 2L)),
+                Mockito.any(BlobSourceOption[].class)))
+        .thenReturn(mockReadChannel);
+    Mockito.when(mockReadChannel.isOpen()).thenReturn(true);
+    Mockito.when(mockReadChannel.read(Mockito.any(ByteBuffer.class)))
+        .thenAnswer(
+            invocation -> {
+              ByteBuffer dst = invocation.getArgument(0);
+              dst.put(liveBytes);
+              return liveBytes.length;
+            });
+    GcsReadOptions randomOptions =
+        TEST_GCS_READ_OPTIONS.toBuilder().setFileAccessPattern(FileAccessPattern.RANDOM).build();
+    AtomicReference<GcsItemId> requestedId = new AtomicReference<>();
+
+    try (GcsReadChannel channel =
+        new GcsReadChannel(
+            mockStorage,
+            zeroGenItemId,
+            randomOptions,
+            executorServiceSupplier,
+            telemetry,
+            id -> {
+              requestedId.set(id);
+              return liveInfo;
+            })) {
+      assertThat(channel.size()).isEqualTo(liveBytes.length);
+      assertThat(requestedId.get()).isEqualTo(zeroGenItemId);
+      assertThat(channel.getItemInfo()).isEqualTo(liveInfo);
+
+      ByteBuffer dst = ByteBuffer.allocate(liveBytes.length);
+      int bytesRead = channel.read(dst);
+      assertThat(bytesRead).isEqualTo(liveBytes.length);
+      assertThat(new String(dst.array(), StandardCharsets.UTF_8)).isEqualTo("live-object");
+    }
+
+    Mockito.verify(mockStorage)
+        .reader(
+            Mockito.eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 2L)),
+            Mockito.any(BlobSourceOption[].class));
+  }
+
+  @Test
+  void size_pinnedItemId_extractedMetadataHasZeroGeneration_preservesPinnedGeneration()
+      throws IOException {
+    GcsItemId pinnedItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(123L)
+            .build();
+    StorageObject storageObject =
+        new StorageObject().setSize(BigInteger.valueOf(11L)).setGeneration(0L);
+    Storage mockStorage = Mockito.mock(Storage.class);
+    ReflectiveReadChannel mockReadChannel = Mockito.mock(ReflectiveReadChannel.class);
+    Mockito.when(
+            mockStorage.reader(
+                Mockito.eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 123L)),
+                Mockito.any(BlobSourceOption[].class)))
+        .thenReturn(mockReadChannel);
+    Mockito.when(mockReadChannel.isOpen()).thenReturn(true);
+    Mockito.when(mockReadChannel.getStorageObject()).thenReturn(storageObject);
+
+    try (GcsReadChannel channel =
+        new GcsReadChannel(
+            mockStorage, pinnedItemId, TEST_GCS_READ_OPTIONS, executorServiceSupplier, telemetry)) {
+      assertThat(channel.size()).isEqualTo(11L);
+      assertThat(channel.getItemInfo().getContentGeneration()).hasValue(123L);
+      assertThat(channel.getItemInfo().getItemId().getContentGeneration()).hasValue(123L);
+    }
+  }
+
+  @Test
+  void read_pinnedItemId_extractedMetadataHasMismatchedGeneration_resetsBufferAndChannelPosition()
+      throws IOException {
+    GcsItemId pinnedItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(1L)
+            .build();
+    byte[] payload = "version-two".getBytes(StandardCharsets.UTF_8);
+    StorageObject storageObject =
+        new StorageObject().setSize(BigInteger.valueOf(payload.length)).setGeneration(2L);
+    Storage mockStorage = Mockito.mock(Storage.class);
+    ReflectiveReadChannel mockReadChannel = Mockito.mock(ReflectiveReadChannel.class);
+    Mockito.when(
+            mockStorage.reader(
+                Mockito.eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)),
+                Mockito.any(BlobSourceOption[].class)))
+        .thenReturn(mockReadChannel);
+    Mockito.when(mockReadChannel.isOpen()).thenReturn(true);
+    Mockito.when(mockReadChannel.read(Mockito.any(ByteBuffer.class)))
+        .thenAnswer(
+            invocation -> {
+              ByteBuffer dst = invocation.getArgument(0);
+              dst.put(payload);
+              return payload.length;
+            });
+    Mockito.when(mockReadChannel.getStorageObject()).thenReturn(storageObject);
+
+    try (GcsReadChannel channel =
+        new GcsReadChannel(
+            mockStorage, pinnedItemId, TEST_GCS_READ_OPTIONS, executorServiceSupplier, telemetry)) {
+      ByteBuffer dst = ByteBuffer.allocate(payload.length + 2);
+      dst.position(2);
+
+      IOException e = assertThrows(IOException.class, () -> channel.read(dst));
+
+      assertThat(e).hasMessageThat().contains("generation mismatch");
+      assertThat(dst.position()).isEqualTo(2);
+      assertThat(channel.position()).isEqualTo(0L);
+      assertThat(channel.getItemInfo()).isNull();
+    }
+  }
+
+  @Test
+  void readVectored_pinnedItemId_extractedMetadataHasMismatchedGeneration_failsRangeFutures()
+      throws Exception {
+    GcsItemId pinnedItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(1L)
+            .build();
+    byte[] payload = "version-two".getBytes(StandardCharsets.UTF_8);
+    StorageObject storageObject =
+        new StorageObject().setSize(BigInteger.valueOf(payload.length)).setGeneration(2L);
+    Storage mockStorage = Mockito.mock(Storage.class);
+    ReflectiveReadChannel mockReadChannel = Mockito.mock(ReflectiveReadChannel.class);
+    Mockito.when(
+            mockStorage.reader(
+                Mockito.eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)),
+                Mockito.any(BlobSourceOption[].class)))
+        .thenReturn(mockReadChannel);
+    Mockito.when(mockReadChannel.isOpen()).thenReturn(true);
+    Mockito.when(mockReadChannel.read(Mockito.any(ByteBuffer.class)))
+        .thenAnswer(
+            invocation -> {
+              ByteBuffer dst = invocation.getArgument(0);
+              dst.put(payload, 0, Math.min(dst.remaining(), payload.length));
+              return Math.min(dst.capacity(), payload.length);
+            });
+    Mockito.when(mockReadChannel.getStorageObject()).thenReturn(storageObject);
+
+    try (GcsReadChannel channel =
+        new GcsReadChannel(
+            mockStorage, pinnedItemId, TEST_GCS_READ_OPTIONS, executorServiceSupplier, telemetry)) {
+      ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5));
+
+      channel.readVectored(ranges, ByteBuffer::allocate);
+
+      ExecutionException e =
+          assertThrows(ExecutionException.class, () -> ranges.get(0).getByteBufferFuture().get());
+      assertThat(e).hasCauseThat().isInstanceOf(IOException.class);
+      assertThat(e.getCause().getCause()).isInstanceOf(IOException.class);
+      assertThat(e.getCause().getCause()).hasMessageThat().contains("generation mismatch");
+      assertThat(channel.getItemInfo()).isNull();
+    }
+  }
+
+  private void assertPinnedProviderRejectionPreservesPin(GcsItemInfo resolvedInfo)
+      throws IOException {
+    GcsItemId pinnedItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(1L)
+            .build();
+    byte[] pinnedBytes = "pinned".getBytes(StandardCharsets.UTF_8);
+    Storage mockStorage = Mockito.mock(Storage.class);
+    ReadChannel mockReadChannel = Mockito.mock(ReadChannel.class);
+    Mockito.when(
+            mockStorage.reader(
+                Mockito.eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)),
+                Mockito.any(BlobSourceOption[].class)))
+        .thenReturn(mockReadChannel);
+    Mockito.when(mockReadChannel.isOpen()).thenReturn(true);
+    Mockito.when(mockReadChannel.read(Mockito.any(ByteBuffer.class)))
+        .thenAnswer(
+            invocation -> {
+              ByteBuffer dst = invocation.getArgument(0);
+              dst.put(pinnedBytes);
+              return pinnedBytes.length;
+            });
+    GcsReadOptions randomOptions =
+        TEST_GCS_READ_OPTIONS.toBuilder().setFileAccessPattern(FileAccessPattern.RANDOM).build();
+    AtomicReference<GcsItemId> requestedId = new AtomicReference<>();
+
+    try (GcsReadChannel channel =
+        new GcsReadChannel(
+            mockStorage,
+            pinnedItemId,
+            randomOptions,
+            executorServiceSupplier,
+            telemetry,
+            id -> {
+              requestedId.set(id);
+              return resolvedInfo;
+            })) {
+      IOException e = assertThrows(IOException.class, channel::size);
+
+      assertThat(e).hasMessageThat().contains("generation mismatch");
+      assertThat(requestedId.get()).isEqualTo(pinnedItemId);
+      assertThat(channel.getItemInfo()).isNull();
+
+      ByteBuffer dst = ByteBuffer.allocate(pinnedBytes.length);
+      int bytesRead = channel.read(dst);
+
+      assertThat(bytesRead).isEqualTo(pinnedBytes.length);
+      assertThat(new String(dst.array(), StandardCharsets.UTF_8)).isEqualTo("pinned");
+    }
+
+    Mockito.verify(mockStorage)
+        .reader(
+            Mockito.eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)),
+            Mockito.any(BlobSourceOption[].class));
+    Mockito.verify(mockStorage, Mockito.never())
+        .reader(
+            Mockito.eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 2L)),
+            Mockito.any(BlobSourceOption[].class));
+    Mockito.verify(mockStorage, Mockito.never())
+        .reader(
+            Mockito.eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), Mockito.any(BlobSourceOption[].class));
   }
 
   @Test
