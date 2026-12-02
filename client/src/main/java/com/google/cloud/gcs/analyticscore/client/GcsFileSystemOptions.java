@@ -15,6 +15,8 @@
  */
 package com.google.cloud.gcs.analyticscore.client;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
 import com.google.auto.value.AutoValue;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsAuthOptions;
 import com.google.cloud.gcs.analyticscore.common.ConfigurationUtil;
@@ -139,7 +141,7 @@ public abstract class GcsFileSystemOptions {
     optionsBuilder.setAnalyticsCoreTelemetryOptions(
         TelemetryOptions.createFromOptions(analyticsCoreOptions, prefix + "analytics-core."));
 
-    return optionsBuilder.build();
+    return optionsBuilder.build(prefix);
   }
 
   /** Builder for {@link GcsFileSystemOptions}. */
@@ -172,6 +174,29 @@ public abstract class GcsFileSystemOptions {
 
     public abstract Builder setAnalyticsCoreTelemetryOptions(TelemetryOptions telemetryOptions);
 
-    public abstract GcsFileSystemOptions build();
+    abstract GcsFileSystemOptions autoBuild();
+
+    /**
+     * Builds and validates the file system options.
+     *
+     * @throws IllegalArgumentException If the read thread count is not positive.
+     */
+    public GcsFileSystemOptions build() {
+      return build("");
+    }
+
+    /**
+     * Builds and validates the file system options, reporting violations against the prefixed
+     * configuration key that caused them.
+     */
+    private GcsFileSystemOptions build(String prefix) {
+      GcsFileSystemOptions options = autoBuild();
+      checkArgument(
+          options.getReadThreadCount() > 0,
+          "%s=%s must be positive",
+          prefix + READ_THREAD_COUNT_KEY,
+          options.getReadThreadCount());
+      return options;
+    }
   }
 }
