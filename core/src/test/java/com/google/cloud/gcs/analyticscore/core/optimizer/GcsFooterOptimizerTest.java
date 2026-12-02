@@ -772,14 +772,8 @@ class GcsFooterOptimizerTest {
   }
 
   @Test
-  void read_itemInfoResolvedBySizeCall_usesGenerationPinnedItemIdAsCacheKey() throws IOException {
+  void read_itemInfoResolvedBySizeCall_keepsSpeculativeFooterLocal() throws IOException {
     optimizer.onOpen(ITEM_ID, mockCacheManager);
-    when(mockCacheManager.getFooter(any(), any()))
-        .thenAnswer(
-            invocation ->
-                invocation
-                    .getArgument(1, AnalyticsCacheManager.FooterLoader.class)
-                    .load(invocation.getArgument(0)));
     AtomicBoolean sizeCalled = new AtomicBoolean(false);
     VectoredSeekableByteChannel mockSource =
         fakeChannel(testData.length, new AtomicInteger(0), /* itemInfo= */ null);
@@ -791,12 +785,18 @@ class GcsFooterOptimizerTest {
             });
     when(mockSource.getItemInfo())
         .thenAnswer(invocation -> sizeCalled.get() ? PINNED_ITEM_INFO : null);
-    int unused = optimizer.read(992, ByteBuffer.allocate(8), mockSource);
+    ByteBuffer firstDst = ByteBuffer.allocate(8);
+    int firstBytesRead = optimizer.read(992, firstDst, mockSource);
 
-    int bytesRead = optimizer.read(992, ByteBuffer.allocate(8), mockSource);
+    ByteBuffer secondDst = ByteBuffer.allocate(8);
+    int secondBytesRead = optimizer.read(992, secondDst, mockSource);
 
-    assertThat(bytesRead).isEqualTo(8);
-    verify(mockCacheManager).getFooter(eq(PINNED_ITEM_ID), any());
+    assertThat(firstBytesRead).isEqualTo(8);
+    assertThat(firstDst.array()).isEqualTo(bytesAt(992, 8));
+    assertThat(secondBytesRead).isEqualTo(8);
+    assertThat(secondDst.array()).isEqualTo(bytesAt(992, 8));
+    verify(mockCacheManager, never()).getFooter(any(), any());
+    verify(telemetry, times(1)).recordMetric(eq(Metric.FOOTER_PREFETCH_HIT), eq(1L), any());
   }
 
   @Test
@@ -1093,6 +1093,148 @@ class GcsFooterOptimizerTest {
 
     assertThat(bytesRead).isEqualTo(0);
     verify(telemetry, never()).recordMetric(eq(Metric.FOOTER_CACHE_HIT), anyLong(), any());
+  }
+
+  @Test
+  void read_fileSizeUnknown_itemInfoResolvedBySizeCall_doesNotPopulateSharedFooterCache()
+      throws IOException {
+    AnalyticsCacheManager realCacheManager =
+        new AnalyticsCacheManager(GcsCacheOptions.builder().setFooterCacheEnabled(true).build());
+    byte[] v1Data = testData;
+    byte[] v2Data = new byte[1000];
+    for (int i = 0; i < v2Data.length; i++) {
+      v2Data[i] = (byte) ((i + 77) % 256);
+    }
+
+    GcsFooterOptimizer firstStreamOptimizer = new GcsFooterOptimizer(readOptions, telemetry);
+    firstStreamOptimizer.onOpen(ITEM_ID, realCacheManager);
+    AtomicBoolean sizeCalled = new AtomicBoolean(false);
+    AtomicInteger v1ReadCount = new AtomicInteger(0);
+    VectoredSeekableByteChannel v1Source =
+        fakeChannelWithData(v1Data, v1ReadCount, /* itemInfo= */ null);
+    when(v1Source.size())
+        .thenAnswer(
+            invocation -> {
+              sizeCalled.set(true);
+              return (long) v1Data.length;
+            });
+    when(v1Source.getItemInfo())
+        .thenAnswer(invocation -> sizeCalled.get() ? PINNED_ITEM_INFO : null);
+
+    ByteBuffer v1Dst1 = ByteBuffer.allocate(8);
+    int v1BytesRead1 = firstStreamOptimizer.read(992, v1Dst1, v1Source);
+    ByteBuffer v1Dst2 = ByteBuffer.allocate(10);
+    int v1BytesRead2 = firstStreamOptimizer.read(950, v1Dst2, v1Source);
+
+    assertThat(v1BytesRead1).isEqualTo(8);
+    assertThat(v1Dst1.array()).isEqualTo(Arrays.copyOfRange(v1Data, 992, 1000));
+    assertThat(v1BytesRead2).isEqualTo(10);
+    assertThat(v1Dst2.array()).isEqualTo(Arrays.copyOfRange(v1Data, 950, 960));
+    assertThat(v1ReadCount.get()).isEqualTo(1);
+
+    GcsFooterOptimizer secondStreamOptimizer = new GcsFooterOptimizer(readOptions, telemetry);
+    secondStreamOptimizer.onOpen(PINNED_FILE_INFO, realCacheManager);
+    AtomicInteger v2ReadCount = new AtomicInteger(0);
+    VectoredSeekableByteChannel v2Source =
+        fakeChannelWithData(v2Data, v2ReadCount, PINNED_ITEM_INFO);
+
+    ByteBuffer v2Dst = ByteBuffer.allocate(10);
+    int v2BytesRead = secondStreamOptimizer.read(990, v2Dst, v2Source);
+
+    assertThat(v2BytesRead).isEqualTo(10);
+    assertThat(v2Dst.array()).isEqualTo(Arrays.copyOfRange(v2Data, 990, 1000));
+    assertThat(v2ReadCount.get()).isEqualTo(1);
+    verify(telemetry, never()).recordMetric(eq(Metric.FOOTER_CACHE_HIT), anyLong(), any());
+    verify(telemetry, times(1)).recordMetric(eq(Metric.FOOTER_PREFETCH_HIT), eq(1L), any());
+  }
+
+  @Test
+  void read_fileSizeUnknown_prePinnedIdResolvedBySizeCall_sharesFooterUnderPinnedId()
+      throws IOException {
+    optimizer.onOpen(PINNED_ITEM_ID, mockCacheManager);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
+        .thenAnswer(
+            invocation ->
+                invocation
+                    .getArgument(1, AnalyticsCacheManager.FooterLoader.class)
+                    .load(PINNED_ITEM_ID));
+    AtomicInteger dataReadCount = new AtomicInteger(0);
+    VectoredSeekableByteChannel mockSource =
+        fakeChannel(testData.length, dataReadCount, /* itemInfo= */ null);
+    when(mockSource.size()).thenReturn((long) testData.length);
+
+    ByteBuffer dst1 = ByteBuffer.allocate(8);
+    int bytesRead1 = optimizer.read(992, dst1, mockSource);
+    ByteBuffer dst2 = ByteBuffer.allocate(10);
+    int bytesRead2 = optimizer.read(950, dst2, mockSource);
+
+    assertThat(bytesRead1).isEqualTo(8);
+    assertThat(dst1.array()).isEqualTo(bytesAt(992, 8));
+    assertThat(bytesRead2).isEqualTo(10);
+    assertThat(dst2.array()).isEqualTo(bytesAt(950, 10));
+    assertThat(dataReadCount.get()).isEqualTo(1);
+    verify(mockCacheManager, times(1)).getFooter(eq(PINNED_ITEM_ID), any());
+    verify(telemetry, times(1)).recordMetric(eq(Metric.FOOTER_PREFETCH_HIT), eq(1L), any());
+  }
+
+  @Test
+  void read_fileSizeUnknown_pinnedIdWithConflictingResolvedGeneration_throwsIOException()
+      throws IOException {
+    optimizer.onOpen(PINNED_ITEM_ID, mockCacheManager);
+    GcsItemId conflictingItemId =
+        GcsItemId.builder()
+            .setBucketName("b")
+            .setObjectName("test.parquet")
+            .setContentGeneration(8L)
+            .build();
+    GcsItemInfo conflictingItemInfo =
+        GcsItemInfo.builder()
+            .setItemId(conflictingItemId)
+            .setSize(testData.length)
+            .setContentGeneration(8L)
+            .build();
+    VectoredSeekableByteChannel mockSource = mock(VectoredSeekableByteChannel.class);
+    when(mockSource.getItemInfo()).thenReturn(conflictingItemInfo);
+
+    IOException thrown =
+        assertThrows(
+            IOException.class, () -> optimizer.read(992, ByteBuffer.allocate(8), mockSource));
+
+    assertThat(thrown).hasMessageThat().contains("does not match pinned generation");
+    verify(mockCacheManager, never()).getFooter(any(), any());
+  }
+
+  @Test
+  void onOpen_negativeSentinelFileSize_triggersSizeResolution() throws IOException {
+    GcsItemInfo negativeSizeItemInfo =
+        GcsItemInfo.builder()
+            .setItemId(PINNED_ITEM_ID)
+            .setSize(-2L)
+            .setContentGeneration(7L)
+            .build();
+    GcsFileInfo negativeSizeFileInfo =
+        PINNED_FILE_INFO.toBuilder().setItemInfo(negativeSizeItemInfo).build();
+    optimizer.onOpen(negativeSizeFileInfo, mockCacheManager);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
+        .thenAnswer(
+            invocation ->
+                invocation
+                    .getArgument(1, AnalyticsCacheManager.FooterLoader.class)
+                    .load(PINNED_ITEM_ID));
+    AtomicInteger dataReadCount = new AtomicInteger(0);
+    VectoredSeekableByteChannel mockSource = lazyMetadataChannel(dataReadCount);
+
+    ByteBuffer dst1 = ByteBuffer.allocate(8);
+    int bytesRead1 = optimizer.read(992, dst1, mockSource);
+    ByteBuffer dst2 = ByteBuffer.allocate(4);
+    int bytesRead2 = optimizer.read(900, dst2, mockSource);
+
+    assertThat(bytesRead1).isEqualTo(8);
+    assertThat(dst1.array()).isEqualTo(bytesAt(992, 8));
+    assertThat(bytesRead2).isEqualTo(4);
+    assertThat(dst2.array()).isEqualTo(bytesAt(900, 4));
+    assertThat(dataReadCount.get()).isEqualTo(1);
+    verify(mockCacheManager).getFooter(eq(PINNED_ITEM_ID), any());
   }
 
   private VectoredSeekableByteChannel lazyMetadataChannel(AtomicInteger dataReadCount)

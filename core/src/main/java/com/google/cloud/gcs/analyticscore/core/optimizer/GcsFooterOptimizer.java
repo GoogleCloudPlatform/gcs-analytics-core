@@ -34,7 +34,13 @@ import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 
-/** A {@link FormatOptimizer} that caches and serves GCS object footers (e.g., for Parquet). */
+/**
+ * A {@link FormatOptimizer} that caches and serves GCS object footers (e.g., for Parquet).
+ *
+ * <p>Shared footer caching via {@link AnalyticsCacheManager} requires a positive pinned content
+ * generation on {@link GcsItemId}; streams without a positive generation keep prefetched footers
+ * stream-local.
+ */
 public class GcsFooterOptimizer implements FormatOptimizer {
 
   private static final int LARGE_FILE_SIZE_THRESHOLD = 1024 * 1024 * 1024; // 1 GB
@@ -55,6 +61,7 @@ public class GcsFooterOptimizer implements FormatOptimizer {
   private boolean speculativeReadAttempted = false;
   private ByteBuffer pendingSpeculativeBuffer;
   private long pendingSpeculativeStartPosition = -1;
+  private boolean pendingSpeculativeShareable = false;
 
   public GcsFooterOptimizer(GcsReadOptions readOptions, Telemetry telemetry) {
     this.readOptions = checkNotNull(readOptions, "readOptions cannot be null");
@@ -79,16 +86,16 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     this.gcsItemId = fileInfo.getItemInfo().getItemId();
     this.cacheManager = cacheManager;
     this.fileSize = fileInfo.getItemInfo().getSize();
-    this.prefetchSize = calculatePrefetchSize(fileSize, readOptions);
+    this.prefetchSize = fileSize >= 0 ? calculatePrefetchSize(fileSize, readOptions) : -1;
   }
 
   @Override
   public int read(long position, ByteBuffer dst, VectoredSeekableByteChannel source)
       throws IOException {
-    if (fileSize == -1) {
+    if (fileSize < 0) {
       resolveFileSizeFromItemInfo(source);
     }
-    if (fileSize == -1) {
+    if (fileSize < 0) {
       if (!speculativeReadAttempted) {
         return readWithUnknownFileSize(position, dst, source);
       }
@@ -152,16 +159,19 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     // Read through the end of the object in one request: the response resolves the object size
     // and the bytes cover the footer. Attempted once per stream, so a misfire costs one over-read.
     speculativeReadAttempted = true;
+    boolean wasPinnedBeforeRead = hasPinnedGeneration(gcsItemId);
     long startPosition = Math.max(0, position - estimatedPrefetchSize);
     ByteBuffer prefetchedBuffer = readToEndOfObject(startPosition, estimatedPrefetchSize, source);
     resolveFileSizeFromItemInfo(source);
     if (prefetchedBuffer == null) {
-      return fileSize != -1 && position >= fileSize ? -1 : 0;
+      return fileSize >= 0 && position >= fileSize ? -1 : 0;
     }
 
     pendingSpeculativeBuffer = prefetchedBuffer;
     pendingSpeculativeStartPosition = startPosition;
-    if (fileSize == -1) {
+    pendingSpeculativeShareable =
+        wasPinnedBeforeRead || (fileSize >= 0 && hasPinnedGeneration(gcsItemId));
+    if (fileSize < 0) {
       return copyOut(prefetchedBuffer, startPosition, position, dst);
     }
     adoptPendingSpeculativeBuffer();
@@ -179,7 +189,9 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     if (prefetchedBuffer == null) {
       return;
     }
+    boolean shareable = pendingSpeculativeShareable;
     pendingSpeculativeBuffer = null;
+    pendingSpeculativeShareable = false;
     long startPosition = pendingSpeculativeStartPosition;
     if (prefetchSize <= 0 || startPosition + prefetchedBuffer.limit() != fileSize) {
       return;
@@ -188,8 +200,13 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     // A network fetch happened regardless of whether the shared cache already held this footer.
     telemetry.recordMetric(Metric.FOOTER_CACHE_MISS, 1L, Collections.emptyMap());
     ByteBuffer canonicalFooter = toCanonicalFooter(startPosition, prefetchedBuffer);
-    adoptFooterBuffer(
-        canonicalFooter == null ? prefetchedBuffer : shareFooterIfGenerationKnown(canonicalFooter));
+    ByteBuffer footerToAdopt;
+    if (canonicalFooter == null) {
+      footerToAdopt = prefetchedBuffer;
+    } else {
+      footerToAdopt = shareable ? shareFooterIfGenerationKnown(canonicalFooter) : canonicalFooter;
+    }
+    adoptFooterBuffer(footerToAdopt);
   }
 
   private ByteBuffer shareFooterIfGenerationKnown(ByteBuffer canonicalFooter) throws IOException {
@@ -269,9 +286,9 @@ public class GcsFooterOptimizer implements FormatOptimizer {
   private void resolveFileSizeExplicitly(VectoredSeekableByteChannel source) throws IOException {
     long size = source.size();
     resolveFileSizeFromItemInfo(source);
-    if (fileSize == -1) {
+    if (fileSize < 0) {
       fileSize = size;
-      prefetchSize = calculatePrefetchSize(fileSize, readOptions);
+      prefetchSize = fileSize >= 0 ? calculatePrefetchSize(fileSize, readOptions) : -1;
     }
   }
 
@@ -317,16 +334,26 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     }
   }
 
-  private void resolveFileSizeFromItemInfo(VectoredSeekableByteChannel source) {
+  private void resolveFileSizeFromItemInfo(VectoredSeekableByteChannel source) throws IOException {
     GcsItemInfo itemInfo = source.getItemInfo();
     if (itemInfo == null || itemInfo.getSize() < 0) {
       return;
     }
+    GcsItemId resolvedItemId = itemInfo.getItemId();
+    if (hasPinnedGeneration(this.gcsItemId)) {
+      if (hasPinnedGeneration(resolvedItemId)
+          && !this.gcsItemId.getContentGeneration().equals(resolvedItemId.getContentGeneration())) {
+        throw new IOException(
+            String.format(
+                "Resolved item generation %s does not match pinned generation %s.",
+                resolvedItemId.getContentGeneration().orElse(-1L),
+                this.gcsItemId.getContentGeneration().orElse(-1L)));
+      }
+    } else if (hasPinnedGeneration(resolvedItemId)) {
+      this.gcsItemId = resolvedItemId;
+    }
     fileSize = itemInfo.getSize();
     prefetchSize = calculatePrefetchSize(fileSize, readOptions);
-    if (hasPinnedGeneration(itemInfo.getItemId())) {
-      this.gcsItemId = itemInfo.getItemId();
-    }
   }
 
   private static boolean hasPinnedGeneration(GcsItemId itemId) {
