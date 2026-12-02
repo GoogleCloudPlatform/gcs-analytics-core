@@ -20,12 +20,17 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.cloud.opentelemetry.metric.GoogleCloudMetricExporter;
+import com.google.cloud.opentelemetry.metric.MetricConfiguration;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
@@ -37,9 +42,12 @@ import io.opentelemetry.api.metrics.LongHistogramBuilder;
 import io.opentelemetry.api.metrics.Meter;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
 
 class OpenTelemetryReporterTest {
 
@@ -236,6 +244,103 @@ class OpenTelemetryReporterTest {
         assertThrows(IllegalStateException.class, () -> new OpenTelemetryReporter(options));
 
     assertThat(exception).hasMessageThat().contains("Missing OpenTelemetry instance");
+  }
+
+  @Test
+  void constructor_cloudMonitoringWithNonPositiveInterval_throwsIllegalArgumentException() {
+    OpenTelemetryOptions options =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId("test-project-invalid")
+            .setExportIntervalSeconds(0)
+            .build();
+
+    assertThrows(IllegalArgumentException.class, () -> new OpenTelemetryReporter(options));
+  }
+
+  @Test
+  void constructor_cloudMonitoringGetOpenTelemetryThrowsRuntimeException_closesProvider() {
+    OpenTelemetryOptions options =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId("test-project-runtime-failure")
+            .build();
+
+    try (MockedConstruction<CloudMonitoringOpenTelemetryProvider> providerConstruction =
+        mockConstruction(
+            CloudMonitoringOpenTelemetryProvider.class,
+            (mock, context) ->
+                when(mock.getOpenTelemetry())
+                    .thenThrow(new IllegalStateException("init failed")))) {
+      IllegalStateException exception =
+          assertThrows(IllegalStateException.class, () -> new OpenTelemetryReporter(options));
+
+      assertThat(exception).hasMessageThat().isEqualTo("init failed");
+      assertThat(providerConstruction.constructed()).hasSize(1);
+      verify(providerConstruction.constructed().get(0)).close();
+    }
+  }
+
+  @Test
+  void constructor_cloudMonitoringGetOpenTelemetryThrowsError_closesProvider() {
+    OpenTelemetryOptions options =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId("test-project-error-failure")
+            .build();
+
+    try (MockedConstruction<CloudMonitoringOpenTelemetryProvider> providerConstruction =
+        mockConstruction(
+            CloudMonitoringOpenTelemetryProvider.class,
+            (mock, context) ->
+                when(mock.getOpenTelemetry())
+                    .thenThrow(new AssertionError("fatal init failure")))) {
+      AssertionError error =
+          assertThrows(AssertionError.class, () -> new OpenTelemetryReporter(options));
+
+      assertThat(error).hasMessageThat().isEqualTo("fatal init failure");
+      assertThat(providerConstruction.constructed()).hasSize(1);
+      verify(providerConstruction.constructed().get(0)).close();
+    }
+  }
+
+  @Test
+  void constructor_cloudMonitoringRealProviderFailsThenRecovers_releasesProviderReference() {
+    OpenTelemetryOptions options =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId("test-project-reporter-recovery")
+            .setExportIntervalSeconds(30)
+            .build();
+    AtomicInteger exporterCreations = new AtomicInteger();
+
+    try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
+        mockStatic(GoogleCloudMetricExporter.class, CALLS_REAL_METHODS)) {
+      exporterMock
+          .when(
+              () ->
+                  GoogleCloudMetricExporter.createWithConfiguration(any(MetricConfiguration.class)))
+          .thenAnswer(
+              invocation -> {
+                if (exporterCreations.incrementAndGet() == 1) {
+                  throw new IllegalStateException("Simulated exporter init failure");
+                }
+                return invocation.callRealMethod();
+              });
+
+      IllegalStateException exception =
+          assertThrows(IllegalStateException.class, () -> new OpenTelemetryReporter(options));
+      assertThat(exception).hasMessageThat().isEqualTo("Simulated exporter init failure");
+
+      try (OpenTelemetryReporter recoveryReporter = new OpenTelemetryReporter(options)) {
+        assertThat(recoveryReporter).isNotNull();
+        assertThat(exporterCreations.get()).isEqualTo(2);
+      }
+    }
   }
 
   @Test

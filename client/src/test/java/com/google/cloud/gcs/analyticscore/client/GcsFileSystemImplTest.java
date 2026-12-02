@@ -1377,6 +1377,106 @@ class GcsFileSystemImplTest {
   }
 
   @Test
+  void createTelemetry_whenSubsequentListenerThrows_closesAlreadyCreatedListeners() {
+    LoggingTelemetryOptions loggingOptions =
+        LoggingTelemetryOptions.builder().setEnabled(true).build();
+    OpenTelemetryOptions invalidOpenTelemetryOptions =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.PRE_CONFIGURED)
+            .build();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder()
+            .setLoggingTelemetryOptions(loggingOptions)
+            .setOpenTelemetryOptions(invalidOpenTelemetryOptions)
+            .build();
+
+    try (MockedConstruction<LoggingTelemetryReporter> loggingConstruction =
+        mockConstruction(LoggingTelemetryReporter.class)) {
+      assertThrows(
+          IllegalStateException.class, () -> GcsFileSystemImpl.createTelemetry(telemetryOptions));
+
+      assertThat(loggingConstruction.constructed()).hasSize(1);
+      verify(loggingConstruction.constructed().get(0)).close();
+    }
+  }
+
+  @Test
+  void constructor_whenGcsClientCreationThrows_closesTelemetryListeners() {
+    OperationListener mockListener = mock(OperationListener.class);
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder()
+            .setCustomTelemetryOptions(
+                CustomTelemetryOptions.builder()
+                    .setOperationListeners(ImmutableList.of(mockListener))
+                    .build())
+            .build();
+    GcsFileSystemOptions options =
+        testOptionsBuilder().setAnalyticsCoreTelemetryOptions(telemetryOptions).build();
+
+    try (MockedConstruction<GcsClientImpl> ignored =
+        mockConstruction(
+            GcsClientImpl.class,
+            (mock, context) -> {
+              throw new IllegalStateException("GcsClientImpl creation failed");
+            })) {
+      RuntimeException exception =
+          assertThrows(RuntimeException.class, () -> new GcsFileSystemImpl(options));
+
+      assertThat(exception).hasCauseThat().isInstanceOf(IllegalStateException.class);
+      assertThat(exception.getCause()).hasMessageThat().isEqualTo("GcsClientImpl creation failed");
+      verify(mockListener).close();
+    }
+  }
+
+  @Test
+  void close_whenGcsClientCloseThrows_stillClosesTelemetry() {
+    OperationListener mockListener = mock(OperationListener.class);
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder()
+            .setCustomTelemetryOptions(
+                CustomTelemetryOptions.builder()
+                    .setOperationListeners(ImmutableList.of(mockListener))
+                    .build())
+            .build();
+    GcsFileSystemOptions options =
+        testOptionsBuilder().setAnalyticsCoreTelemetryOptions(telemetryOptions).build();
+    GcsClient failingCloseClient = mock(GcsClient.class);
+    doThrow(new IllegalStateException("client close failed")).when(failingCloseClient).close();
+
+    GcsFileSystemImpl fileSystem = new GcsFileSystemImpl(failingCloseClient, options);
+    IllegalStateException exception = assertThrows(IllegalStateException.class, fileSystem::close);
+
+    assertThat(exception).hasMessageThat().isEqualTo("client close failed");
+    verify(mockListener).close();
+  }
+
+  @Test
+  void close_whenGcsClientAndTelemetryCloseBothThrow_preservesClientExceptionAsPrimary() {
+    OperationListener failingListener = mock(OperationListener.class);
+    doThrow(new IllegalStateException("telemetry close failed")).when(failingListener).close();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder()
+            .setCustomTelemetryOptions(
+                CustomTelemetryOptions.builder()
+                    .setOperationListeners(ImmutableList.of(failingListener))
+                    .build())
+            .build();
+    GcsFileSystemOptions options =
+        testOptionsBuilder().setAnalyticsCoreTelemetryOptions(telemetryOptions).build();
+    GcsClient failingCloseClient = mock(GcsClient.class);
+    doThrow(new IllegalStateException("client close failed")).when(failingCloseClient).close();
+
+    GcsFileSystemImpl fileSystem = new GcsFileSystemImpl(failingCloseClient, options);
+    IllegalStateException exception = assertThrows(IllegalStateException.class, fileSystem::close);
+
+    assertThat(exception).hasMessageThat().isEqualTo("client close failed");
+    assertThat(exception.getSuppressed()).hasLength(1);
+    assertThat(exception.getSuppressed()[0]).isInstanceOf(IllegalStateException.class);
+    assertThat(exception.getSuppressed()[0]).hasMessageThat().isEqualTo("telemetry close failed");
+  }
+
+  @Test
   void listFileInfo_existingObject_returnsOnlyThatObject() throws IOException {
     GcsItemId itemId = listItemId("data/file.parquet");
     GcsItemInfo objectInfo = listObjectInfo("data/file.parquet");

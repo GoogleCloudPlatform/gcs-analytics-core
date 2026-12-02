@@ -68,7 +68,16 @@ public class OpenTelemetryReporter implements OperationListener {
         throw new IllegalArgumentException("Unknown ProviderType: " + options.getProviderType());
     }
 
-    this.meter = openTelemetryProvider.getOpenTelemetry().getMeter(INSTRUMENTATION_SCOPE_NAME);
+    try {
+      this.meter = openTelemetryProvider.getOpenTelemetry().getMeter(INSTRUMENTATION_SCOPE_NAME);
+    } catch (Throwable t) {
+      try {
+        openTelemetryProvider.close();
+      } catch (Throwable closeThrowable) {
+        t.addSuppressed(closeThrowable);
+      }
+      throw t;
+    }
   }
 
   @Override
