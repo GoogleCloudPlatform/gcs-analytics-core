@@ -1477,8 +1477,9 @@ class GcsClientImpl implements GcsClient {
   }
 
   /**
-   * Checks the result of one delete of a batch request. The client library does not retry the
-   * requests of a batch, so a delete that failed with a retryable error is sent again on its own.
+   * Checks the result of one delete of a batch request. The client library does not apply its retry
+   * settings to a batch request, so a delete that failed with a retryable error is sent again on
+   * its own.
    */
   private void completeBatchDelete(
       GcsItemId itemId, StorageBatchResult<Boolean> result, @Nullable StorageException batchFailure)
