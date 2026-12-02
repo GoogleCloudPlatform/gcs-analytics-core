@@ -15,6 +15,8 @@
  */
 package com.google.cloud.gcs.analyticscore.common.telemetry;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
 import com.google.auto.value.AutoValue;
 import com.google.cloud.gcs.analyticscore.common.ConfigurationUtil;
 import io.opentelemetry.api.OpenTelemetry;
@@ -99,7 +101,14 @@ public abstract class OpenTelemetryOptions {
     if (exportIntervalSeconds.isPresent()) {
       String intervalValue = exportIntervalSeconds.get();
       try {
-        builder.setExportIntervalSeconds(Integer.parseInt(intervalValue));
+        int parsedInterval = Integer.parseInt(intervalValue);
+        if (parsedInterval > 0) {
+          builder.setExportIntervalSeconds(parsedInterval);
+        } else {
+          LOG.warn(
+              "Invalid export interval provided: '{}'. Must be positive. Using default.",
+              intervalValue);
+        }
       } catch (NumberFormatException e) {
         LOG.warn("Invalid export interval provided: '{}'. Using default.", intervalValue);
       }
@@ -125,6 +134,20 @@ public abstract class OpenTelemetryOptions {
 
     public abstract Builder setProjectId(String projectId);
 
-    public abstract OpenTelemetryOptions build();
+    abstract OpenTelemetryOptions autoBuild();
+
+    /**
+     * Builds the {@link OpenTelemetryOptions} instance.
+     *
+     * @throws IllegalArgumentException if {@code exportIntervalSeconds} is not positive.
+     */
+    public OpenTelemetryOptions build() {
+      OpenTelemetryOptions options = autoBuild();
+      checkArgument(
+          options.getExportIntervalSeconds() > 0,
+          "exportIntervalSeconds must be positive, but was %s",
+          options.getExportIntervalSeconds());
+      return options;
+    }
   }
 }
