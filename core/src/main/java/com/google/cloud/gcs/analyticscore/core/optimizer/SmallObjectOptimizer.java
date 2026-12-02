@@ -65,10 +65,17 @@ public class SmallObjectOptimizer implements FormatOptimizer {
 
   @Override
   public boolean isApplicable(GcsFileInfo fileInfo) {
+    long size = fileInfo.getItemInfo().getSize();
+    GcsItemId itemId = fileInfo.getItemInfo().getItemId();
     return cacheOptions.isSmallObjectCacheEnabled()
-        && fileInfo.getItemInfo().getSize() <= readOptions.getSmallObjectCacheThresholdBytes()
-        && DataFileExtensions.hasAnyExtension(
-            fileInfo.getItemInfo().getItemId().getObjectName(), DATA_FILE_EXTENSIONS);
+        && size >= 0
+        && size <= readOptions.getSmallObjectCacheThresholdBytes()
+        && hasPinnedGeneration(itemId)
+        && DataFileExtensions.hasAnyExtension(itemId.getObjectName(), DATA_FILE_EXTENSIONS);
+  }
+
+  private static boolean hasPinnedGeneration(GcsItemId itemId) {
+    return itemId != null && itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent();
   }
 
   @Override
@@ -87,7 +94,9 @@ public class SmallObjectOptimizer implements FormatOptimizer {
   @Override
   public int read(long position, ByteBuffer dst, VectoredSeekableByteChannel source)
       throws IOException {
-    if (fileSize == -1 || fileSize > readOptions.getSmallObjectCacheThresholdBytes()) {
+    if (fileSize < 0
+        || fileSize > readOptions.getSmallObjectCacheThresholdBytes()
+        || !hasPinnedGeneration(currentItemId)) {
       return 0;
     }
 
@@ -97,13 +106,17 @@ public class SmallObjectOptimizer implements FormatOptimizer {
 
     if (localCachedBuffer == null) {
       AtomicBoolean isMiss = new AtomicBoolean(false);
-      localCachedBuffer =
+      ByteBuffer candidate =
           cacheManager.getSmallObject(
               currentItemId,
               itemId -> {
                 isMiss.set(true);
                 return ensureCached(source);
               });
+      if (candidate.limit() != fileSize) {
+        return 0;
+      }
+      localCachedBuffer = candidate;
 
       telemetry.recordMetric(
           isMiss.get() ? Metric.SMALL_OBJECT_CACHE_MISS : Metric.SMALL_OBJECT_CACHE_HIT,
@@ -117,7 +130,9 @@ public class SmallObjectOptimizer implements FormatOptimizer {
   @Override
   public List<GcsObjectRange> readVectored(
       List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate) throws IOException {
-    if (fileSize == -1 || fileSize > readOptions.getSmallObjectCacheThresholdBytes()) {
+    if (fileSize < 0
+        || fileSize > readOptions.getSmallObjectCacheThresholdBytes()
+        || !hasPinnedGeneration(currentItemId)) {
       return ranges;
     }
 
@@ -131,6 +146,10 @@ public class SmallObjectOptimizer implements FormatOptimizer {
               });
     } catch (IOException e) {
       return ranges; // Cannot satisfy yet
+    }
+
+    if (cachedBuffer.limit() != fileSize) {
+      return ranges;
     }
 
     telemetry.recordMetric(Metric.SMALL_OBJECT_CACHE_HIT, ranges.size(), Collections.emptyMap());
@@ -177,12 +196,13 @@ public class SmallObjectOptimizer implements FormatOptimizer {
   }
 
   private int serveFromCache(long currPosition, ByteBuffer buffer, ByteBuffer cachedBuffer) {
-    if (currPosition >= fileSize) {
+    if (currPosition >= fileSize || currPosition >= cachedBuffer.limit()) {
       return -1;
     }
     ByteBuffer cacheView = cachedBuffer.duplicate();
-    cacheView.position((int) currPosition);
-    int bytesToRead = Math.min(buffer.remaining(), cacheView.remaining());
+    cacheView.position(Math.toIntExact(currPosition));
+    int availableBytes = (int) Math.min(cacheView.remaining(), fileSize - currPosition);
+    int bytesToRead = Math.min(buffer.remaining(), availableBytes);
     cacheView.limit(cacheView.position() + bytesToRead);
     buffer.put(cacheView);
     return bytesToRead;
