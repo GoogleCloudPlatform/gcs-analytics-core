@@ -110,6 +110,11 @@ public class GcsFooterOptimizer implements FormatOptimizer {
       return serveFromBuffer(position, dst);
     }
 
+    if (!hasPinnedGeneration(gcsItemId)) {
+      adoptFooterBuffer(loadFooter(source));
+      return serveFromBuffer(position, dst);
+    }
+
     // AtomicBoolean serves as a mutable wrapper to signal intent clearly
     AtomicBoolean isMiss = new AtomicBoolean(false);
     ByteBuffer footer =
@@ -130,6 +135,9 @@ public class GcsFooterOptimizer implements FormatOptimizer {
   }
 
   private void adoptFooterBuffer(ByteBuffer footer) {
+    if (footer.limit() > fileSize) {
+      return;
+    }
     localFooterBuffer = footer;
     localBufferStartPosition = fileSize - footer.limit();
   }
@@ -185,9 +193,9 @@ public class GcsFooterOptimizer implements FormatOptimizer {
   }
 
   private ByteBuffer shareFooterIfGenerationKnown(ByteBuffer canonicalFooter) throws IOException {
-    // Without a generation the cache key is the bare object name and could serve a stale footer
-    // to a later generation of the same object, so keep the footer local to this stream.
-    if (gcsItemId.getContentGeneration().isEmpty()) {
+    // Without a pinned generation the cache key is the bare object name and could serve a stale
+    // footer to a later generation of the same object, so keep the footer local to this stream.
+    if (!hasPinnedGeneration(gcsItemId)) {
       return canonicalFooter;
     }
     return cacheManager.getFooter(gcsItemId, itemId -> canonicalFooter);
@@ -316,9 +324,13 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     }
     fileSize = itemInfo.getSize();
     prefetchSize = calculatePrefetchSize(fileSize, readOptions);
-    if (itemInfo.getItemId().getContentGeneration().isPresent()) {
+    if (hasPinnedGeneration(itemInfo.getItemId())) {
       this.gcsItemId = itemInfo.getItemId();
     }
+  }
+
+  private static boolean hasPinnedGeneration(GcsItemId itemId) {
+    return itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent();
   }
 
   @VisibleForTesting

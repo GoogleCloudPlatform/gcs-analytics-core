@@ -81,6 +81,8 @@ class GcsFooterOptimizerTest {
           .setSize(1000)
           .setContentGeneration(7L)
           .build();
+  private static final GcsFileInfo PINNED_FILE_INFO =
+      FILE_INFO.toBuilder().setItemInfo(PINNED_ITEM_INFO).build();
 
   private GcsReadOptions readOptions;
   private Telemetry telemetry;
@@ -248,35 +250,37 @@ class GcsFooterOptimizerTest {
 
   @Test
   void onOpen_withFileInfo_initializesState() throws IOException {
-    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    optimizer.onOpen(PINNED_FILE_INFO, mockCacheManager);
     ByteBuffer dst = ByteBuffer.allocate(10);
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any())).thenReturn(ByteBuffer.allocate(100));
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
+        .thenReturn(ByteBuffer.allocate(100));
 
     int bytesRead = optimizer.read(990, dst, realSource);
 
     assertThat(bytesRead).isEqualTo(10);
-    verify(mockCacheManager).getFooter(eq(ITEM_ID), any());
+    verify(mockCacheManager).getFooter(eq(PINNED_ITEM_ID), any());
   }
 
   @Test
   void onOpen_withItemId_initializesState() throws IOException {
-    optimizer.onOpen(ITEM_ID, mockCacheManager);
+    optimizer.onOpen(PINNED_ITEM_ID, mockCacheManager);
     ByteBuffer dst = ByteBuffer.allocate(10);
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any())).thenReturn(ByteBuffer.allocate(100));
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
+        .thenReturn(ByteBuffer.allocate(100));
 
     int bytesRead = optimizer.read(990, dst, realSource);
 
     assertThat(bytesRead).isEqualTo(10);
-    verify(mockCacheManager).getFooter(eq(ITEM_ID), any());
+    verify(mockCacheManager).getFooter(eq(PINNED_ITEM_ID), any());
   }
 
   @Test
   void read_footerHit_servesFromCache() throws IOException {
-    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    optimizer.onOpen(PINNED_FILE_INFO, mockCacheManager);
     ByteBuffer cachedFooter = ByteBuffer.wrap(new byte[100]);
     cachedFooter.put(0, (byte) 42); // position 900
     cachedFooter.put(90, (byte) 99); // position 990
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any())).thenReturn(cachedFooter);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any())).thenReturn(cachedFooter);
     ByteBuffer dst = ByteBuffer.allocate(10);
 
     int bytesRead = optimizer.read(990, dst, realSource);
@@ -307,14 +311,14 @@ class GcsFooterOptimizerTest {
 
   @Test
   void read_footerMiss_callsLoaderAndCaches() throws IOException {
-    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    optimizer.onOpen(PINNED_FILE_INFO, mockCacheManager);
     realSource.position(500L);
     // Let the loader actually execute to hit the real source
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any()))
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
         .thenAnswer(
             invocation -> {
               AnalyticsCacheManager.FooterLoader loader = invocation.getArgument(1);
-              return loader.load(ITEM_ID);
+              return loader.load(PINNED_ITEM_ID);
             });
     ByteBuffer dst = ByteBuffer.allocate(10);
 
@@ -327,16 +331,16 @@ class GcsFooterOptimizerTest {
 
   @Test
   void read_loaderEncountersUnexpectedEof_throwsIOException() throws IOException {
-    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    optimizer.onOpen(PINNED_FILE_INFO, mockCacheManager);
     // Overwrite with a smaller file to force EOF during prefetch
     FakeGcsClientImpl.storage.create(
         BlobInfo.newBuilder(ITEM_ID.getBucketName(), ITEM_ID.getObjectName().get(), 1L).build(),
         new byte[50]);
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any()))
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
         .thenAnswer(
             invocation -> {
               AnalyticsCacheManager.FooterLoader loader = invocation.getArgument(1);
-              return loader.load(ITEM_ID);
+              return loader.load(PINNED_ITEM_ID);
             });
     ByteBuffer dst = ByteBuffer.allocate(10);
 
@@ -346,26 +350,33 @@ class GcsFooterOptimizerTest {
   @Test
   void read_largeFile_usesLargeFilePrefetchSize() throws IOException {
     long largeSize = 2 * GB;
-    GcsItemInfo largeInfo = GcsItemInfo.builder().setItemId(ITEM_ID).setSize(largeSize).build();
-    GcsFileInfo largeFile = FILE_INFO.toBuilder().setItemInfo(largeInfo).build();
+    GcsItemInfo largeInfo =
+        GcsItemInfo.builder()
+            .setItemId(PINNED_ITEM_ID)
+            .setSize(largeSize)
+            .setContentGeneration(7L)
+            .build();
+    GcsFileInfo largeFile = PINNED_FILE_INFO.toBuilder().setItemInfo(largeInfo).build();
     // Have to create the file in Fake Storage or else lazy sizing might fail, but wait, lazy sizing
     // is only used if size is -1.
     // If the file is not really 2GB, reading from it will fail if it tries to read that far.
     // We only need to check the Cache Manager call!
     optimizer.onOpen(largeFile, mockCacheManager);
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any())).thenReturn(ByteBuffer.allocate(500));
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
+        .thenReturn(ByteBuffer.allocate(500));
     ByteBuffer dst = ByteBuffer.allocate(10);
 
     int bytesRead = optimizer.read(largeSize - 500, dst, realSource);
 
     assertThat(bytesRead).isEqualTo(10);
-    verify(mockCacheManager).getFooter(eq(ITEM_ID), any());
+    verify(mockCacheManager).getFooter(eq(PINNED_ITEM_ID), any());
   }
 
   @Test
   void read_lazyInitFileSize_whenOnOpenWithItemIdUsed() throws IOException {
-    optimizer.onOpen(ITEM_ID, mockCacheManager);
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any())).thenReturn(ByteBuffer.allocate(100));
+    optimizer.onOpen(PINNED_ITEM_ID, mockCacheManager);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
+        .thenReturn(ByteBuffer.allocate(100));
     ByteBuffer dst = ByteBuffer.allocate(10);
 
     int bytesRead = optimizer.read(990, dst, realSource);
@@ -402,12 +413,19 @@ class GcsFooterOptimizerTest {
   @Test
   void read_smallFile_prefetchSizeIsCappedByFileSize_servesWholeObjectFromFooter()
       throws IOException {
-    GcsItemInfo smallInfo = GcsItemInfo.builder().setItemId(ITEM_ID).setSize(50).build();
-    optimizer.onOpen(FILE_INFO.toBuilder().setItemInfo(smallInfo).build(), mockCacheManager);
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any()))
+    GcsItemInfo smallInfo =
+        GcsItemInfo.builder()
+            .setItemId(PINNED_ITEM_ID)
+            .setSize(50)
+            .setContentGeneration(7L)
+            .build();
+    optimizer.onOpen(PINNED_FILE_INFO.toBuilder().setItemInfo(smallInfo).build(), mockCacheManager);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
         .thenAnswer(
             invocation ->
-                invocation.getArgument(1, AnalyticsCacheManager.FooterLoader.class).load(ITEM_ID));
+                invocation
+                    .getArgument(1, AnalyticsCacheManager.FooterLoader.class)
+                    .load(PINNED_ITEM_ID));
     VectoredSeekableByteChannel mockSource = fakeChannel(50, new AtomicInteger(0), smallInfo);
     ByteBuffer dst = ByteBuffer.allocate(10);
 
@@ -419,13 +437,13 @@ class GcsFooterOptimizerTest {
 
   @Test
   void read_multipleReads_usesLocalBufferAndRecordsTelemetry() throws IOException {
-    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    optimizer.onOpen(PINNED_FILE_INFO, mockCacheManager);
     realSource.position(500L);
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any()))
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
         .thenAnswer(
             invocation -> {
               AnalyticsCacheManager.FooterLoader loader = invocation.getArgument(1);
-              return loader.load(ITEM_ID);
+              return loader.load(PINNED_ITEM_ID);
             });
     ByteBuffer dst1 = ByteBuffer.allocate(10);
     ByteBuffer dst2 = ByteBuffer.allocate(10);
@@ -437,7 +455,7 @@ class GcsFooterOptimizerTest {
     assertThat(dst1.array()[0]).isEqualTo(testData[990]);
     assertThat(bytesRead2).isEqualTo(10);
     assertThat(dst2.array()[0]).isEqualTo(testData[980]);
-    verify(mockCacheManager, times(1)).getFooter(eq(ITEM_ID), any());
+    verify(mockCacheManager, times(1)).getFooter(eq(PINNED_ITEM_ID), any());
     verify(telemetry, times(1)).recordMetric(eq(Metric.FOOTER_CACHE_MISS), eq(1L), any());
     verify(telemetry, times(1)).recordMetric(eq(Metric.FOOTER_PREFETCH_HIT), eq(1L), any());
   }
@@ -456,10 +474,11 @@ class GcsFooterOptimizerTest {
 
   @Test
   void read_fileSizeUninitialized_usesChannelItemInfo_doesNotCallSize() throws IOException {
-    optimizer.onOpen(ITEM_ID, mockCacheManager);
+    optimizer.onOpen(PINNED_ITEM_ID, mockCacheManager);
     VectoredSeekableByteChannel mockSource = mock(VectoredSeekableByteChannel.class);
-    when(mockSource.getItemInfo()).thenReturn(ITEM_INFO);
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any())).thenReturn(ByteBuffer.allocate(100));
+    when(mockSource.getItemInfo()).thenReturn(PINNED_ITEM_INFO);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
+        .thenReturn(ByteBuffer.allocate(100));
     ByteBuffer dst = ByteBuffer.allocate(10);
 
     int bytesRead = optimizer.read(990, dst, mockSource);
@@ -561,12 +580,19 @@ class GcsFooterOptimizerTest {
 
   @Test
   void read_speculativeWindowNotAtEndOfObject_laterFooterReadIsNotShort() throws IOException {
-    GcsItemInfo largeItemInfo = GcsItemInfo.builder().setItemId(ITEM_ID).setSize(5000).build();
-    optimizer.onOpen(ITEM_ID, mockCacheManager);
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any()))
+    GcsItemInfo largeItemInfo =
+        GcsItemInfo.builder()
+            .setItemId(PINNED_ITEM_ID)
+            .setSize(5000)
+            .setContentGeneration(7L)
+            .build();
+    optimizer.onOpen(PINNED_ITEM_ID, mockCacheManager);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
         .thenAnswer(
             invocation ->
-                invocation.getArgument(1, AnalyticsCacheManager.FooterLoader.class).load(ITEM_ID));
+                invocation
+                    .getArgument(1, AnalyticsCacheManager.FooterLoader.class)
+                    .load(PINNED_ITEM_ID));
     AtomicInteger dataReadCount = new AtomicInteger(0);
     VectoredSeekableByteChannel mockSource = fakeChannel(5000, dataReadCount, largeItemInfo);
     int unused = optimizer.read(4450, ByteBuffer.allocate(8), mockSource);
@@ -658,9 +684,9 @@ class GcsFooterOptimizerTest {
 
   @Test
   void read_cachedFooterShorterThanPrefetchSize_servesFromTheCorrectOffset() throws IOException {
-    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    optimizer.onOpen(PINNED_FILE_INFO, mockCacheManager);
     ByteBuffer cachedFooter = ByteBuffer.wrap(Arrays.copyOfRange(testData, 960, 1000));
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any())).thenReturn(cachedFooter);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any())).thenReturn(cachedFooter);
     VectoredSeekableByteChannel mockSource = mock(VectoredSeekableByteChannel.class);
     ByteBuffer dst = ByteBuffer.allocate(8);
 
@@ -672,9 +698,9 @@ class GcsFooterOptimizerTest {
 
   @Test
   void read_cachedFooterDoesNotCoverPosition_passesThroughToDelegate() throws IOException {
-    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    optimizer.onOpen(PINNED_FILE_INFO, mockCacheManager);
     ByteBuffer cachedFooter = ByteBuffer.wrap(Arrays.copyOfRange(testData, 960, 1000));
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any())).thenReturn(cachedFooter);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any())).thenReturn(cachedFooter);
     VectoredSeekableByteChannel mockSource = mock(VectoredSeekableByteChannel.class);
     ByteBuffer dst = ByteBuffer.allocate(8);
 
@@ -685,9 +711,9 @@ class GcsFooterOptimizerTest {
 
   @Test
   void read_cachedFooterDoesNotCoverPosition_doesNotRecordFooterCacheHit() throws IOException {
-    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    optimizer.onOpen(PINNED_FILE_INFO, mockCacheManager);
     ByteBuffer cachedFooter = ByteBuffer.wrap(Arrays.copyOfRange(testData, 960, 1000));
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any())).thenReturn(cachedFooter);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any())).thenReturn(cachedFooter);
     VectoredSeekableByteChannel mockSource = mock(VectoredSeekableByteChannel.class);
 
     int unused = optimizer.read(920, ByteBuffer.allocate(8), mockSource);
@@ -775,11 +801,13 @@ class GcsFooterOptimizerTest {
 
   @Test
   void read_footerLoadHitsEofBeforePrefetchSize_throwsIOException() throws IOException {
-    optimizer.onOpen(FILE_INFO, mockCacheManager);
-    when(mockCacheManager.getFooter(eq(ITEM_ID), any()))
+    optimizer.onOpen(PINNED_FILE_INFO, mockCacheManager);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
         .thenAnswer(
             invocation ->
-                invocation.getArgument(1, AnalyticsCacheManager.FooterLoader.class).load(ITEM_ID));
+                invocation
+                    .getArgument(1, AnalyticsCacheManager.FooterLoader.class)
+                    .load(PINNED_ITEM_ID));
     VectoredSeekableByteChannel mockSource = mock(VectoredSeekableByteChannel.class);
     when(mockSource.read(any(ByteBuffer.class))).thenReturn(-1);
     ByteBuffer dst = ByteBuffer.allocate(10);
@@ -915,6 +943,158 @@ class GcsFooterOptimizerTest {
     verify(mockCacheManager, never()).getFooter(any(), any());
   }
 
+  @Test
+  void read_knownFileSizeWithoutGeneration_bypassesSharedFooterCache() throws IOException {
+    AnalyticsCacheManager realCacheManager =
+        new AnalyticsCacheManager(GcsCacheOptions.builder().setFooterCacheEnabled(true).build());
+    byte[] prePopulatedFooter = new byte[100];
+    Arrays.fill(prePopulatedFooter, (byte) 0x55);
+    realCacheManager.getFooter(ITEM_ID, id -> ByteBuffer.wrap(prePopulatedFooter));
+
+    byte[] v1Data = testData;
+    byte[] v2Data = new byte[1000];
+    for (int i = 0; i < v2Data.length; i++) {
+      v2Data[i] = (byte) ((i + 77) % 256);
+    }
+
+    GcsFooterOptimizer firstStreamOptimizer = new GcsFooterOptimizer(readOptions, telemetry);
+    firstStreamOptimizer.onOpen(FILE_INFO, realCacheManager);
+    VectoredSeekableByteChannel v1Source =
+        fakeChannelWithData(v1Data, new AtomicInteger(0), ITEM_INFO);
+    ByteBuffer v1Dst = ByteBuffer.allocate(10);
+    int v1BytesRead = firstStreamOptimizer.read(990, v1Dst, v1Source);
+    assertThat(v1BytesRead).isEqualTo(10);
+    assertThat(v1Dst.array()).isEqualTo(Arrays.copyOfRange(v1Data, 990, 1000));
+
+    GcsFooterOptimizer secondStreamOptimizer = new GcsFooterOptimizer(readOptions, telemetry);
+    secondStreamOptimizer.onOpen(FILE_INFO, realCacheManager);
+    AtomicInteger v2ReadCount = new AtomicInteger(0);
+    VectoredSeekableByteChannel v2Source = fakeChannelWithData(v2Data, v2ReadCount, ITEM_INFO);
+
+    ByteBuffer v2Dst1 = ByteBuffer.allocate(10);
+    int v2BytesRead1 = secondStreamOptimizer.read(990, v2Dst1, v2Source);
+    ByteBuffer v2Dst2 = ByteBuffer.allocate(10);
+    int v2BytesRead2 = secondStreamOptimizer.read(950, v2Dst2, v2Source);
+
+    assertThat(v2BytesRead1).isEqualTo(10);
+    assertThat(v2Dst1.array()).isEqualTo(Arrays.copyOfRange(v2Data, 990, 1000));
+    assertThat(v2BytesRead2).isEqualTo(10);
+    assertThat(v2Dst2.array()).isEqualTo(Arrays.copyOfRange(v2Data, 950, 960));
+    assertThat(v2ReadCount.get()).isEqualTo(1);
+    verify(telemetry, never()).recordMetric(eq(Metric.FOOTER_CACHE_HIT), anyLong(), any());
+    verify(telemetry, times(1)).recordMetric(eq(Metric.FOOTER_PREFETCH_HIT), eq(1L), any());
+  }
+
+  @Test
+  void read_knownFileSizeWithZeroGeneration_bypassesSharedFooterCache() throws IOException {
+    GcsItemId zeroGenItemId =
+        GcsItemId.builder()
+            .setBucketName("b")
+            .setObjectName("test.parquet")
+            .setContentGeneration(0L)
+            .build();
+    GcsItemInfo zeroGenItemInfo =
+        GcsItemInfo.builder()
+            .setItemId(zeroGenItemId)
+            .setSize(1000)
+            .setContentGeneration(0L)
+            .build();
+    GcsFileInfo zeroGenFileInfo = FILE_INFO.toBuilder().setItemInfo(zeroGenItemInfo).build();
+    optimizer.onOpen(zeroGenFileInfo, mockCacheManager);
+    AtomicInteger dataReadCount = new AtomicInteger(0);
+    VectoredSeekableByteChannel mockSource =
+        fakeChannel(testData.length, dataReadCount, zeroGenItemInfo);
+
+    ByteBuffer dst1 = ByteBuffer.allocate(10);
+    int bytesRead1 = optimizer.read(990, dst1, mockSource);
+    ByteBuffer dst2 = ByteBuffer.allocate(10);
+    int bytesRead2 = optimizer.read(950, dst2, mockSource);
+
+    assertThat(bytesRead1).isEqualTo(10);
+    assertThat(dst1.array()).isEqualTo(Arrays.copyOfRange(testData, 990, 1000));
+    assertThat(bytesRead2).isEqualTo(10);
+    assertThat(dst2.array()).isEqualTo(Arrays.copyOfRange(testData, 950, 960));
+    assertThat(dataReadCount.get()).isEqualTo(1);
+    verify(mockCacheManager, never()).getFooter(any(), any());
+    verify(telemetry, never()).recordMetric(eq(Metric.FOOTER_CACHE_HIT), anyLong(), any());
+    verify(telemetry, times(1)).recordMetric(eq(Metric.FOOTER_PREFETCH_HIT), eq(1L), any());
+  }
+
+  @Test
+  void read_fileSizeUnknown_resolvedItemInfoWithZeroGeneration_keepsFooterLocal()
+      throws IOException {
+    GcsItemId zeroGenItemId =
+        GcsItemId.builder()
+            .setBucketName("b")
+            .setObjectName("test.parquet")
+            .setContentGeneration(0L)
+            .build();
+    GcsItemInfo zeroGenItemInfo =
+        GcsItemInfo.builder()
+            .setItemId(zeroGenItemId)
+            .setSize(testData.length)
+            .setContentGeneration(0L)
+            .build();
+    optimizer.onOpen(zeroGenItemId, mockCacheManager);
+    AtomicInteger dataReadCount = new AtomicInteger(0);
+    VectoredSeekableByteChannel mockSource =
+        fakeChannel(testData.length, dataReadCount, zeroGenItemInfo);
+
+    int bytesRead = optimizer.read(992, ByteBuffer.allocate(8), mockSource);
+    int secondBytesRead = optimizer.read(900, ByteBuffer.allocate(4), mockSource);
+
+    assertThat(bytesRead).isEqualTo(8);
+    assertThat(secondBytesRead).isEqualTo(4);
+    assertThat(dataReadCount.get()).isEqualTo(1);
+    verify(mockCacheManager, never()).getFooter(any(), any());
+  }
+
+  @Test
+  void read_fileSizeUnknown_pinnedIdWithResolvedZeroGeneration_preservesPinnedKey()
+      throws IOException {
+    GcsItemId zeroGenItemId =
+        GcsItemId.builder()
+            .setBucketName("b")
+            .setObjectName("test.parquet")
+            .setContentGeneration(0L)
+            .build();
+    GcsItemInfo zeroGenItemInfo =
+        GcsItemInfo.builder()
+            .setItemId(zeroGenItemId)
+            .setSize(testData.length)
+            .setContentGeneration(0L)
+            .build();
+    optimizer.onOpen(PINNED_ITEM_ID, mockCacheManager);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
+        .thenAnswer(
+            invocation ->
+                invocation
+                    .getArgument(1, AnalyticsCacheManager.FooterLoader.class)
+                    .load(PINNED_ITEM_ID));
+    AtomicInteger dataReadCount = new AtomicInteger(0);
+    VectoredSeekableByteChannel mockSource =
+        fakeChannel(testData.length, dataReadCount, zeroGenItemInfo);
+
+    int bytesRead = optimizer.read(992, ByteBuffer.allocate(8), mockSource);
+
+    assertThat(bytesRead).isEqualTo(8);
+    assertThat(dataReadCount.get()).isEqualTo(1);
+    verify(mockCacheManager).getFooter(eq(PINNED_ITEM_ID), any());
+  }
+
+  @Test
+  void read_cachedFooterLargerThanFileSize_doesNotAdoptOrRecordFooterCacheHit() throws IOException {
+    optimizer.onOpen(PINNED_FILE_INFO, mockCacheManager);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
+        .thenReturn(ByteBuffer.wrap(new byte[1500]));
+    VectoredSeekableByteChannel mockSource = mock(VectoredSeekableByteChannel.class);
+
+    int bytesRead = optimizer.read(990, ByteBuffer.allocate(10), mockSource);
+
+    assertThat(bytesRead).isEqualTo(0);
+    verify(telemetry, never()).recordMetric(eq(Metric.FOOTER_CACHE_HIT), anyLong(), any());
+  }
+
   private VectoredSeekableByteChannel lazyMetadataChannel(AtomicInteger dataReadCount)
       throws IOException {
     return fakeChannel(testData.length, dataReadCount, PINNED_ITEM_INFO);
@@ -944,6 +1124,36 @@ class GcsFooterOptimizerTest {
               }
               dataReadCount.incrementAndGet();
               dst.put(bytesAt(startPosition, length));
+              channelPosition[0] = startPosition + length;
+              return length;
+            });
+
+    return mockSource;
+  }
+
+  private VectoredSeekableByteChannel fakeChannelWithData(
+      byte[] data, AtomicInteger dataReadCount, GcsItemInfo itemInfo) throws IOException {
+    long[] channelPosition = {0};
+    VectoredSeekableByteChannel mockSource = mock(VectoredSeekableByteChannel.class);
+    when(mockSource.position()).thenAnswer(invocation -> channelPosition[0]);
+    when(mockSource.position(anyLong()))
+        .thenAnswer(
+            invocation -> {
+              channelPosition[0] = invocation.getArgument(0);
+              return mockSource;
+            });
+    when(mockSource.getItemInfo()).thenReturn(itemInfo);
+    when(mockSource.read(any(ByteBuffer.class)))
+        .thenAnswer(
+            invocation -> {
+              ByteBuffer dst = invocation.getArgument(0);
+              int startPosition = Math.toIntExact(channelPosition[0]);
+              int length = Math.min(dst.remaining(), data.length - startPosition);
+              if (length <= 0) {
+                return -1;
+              }
+              dataReadCount.incrementAndGet();
+              dst.put(data, startPosition, length);
               channelPosition[0] = startPosition + length;
               return length;
             });
