@@ -18,8 +18,10 @@ package com.google.cloud.gcs.analyticscore.client;
 import com.google.cloud.ReadChannel;
 import com.google.cloud.storage.Storage;
 import java.io.IOException;
+import java.util.Optional;
 
 class SequentialReadStrategy extends AbstractReadStrategy {
+  private boolean channelUsed = false;
 
   SequentialReadStrategy(
       Storage storage, GcsItemId itemId, GcsReadOptions options, GcsItemInfo itemInfo)
@@ -33,12 +35,28 @@ class SequentialReadStrategy extends AbstractReadStrategy {
     if (channel == null) {
       openUnboundedReadChannel(requestedPosition);
     }
+    channelUsed = true;
     // Reopen the channel if in-place seek fails.
     if (!performPendingSeeks(requestedPosition)) {
       openUnboundedReadChannel(requestedPosition);
     }
 
     return channel;
+  }
+
+  @Override
+  public void updateItemInfo(GcsItemInfo itemInfo) {
+    Optional<Long> previousGeneration = this.itemId.getContentGeneration().filter(gen -> gen > 0L);
+    super.updateItemInfo(itemInfo);
+    Optional<Long> updatedGeneration = this.itemId.getContentGeneration().filter(gen -> gen > 0L);
+    if (!channelUsed
+        && channel != null
+        && updatedGeneration.isPresent()
+        && !updatedGeneration.equals(previousGeneration)) {
+      ReadChannel channelToClose = channel;
+      channel = null;
+      channelToClose.close();
+    }
   }
 
   private void openUnboundedReadChannel(long requestedPosition) throws IOException {

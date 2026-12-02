@@ -1117,6 +1117,67 @@ class GcsBidiReadChannelTest {
     }
   }
 
+  @Test
+  void constructor_zeroContentGeneration_opensUnversionedBlobReadSession() throws Exception {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.blobReadSession(any(BlobId.class))).thenReturn(sessionFuture);
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
+    GcsItemId zeroGenItemId =
+        GcsItemId.builder()
+            .setBucketName("test-bucket")
+            .setObjectName("test-object")
+            .setContentGeneration(0L)
+            .build();
+
+    try (GcsBidiReadChannel zeroGenReader =
+        new GcsBidiReadChannel(
+            mockStorage, zeroGenItemId, readOptions, executorServiceSupplier, telemetry)) {
+      assertThat(zeroGenReader.isOpen()).isTrue();
+    }
+
+    verify(mockStorage).blobReadSession(BlobId.of("test-bucket", "test-object"));
+    verify(mockStorage, never()).blobReadSession(BlobId.of("test-bucket", "test-object", 0L));
+  }
+
+  @Test
+  void constructor_negativeContentGeneration_throwsIllegalArgumentExceptionWithoutOpeningSession() {
+    Storage mockStorage = mock(Storage.class);
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
+    GcsItemId negativeGenItemId =
+        GcsItemId.builder()
+            .setBucketName("test-bucket")
+            .setObjectName("test-object")
+            .setContentGeneration(-1L)
+            .build();
+    GcsItemInfo negativeGenItemInfo =
+        GcsItemInfo.builder().setItemId(negativeGenItemId).setSize(KB).build();
+
+    IllegalArgumentException itemIdException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                new GcsBidiReadChannel(
+                    mockStorage,
+                    negativeGenItemId,
+                    readOptions,
+                    executorServiceSupplier,
+                    telemetry));
+    IllegalArgumentException itemInfoException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                new GcsBidiReadChannel(
+                    mockStorage,
+                    negativeGenItemInfo,
+                    readOptions,
+                    executorServiceSupplier,
+                    telemetry));
+
+    assertThat(itemIdException).hasMessageThat().contains("contentGeneration");
+    assertThat(itemInfoException).hasMessageThat().contains("contentGeneration");
+    verify(mockStorage, never()).blobReadSession(any(BlobId.class));
+  }
+
   private GcsBidiReadChannel createChannelWithItemInfo(GcsItemInfo itemInfo) throws IOException {
     GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
     return new GcsBidiReadChannel(

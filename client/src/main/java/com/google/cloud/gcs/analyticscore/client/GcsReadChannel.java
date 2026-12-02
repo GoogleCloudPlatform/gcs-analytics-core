@@ -15,6 +15,7 @@
  */
 package com.google.cloud.gcs.analyticscore.client;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.cloud.ReadChannel;
@@ -97,7 +98,7 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
       ItemInfoProvider itemInfoProvider)
       throws IOException {
     checkNotNull(storage, "Storage instance cannot be null");
-    checkNotNull(itemId, "Item id cannot be null");
+    validateItemId(itemId);
     checkNotNull(executorServiceSupplier, "Thread pool supplier must not be null");
     checkNotNull(telemetry, "Telemetry instance cannot be null");
     this.storage = storage;
@@ -118,7 +119,7 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
       Telemetry telemetry)
       throws IOException {
     checkNotNull(storage, "Storage instance cannot be null");
-    checkNotNull(itemId, "Item id cannot be null");
+    validateItemId(itemId);
     checkNotNull(executorServiceSupplier, "Thread pool supplier must not be null");
     checkNotNull(telemetry, "Telemetry instance cannot be null");
     this.storage = storage;
@@ -130,6 +131,16 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     this.itemInfoProvider = null;
     this.strategy = createReadStrategy(storage, itemId, readOptions, itemInfo);
     this.itemInfoAppliedToStrategy = itemInfo;
+  }
+
+  private static void validateItemId(GcsItemId itemId) {
+    checkNotNull(itemId, "Item id cannot be null");
+    itemId
+        .getContentGeneration()
+        .ifPresent(
+            gen ->
+                checkArgument(
+                    gen >= 0L, "contentGeneration must not be negative, but got: %s", gen));
   }
 
   protected ReadStrategy createReadStrategy(
@@ -171,6 +182,11 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
       extractMetadataAfterRead(this.strategy, /* responseReceived= */ true);
     } catch (IOException | RuntimeException e) {
       dst.position(startPosition);
+      try {
+        strategy.close();
+      } catch (IOException | RuntimeException closeException) {
+        e.addSuppressed(closeException);
+      }
       throw e;
     }
     if (bytesRead >= 0) {
@@ -308,8 +324,10 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     telemetry.measure(
         operation,
         recorder -> {
+          GcsItemInfo currentItemInfo = itemInfo;
+          GcsItemId currentItemId = itemId;
           ReadStrategy readStrategy =
-              new RandomReadStrategy(storage, itemId, readOptions, itemInfo);
+              new RandomReadStrategy(storage, currentItemId, readOptions, currentItemInfo);
           try (ReadChannel channel =
               readStrategy.getReadChannel(
                   combinedObjectRange.getOffset(), combinedObjectRange.getLength())) {
@@ -499,7 +517,7 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
               resolvedItemInfo.getContentGeneration().orElse(null),
               resolvedItemInfo.getItemId().getContentGeneration().orElse(null)));
     }
-    itemInfo = resolvedItemInfo;
     itemId = resolvedItemInfo.getItemId();
+    itemInfo = resolvedItemInfo;
   }
 }

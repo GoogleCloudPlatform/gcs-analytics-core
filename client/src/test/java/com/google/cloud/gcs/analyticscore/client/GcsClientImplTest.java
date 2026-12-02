@@ -620,6 +620,109 @@ class GcsClientImplTest {
         .reader(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 2L)), any(Storage.BlobSourceOption[].class));
   }
 
+  @Test
+  void openReadChannel_zeroContentGeneration_defaultAutoSequentialSizeThenReadUsesLiveObject()
+      throws IOException {
+    String livePayload = "version-two";
+    Blob liveBlob = createVersionedBlob(TEST_BUCKET, TEST_OBJECT, 2L, livePayload.length());
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.get(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class)))
+        .thenReturn(liveBlob);
+    ReadChannel unreadUnversionedChannel = mock(ReadChannel.class);
+    when(unreadUnversionedChannel.isOpen()).thenReturn(true);
+    ReadChannel liveReadChannel = createMockReadChannel(livePayload);
+    when(mockStorage.reader(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(unreadUnversionedChannel);
+    when(mockStorage.reader(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 2L)), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(liveReadChannel);
+
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId zeroGenItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(0L)
+            .build();
+    GcsReadOptions defaultOptions = GcsReadOptions.builder().build();
+
+    try (SeekableByteChannel channel =
+        clientWithMock.openReadChannel(zeroGenItemId, defaultOptions)) {
+      assertThat(channel.size()).isEqualTo(livePayload.length());
+
+      ByteBuffer buffer = ByteBuffer.allocate(livePayload.length());
+      int bytesRead = channel.read(buffer);
+
+      assertThat(bytesRead).isEqualTo(livePayload.length());
+      assertThat(new String(buffer.array(), UTF_8)).isEqualTo(livePayload);
+    }
+
+    verify(unreadUnversionedChannel).close();
+    verify(unreadUnversionedChannel, never()).read(any(ByteBuffer.class));
+    verify(mockStorage)
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class));
+    verify(mockStorage, never())
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 0L)), any(Storage.BlobGetOption[].class));
+    verify(mockStorage, never())
+        .reader(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 0L)), any(Storage.BlobSourceOption[].class));
+    verify(mockStorage)
+        .reader(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 2L)), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void
+      getGcsItemInfo_negativeContentGeneration_throwsIllegalArgumentExceptionWithoutCallingStorage() {
+    Storage mockStorage = mock(Storage.class);
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId negativeGenItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(-1L)
+            .build();
+
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class, () -> clientWithMock.getGcsItemInfo(negativeGenItemId));
+
+    assertThat(e).hasMessageThat().contains("contentGeneration");
+    verifyNoInteractions(mockStorage);
+  }
+
+  @Test
+  void
+      openReadChannel_negativeContentGeneration_throwsIllegalArgumentExceptionWithoutCallingStorage() {
+    Storage mockStorage = mock(Storage.class);
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId negativeGenItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(-1L)
+            .build();
+
+    IllegalArgumentException sequentialException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                clientWithMock.openReadChannel(
+                    negativeGenItemId, GcsReadOptions.builder().build()));
+    IllegalArgumentException randomException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                clientWithMock.openReadChannel(
+                    negativeGenItemId,
+                    GcsReadOptions.builder()
+                        .setFileAccessPattern(FileAccessPattern.RANDOM)
+                        .build()));
+    assertThat(sequentialException).hasMessageThat().contains("contentGeneration");
+    assertThat(randomException).hasMessageThat().contains("contentGeneration");
+    verifyNoInteractions(mockStorage);
+  }
+
   private static Blob createVersionedBlob(
       String bucket, String object, long generation, long size) {
     Blob blob = mock(Blob.class);
