@@ -21,6 +21,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
@@ -308,6 +309,87 @@ class OpenTelemetryReporterTest {
   }
 
   @Test
+  void
+      constructor_whenGetOpenTelemetryAndProviderCloseBothThrow_attachesCloseFailureAsSuppressed() {
+    OpenTelemetryOptions options =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId("test-project-close-suppressed")
+            .build();
+    IllegalStateException initFailure = new IllegalStateException("init failed");
+    IllegalStateException closeFailure = new IllegalStateException("close failed");
+
+    try (MockedConstruction<CloudMonitoringOpenTelemetryProvider> providerConstruction =
+        mockConstruction(
+            CloudMonitoringOpenTelemetryProvider.class,
+            (mock, context) -> {
+              when(mock.getOpenTelemetry()).thenThrow(initFailure);
+              doThrow(closeFailure).when(mock).close();
+            })) {
+      IllegalStateException thrown =
+          assertThrows(IllegalStateException.class, () -> new OpenTelemetryReporter(options));
+
+      assertThat(thrown).isSameInstanceAs(initFailure);
+      assertThat(thrown.getSuppressed()).asList().containsExactly(closeFailure);
+      assertThat(providerConstruction.constructed()).hasSize(1);
+    }
+  }
+
+  @Test
+  void constructor_whenGetOpenTelemetryAndProviderCloseThrowSameInstance_avoidsSelfSuppression() {
+    OpenTelemetryOptions options =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId("test-project-close-self-suppressed")
+            .build();
+    IllegalStateException sharedFailure = new IllegalStateException("shared failure");
+
+    try (MockedConstruction<CloudMonitoringOpenTelemetryProvider> providerConstruction =
+        mockConstruction(
+            CloudMonitoringOpenTelemetryProvider.class,
+            (mock, context) -> {
+              when(mock.getOpenTelemetry()).thenThrow(sharedFailure);
+              doThrow(sharedFailure).when(mock).close();
+            })) {
+      IllegalStateException thrown =
+          assertThrows(IllegalStateException.class, () -> new OpenTelemetryReporter(options));
+
+      assertThat(thrown).isSameInstanceAs(sharedFailure);
+      assertThat(thrown.getSuppressed()).isEmpty();
+      assertThat(providerConstruction.constructed()).hasSize(1);
+      verify(providerConstruction.constructed().get(0)).close();
+    }
+  }
+
+  @Test
+  void close_whenProviderCloseThrows_wrapsInRuntimeException() {
+    OpenTelemetryOptions options =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId("test-project-close-throws")
+            .build();
+    IllegalStateException closeFailure = new IllegalStateException("close failed");
+
+    try (MockedConstruction<CloudMonitoringOpenTelemetryProvider> ignored =
+        mockConstruction(
+            CloudMonitoringOpenTelemetryProvider.class,
+            (mock, context) -> {
+              when(mock.getOpenTelemetry()).thenReturn(mockOpenTelemetry);
+              doThrow(closeFailure).when(mock).close();
+            })) {
+      OpenTelemetryReporter reporter = new OpenTelemetryReporter(options);
+
+      RuntimeException thrown = assertThrows(RuntimeException.class, reporter::close);
+
+      assertThat(thrown).hasMessageThat().isEqualTo("Failed to close OpenTelemetryProvider");
+      assertThat(thrown).hasCauseThat().isSameInstanceAs(closeFailure);
+    }
+  }
+
+  @Test
   void constructor_cloudMonitoringRealProviderFailsThenRecovers_releasesProviderReference() {
     OpenTelemetryOptions options =
         OpenTelemetryOptions.builder()
@@ -339,6 +421,11 @@ class OpenTelemetryReporterTest {
       try (OpenTelemetryReporter recoveryReporter = new OpenTelemetryReporter(options)) {
         assertThat(recoveryReporter).isNotNull();
         assertThat(exporterCreations.get()).isEqualTo(2);
+      }
+
+      try (OpenTelemetryReporter thirdReporter = new OpenTelemetryReporter(options)) {
+        assertThat(thirdReporter).isNotNull();
+        assertThat(exporterCreations.get()).isEqualTo(3);
       }
     }
   }

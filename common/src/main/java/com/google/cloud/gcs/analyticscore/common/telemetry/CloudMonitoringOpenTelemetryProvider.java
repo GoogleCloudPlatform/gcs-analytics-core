@@ -88,11 +88,6 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
     }
     OpenTelemetrySdk existing = sharedSdk.sdk;
     if (existing != null) {
-      synchronized (REGISTRY_LOCK) {
-        if (closed) {
-          throw new IllegalStateException("CloudMonitoringOpenTelemetryProvider is closed");
-        }
-      }
       return existing;
     }
 
@@ -100,7 +95,7 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
     IllegalStateException closedFailure = null;
     synchronized (sharedSdk.initLock) {
       synchronized (REGISTRY_LOCK) {
-        if (closed || sharedSdk.retired) {
+        if (closed) {
           throw new IllegalStateException("CloudMonitoringOpenTelemetryProvider is closed");
         }
         if (sharedSdk.sdk != null) {
@@ -110,7 +105,7 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
 
       OpenTelemetrySdk created = buildOpenTelemetrySdk(sdkKey);
       synchronized (REGISTRY_LOCK) {
-        if (closed || sharedSdk.retired) {
+        if (closed) {
           discardedSdk = created;
           closedFailure =
               new IllegalStateException("CloudMonitoringOpenTelemetryProvider is closed");
@@ -129,9 +124,6 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
 
   @Override
   public void close() {
-    if (closed) {
-      return;
-    }
     OpenTelemetrySdk sdkToFlush;
     boolean closeSdk;
     synchronized (REGISTRY_LOCK) {
@@ -143,18 +135,25 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
       closeSdk = sharedSdk.activeCount == 0;
       sdkToFlush = sharedSdk.sdk;
       if (closeSdk) {
-        sharedSdk.retired = true;
         sharedSdk.sdk = null;
         REGISTRY.remove(sdkKey, sharedSdk);
       }
     }
 
     if (sdkToFlush != null) {
+      Throwable primaryFailure = null;
       try {
         flushSdk(sdkToFlush, closeSdk);
+      } catch (Throwable t) {
+        primaryFailure = t;
+        throw t;
       } finally {
         if (closeSdk) {
-          sdkToFlush.close();
+          if (primaryFailure != null) {
+            closeQuietly(sdkToFlush, primaryFailure);
+          } else {
+            sdkToFlush.close();
+          }
         }
       }
     }
@@ -211,7 +210,9 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
     try {
       closeable.close();
     } catch (Throwable closeThrowable) {
-      primary.addSuppressed(closeThrowable);
+      if (closeThrowable != primary) {
+        primary.addSuppressed(closeThrowable);
+      }
     }
   }
 
@@ -252,14 +253,6 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
       this.exportInterval = exportInterval;
     }
 
-    Optional<String> projectId() {
-      return projectId;
-    }
-
-    Duration exportInterval() {
-      return exportInterval;
-    }
-
     @Override
     public boolean equals(Object other) {
       if (this == other) {
@@ -282,7 +275,6 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
   private static final class SharedSdk {
     private final Object initLock = new Object();
     private int activeCount = 0;
-    private boolean retired = false;
     private volatile OpenTelemetrySdk sdk = null;
   }
 }

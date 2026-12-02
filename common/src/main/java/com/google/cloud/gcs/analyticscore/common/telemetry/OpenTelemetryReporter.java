@@ -74,7 +74,9 @@ public class OpenTelemetryReporter implements OperationListener {
       try {
         openTelemetryProvider.close();
       } catch (Throwable closeThrowable) {
-        t.addSuppressed(closeThrowable);
+        if (closeThrowable != t) {
+          t.addSuppressed(closeThrowable);
+        }
       }
       throw t;
     }
