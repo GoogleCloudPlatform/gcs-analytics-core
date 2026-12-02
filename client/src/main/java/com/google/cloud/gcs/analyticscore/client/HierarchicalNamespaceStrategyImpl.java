@@ -198,33 +198,23 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
 
   private void deleteHnsSubtreeClientSide(GcsItemId prefixId, boolean includeRootFolder)
       throws IOException {
-    int batchThreads = fileSystemOptions.getGcsClientOptions().getBatchThreads();
-    try (BatchExecutor batchExecutor = new BatchExecutor(batchThreads)) {
+    GcsClientOptions clientOptions = fileSystemOptions.getGcsClientOptions();
+    try (BatchExecutor batchExecutor = new BatchExecutor(clientOptions.getBatchThreads())) {
       // Phase 1: stream all objects under prefixId (including any legacy "dir/" prefix object) and
       // delete them before removing native folders.
       GcsListOptions listOptions = NamespaceStrategy.DELETE_LIST_OPTIONS;
       while (true) {
         NamespaceStrategy.checkNotInterrupted(prefixId);
         GcsListPage<GcsItemInfo> page = gcsClient.listObjectsPage(prefixId, listOptions);
+        List<GcsItemId> objectIds = new ArrayList<>();
         if (page.getPrefixObject().isPresent()) {
-          GcsItemId prefixObjectId =
-              NamespaceStrategy.itemIdWithPositiveGeneration(page.getPrefixObject().get());
-          batchExecutor.queue(
-              () -> {
-                gcsClient.deleteObject(prefixObjectId);
-                return null;
-              },
-              null);
+          objectIds.add(
+              NamespaceStrategy.itemIdWithPositiveGeneration(page.getPrefixObject().get()));
         }
         for (GcsItemInfo item : page.getItems()) {
-          GcsItemId objectId = NamespaceStrategy.itemIdWithPositiveGeneration(item);
-          batchExecutor.queue(
-              () -> {
-                gcsClient.deleteObject(objectId);
-                return null;
-              },
-              null);
+          objectIds.add(NamespaceStrategy.itemIdWithPositiveGeneration(item));
         }
+        NamespaceStrategy.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, objectIds);
         if (!page.hasNextPage()) {
           break;
         }

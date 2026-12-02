@@ -186,8 +186,8 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
   private void deleteFlatSubtree(GcsItemId prefixId, @Nullable GcsItemId initialSelfPlaceholder)
       throws IOException {
     GcsItemId selfPlaceholder = initialSelfPlaceholder;
-    int batchThreads = fileSystemOptions.getGcsClientOptions().getBatchThreads();
-    try (BatchExecutor batchExecutor = new BatchExecutor(batchThreads)) {
+    GcsClientOptions clientOptions = fileSystemOptions.getGcsClientOptions();
+    try (BatchExecutor batchExecutor = new BatchExecutor(clientOptions.getBatchThreads())) {
       List<GcsItemId> nestedDirPlaceholders = new ArrayList<>();
       GcsListOptions listOptions = NamespaceStrategy.DELETE_LIST_OPTIONS;
       while (true) {
@@ -197,19 +197,12 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
           selfPlaceholder =
               NamespaceStrategy.itemIdWithPositiveGeneration(page.getPrefixObject().get());
         }
+        List<GcsItemId> fileIds = new ArrayList<>();
         for (GcsItemInfo item : page.getItems()) {
           GcsItemId targetId = NamespaceStrategy.itemIdWithPositiveGeneration(item);
-          if (targetId.isDirectory()) {
-            nestedDirPlaceholders.add(targetId);
-          } else {
-            batchExecutor.queue(
-                () -> {
-                  gcsClient.deleteObject(targetId);
-                  return null;
-                },
-                null);
-          }
+          (targetId.isDirectory() ? nestedDirPlaceholders : fileIds).add(targetId);
         }
+        NamespaceStrategy.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, fileIds);
         if (!page.hasNextPage()) {
           break;
         }
@@ -232,14 +225,7 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
         }
         for (List<GcsItemId> level : placeholdersByDepth.values()) {
           NamespaceStrategy.checkNotInterrupted(prefixId);
-          for (GcsItemId placeholderId : level) {
-            batchExecutor.queue(
-                () -> {
-                  gcsClient.deleteObject(placeholderId);
-                  return null;
-                },
-                null);
-          }
+          NamespaceStrategy.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, level);
           batchExecutor.awaitRequestsCompletion();
         }
       }

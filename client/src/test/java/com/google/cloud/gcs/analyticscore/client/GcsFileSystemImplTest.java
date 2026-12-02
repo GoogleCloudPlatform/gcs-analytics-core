@@ -124,6 +124,7 @@ class GcsFileSystemImplTest {
     lenient()
         .when(mockClient.getBucketProperties(anyString()))
         .thenReturn(BucketProperties.create(false, false));
+    lenient().doCallRealMethod().when(mockClient).deleteObjects(any());
     gcsFileSystem = new GcsFileSystemImpl(mockClient, TEST_GCS_FILESYSTEM_OPTIONS);
   }
 

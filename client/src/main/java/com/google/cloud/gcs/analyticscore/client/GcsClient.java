@@ -403,6 +403,40 @@ public interface GcsClient {
   }
 
   /**
+   * Deletes the GCS objects identified by {@code itemIds}, each as {@link #deleteObject(GcsItemId)}
+   * does. Implementations may send the deletes in one batch request.
+   *
+   * <p>Every delete is attempted. If some fail, the first failure is thrown with the others
+   * suppressed, so other objects of {@code itemIds} may have been deleted.
+   *
+   * <p>The default implementation calls {@link #deleteObject(GcsItemId)} for each object.
+   *
+   * @param itemIds the identities of the GCS objects to delete
+   * @throws IllegalArgumentException if an element does not denote a GCS object or specifies a
+   *     non-positive content generation
+   * @throws AccessDeniedException if the caller lacks permission to delete an object
+   * @throws UnsupportedOperationException if this implementation does not support deleting objects
+   * @throws IOException if a generation mismatch or other I/O error occurs while deleting an object
+   */
+  default void deleteObjects(List<GcsItemId> itemIds) throws IOException {
+    IOException failure = null;
+    for (GcsItemId itemId : itemIds) {
+      try {
+        deleteObject(itemId);
+      } catch (IOException e) {
+        if (failure == null) {
+          failure = e;
+        } else {
+          failure.addSuppressed(e);
+        }
+      }
+    }
+    if (failure != null) {
+      throw failure;
+    }
+  }
+
+  /**
    * Deletes the empty GCS bucket identified by {@code itemId}.
    *
    * <p>Any {@link GcsItemId#getContentGeneration()} on {@code itemId} is ignored, as GCS buckets do

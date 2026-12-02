@@ -1260,9 +1260,11 @@ class GcsFileSystemImplIntegrationTest {
         assertThat(storage.get(BlobId.of(bucket, dir))).isNull();
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(ints = {1, 15})
     @EnabledIfSystemProperty(named = GCS_INTEGRATION_TEST_BUCKET_PROPERTY, matches = ".+")
-    void delete_flatRecursiveNestedDirectory_deletesAllFilesAndPlaceholders() throws IOException {
+    void delete_flatRecursiveNestedDirectory_deletesAllFilesAndPlaceholders(int batchThreads)
+            throws IOException {
         String bucket = System.getProperty(GCS_INTEGRATION_TEST_BUCKET_PROPERTY);
         String root = "it-delete-flat-rec-" + UUID.randomUUID() + "/";
         String sub = root + "sub/";
@@ -1275,7 +1277,12 @@ class GcsFileSystemImplIntegrationTest {
         createBlobForCleanup(bucket, file1, TEST_FILE_CONTENT);
         createBlobForCleanup(bucket, file2, TEST_FILE_CONTENT);
 
-        gcsFileSystem.delete(URI.create("gs://" + bucket + "/" + root), true);
+        // One batch thread sends both file deletes in one HTTP batch request.
+        try (GcsFileSystemImpl fs =
+                createFileSystem(
+                        GcsClientOptions.builder().setBatchThreads(batchThreads).build())) {
+            fs.delete(URI.create("gs://" + bucket + "/" + root), true);
+        }
 
         for (String name : List.of(root, sub, deep, file1, file2)) {
             assertThat(storage.get(BlobId.of(bucket, name))).isNull();

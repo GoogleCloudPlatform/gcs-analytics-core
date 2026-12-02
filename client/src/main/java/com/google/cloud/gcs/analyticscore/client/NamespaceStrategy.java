@@ -186,6 +186,35 @@ interface NamespaceStrategy {
   }
 
   /**
+   * Queues the deletion of {@code objectIds} on {@code batchExecutor}. Over HTTP the objects are
+   * grouped into batch requests of up to {@link GcsClientOptions#getMaxRequestsPerBatch()} deletes,
+   * as in hadoop-connectors; gRPC has no batch requests, so each object gets its own request.
+   */
+  static void queueObjectDeletes(
+      GcsClient gcsClient,
+      GcsClientOptions clientOptions,
+      BatchExecutor batchExecutor,
+      List<GcsItemId> objectIds) {
+    int batchSize = clientOptions.isGrpcEnabled() ? 1 : clientOptions.getMaxRequestsPerBatch();
+    int batchThreads = clientOptions.getBatchThreads();
+    if (batchThreads > 0) {
+      // Use smaller batches when that spreads the deletes across all the batch threads.
+      int spreadSize = (objectIds.size() + batchThreads - 1) / batchThreads;
+      batchSize = Math.max(1, Math.min(batchSize, spreadSize));
+    }
+    for (int start = 0; start < objectIds.size(); start += batchSize) {
+      List<GcsItemId> batch =
+          List.copyOf(objectIds.subList(start, Math.min(start + batchSize, objectIds.size())));
+      batchExecutor.queue(
+          () -> {
+            gcsClient.deleteObjects(batch);
+            return null;
+          },
+          null);
+    }
+  }
+
+  /**
    * Returns an identifier for {@code itemInfo} carrying a positive content generation if known from
    * either {@link GcsItemInfo#getItemId()} or {@link GcsItemInfo#getContentGeneration()}, or
    * without any generation otherwise (stripping non-positive generations).

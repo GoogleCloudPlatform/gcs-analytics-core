@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -35,11 +36,15 @@ import java.io.InterruptedIOException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class FlatNamespaceStrategyImplTest {
@@ -51,8 +56,9 @@ class FlatNamespaceStrategyImplTest {
   private FlatNamespaceStrategyImpl strategy;
 
   @BeforeEach
-  void setUp() {
+  void setUp() throws IOException {
     mockClient = mock(GcsClient.class);
+    doCallRealMethod().when(mockClient).deleteObjects(any());
     strategy = new FlatNamespaceStrategyImpl(mockClient);
   }
 
@@ -545,6 +551,36 @@ class FlatNamespaceStrategyImplTest {
     createSyncStrategy().deleteBucketContents(bucketId, /* recursive= */ true);
 
     assertThat(deleteOrder).containsExactly(file, dirAB, dirA).inOrder();
+  }
+
+  @ParameterizedTest
+  @CsvSource({"HTTP, 0, 40, 15", "HTTP, 2, 100, 15", "HTTP, 15, 40, 3", "GRPC, 15, 40, 1"})
+  void queueObjectDeletes_groupsObjectsIntoBatchRequestsAsHadoopConnectors(
+      GcsClientOptions.Protocol protocol, int batchThreads, int objectCount, int expectedBatchSize)
+      throws IOException {
+    GcsClientOptions clientOptions =
+        GcsClientOptions.builder().setProtocol(protocol).setBatchThreads(batchThreads).build();
+    List<GcsItemId> objectIds =
+        IntStream.range(0, objectCount)
+            .mapToObj(i -> createGcsItemId("f" + i))
+            .collect(Collectors.toList());
+    List<List<GcsItemId>> batches = Collections.synchronizedList(new ArrayList<>());
+    doAnswer(
+            inv -> {
+              batches.add(inv.getArgument(0));
+              return null;
+            })
+        .when(mockClient)
+        .deleteObjects(any());
+
+    try (BatchExecutor batchExecutor = new BatchExecutor(batchThreads)) {
+      NamespaceStrategy.queueObjectDeletes(mockClient, clientOptions, batchExecutor, objectIds);
+    }
+
+    assertThat(batches).hasSize((objectCount + expectedBatchSize - 1) / expectedBatchSize);
+    assertThat(batches.stream().mapToInt(List::size).max().getAsInt()).isEqualTo(expectedBatchSize);
+    assertThat(batches.stream().flatMap(List::stream).collect(Collectors.toList()))
+        .containsExactlyElementsIn(objectIds);
   }
 
   private FlatNamespaceStrategyImpl createSyncStrategy() {

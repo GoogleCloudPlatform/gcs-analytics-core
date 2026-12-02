@@ -55,6 +55,8 @@ import com.google.cloud.storage.Storage.BlobField;
 import com.google.cloud.storage.Storage.BlobListOption;
 import com.google.cloud.storage.Storage.BlobWriteOption;
 import com.google.cloud.storage.Storage.BucketField;
+import com.google.cloud.storage.StorageBatch;
+import com.google.cloud.storage.StorageBatchResult;
 import com.google.cloud.storage.StorageClass;
 import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.StorageOptions;
@@ -1414,6 +1416,98 @@ class GcsClientImpl implements GcsClient {
 
   @Override
   public void deleteObject(GcsItemId itemId) throws IOException {
+    Storage.BlobSourceOption[] sourceOptions = deleteObjectOptions(itemId);
+    BlobId blobId = BlobId.of(itemId.getBucketName(), itemId.getObjectName().get());
+    boolean deleted;
+    try {
+      deleted = storage.delete(blobId, sourceOptions);
+    } catch (StorageException e) {
+      if (GcsExceptionUtil.getErrorType(e) != GcsExceptionUtil.ErrorType.NOT_FOUND) {
+        throw GcsExceptionUtil.translateDeleteObjectException(e, itemId);
+      }
+      deleted = false;
+    }
+    // A missing object is not an error: there is nothing to delete. This typically happens when
+    // the client library retries a delete whose first attempt already removed the object.
+    if (!deleted) {
+      LOG.debug("Object to delete was not found: {}", itemId);
+    }
+  }
+
+  /**
+   * Deletes the objects in one HTTP batch request, as hadoop-connectors does. Without batch
+   * requests, or for one object, which needs none, they are deleted with {@link #deleteObject}.
+   */
+  @Override
+  public void deleteObjects(List<GcsItemId> itemIds) throws IOException {
+    checkNotNull(itemIds, "itemIds must not be null");
+    if (itemIds.size() < 2 || !supportsBatchRequests()) {
+      GcsClient.super.deleteObjects(itemIds);
+      return;
+    }
+    StorageBatch batch = storage.batch();
+    List<StorageBatchResult<Boolean>> results = new ArrayList<>(itemIds.size());
+    for (GcsItemId itemId : itemIds) {
+      Storage.BlobSourceOption[] sourceOptions = deleteObjectOptions(itemId);
+      BlobId blobId = BlobId.of(itemId.getBucketName(), itemId.getObjectName().get());
+      results.add(batch.delete(blobId, sourceOptions));
+    }
+    StorageException batchFailure = null;
+    try {
+      batch.submit();
+    } catch (StorageException e) {
+      // The request failed as a whole: deletes left without a result are handled below.
+      batchFailure = e;
+    }
+    IOException failure = null;
+    for (int i = 0; i < itemIds.size(); i++) {
+      try {
+        completeBatchDelete(itemIds.get(i), results.get(i), batchFailure);
+      } catch (IOException e) {
+        if (failure == null) {
+          failure = e;
+        } else {
+          failure.addSuppressed(e);
+        }
+      }
+    }
+    if (failure != null) {
+      throw failure;
+    }
+  }
+
+  /**
+   * Checks the result of one delete of a batch request. The client library does not retry the
+   * requests of a batch, so a delete that failed with a retryable error is sent again on its own.
+   */
+  private void completeBatchDelete(
+      GcsItemId itemId, StorageBatchResult<Boolean> result, @Nullable StorageException batchFailure)
+      throws IOException {
+    StorageException error = batchFailure;
+    if (result.completed()) {
+      try {
+        if (!result.get()) {
+          LOG.debug("Object to delete was not found: {}", itemId);
+        }
+        return;
+      } catch (StorageException e) {
+        error = e;
+      }
+    }
+    if (error != null && !error.isRetryable()) {
+      throw GcsExceptionUtil.translateDeleteObjectException(error, itemId);
+    }
+    deleteObject(itemId);
+  }
+
+  /** Returns whether the storage client has batch requests, which only JSON over HTTP does. */
+  @VisibleForTesting
+  protected boolean supportsBatchRequests() {
+    return !clientOptions.isGrpcEnabled();
+  }
+
+  /** Validates {@code itemId} and returns the source options for deleting the object. */
+  private Storage.BlobSourceOption[] deleteObjectOptions(GcsItemId itemId) {
     checkNotNull(itemId, "itemId must not be null");
     checkArgument(itemId.isGcsObject(), "Expected a GCS object itemId, but got: %s", itemId);
     List<Storage.BlobSourceOption> sourceOptions = new ArrayList<>();
@@ -1426,21 +1520,7 @@ class GcsClientImpl implements GcsClient {
       sourceOptions.add(Storage.BlobSourceOption.generationMatch(generation));
     }
     resolveUserProject().map(Storage.BlobSourceOption::userProject).ifPresent(sourceOptions::add);
-    BlobId blobId = BlobId.of(itemId.getBucketName(), itemId.getObjectName().get());
-    boolean deleted;
-    try {
-      deleted = storage.delete(blobId, sourceOptions.toArray(new Storage.BlobSourceOption[0]));
-    } catch (StorageException e) {
-      if (GcsExceptionUtil.getErrorType(e) != GcsExceptionUtil.ErrorType.NOT_FOUND) {
-        throw GcsExceptionUtil.translateDeleteObjectException(e, itemId);
-      }
-      deleted = false;
-    }
-    // A missing object is not an error: there is nothing to delete. This typically happens when
-    // the client library retries a delete whose first attempt already removed the object.
-    if (!deleted) {
-      LOG.debug("Object to delete was not found: {}", itemId);
-    }
+    return sourceOptions.toArray(new Storage.BlobSourceOption[0]);
   }
 
   @Override

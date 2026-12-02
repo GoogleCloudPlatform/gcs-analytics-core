@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -56,8 +57,9 @@ class HierarchicalNamespaceStrategyImplTest {
   private HierarchicalNamespaceStrategyImpl strategy;
 
   @BeforeEach
-  void setUp() {
+  void setUp() throws IOException {
     mockClient = mock(GcsClient.class);
+    doCallRealMethod().when(mockClient).deleteObjects(any());
     strategy = new HierarchicalNamespaceStrategyImpl(mockClient);
   }
 
