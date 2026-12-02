@@ -568,6 +568,29 @@ class GcsAuthOptionsTest {
     assertThat(exception).hasMessageThat().contains("analytics-core.auth.proxy.address");
   }
 
+  @ParameterizedTest
+  @CsvSource({
+    "'  proxy.example.com:8080  ', proxy.example.com:8080",
+    "'  http://proxy.example.com:8080  ', http://proxy.example.com:8080"
+  })
+  void build_proxyAddressWithWhitespace_isTrimmed(String input, String expected) {
+    GcsAuthOptions options = GcsAuthOptions.builder().setProxyAddress(input).build();
+
+    assertThat(options.getProxyAddress()).hasValue(expected);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"  https://proxy.example.com:8443  ", "  HTTPS://proxy.example.com:8443  "})
+  void build_whitespacePaddedHttpsProxyAddress_throwsIllegalArgumentException(String proxyAddress) {
+    GcsAuthOptions.Builder builder = GcsAuthOptions.builder().setProxyAddress(proxyAddress);
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception).hasMessageThat().contains("Only plain HTTP ('http://') is supported.");
+  }
+
   @Test
   void createFromOptions_proxyCredentialsWithoutAddress_throwsIllegalArgumentException() {
     Map<String, String> map =

@@ -132,7 +132,8 @@ final class GcsHttpTransportFactory {
    *
    * @param proxyUri The parsed proxy address, or {@code null} to connect directly.
    * @return The HTTP proxy, or {@code null} if {@code proxyUri} is null.
-   * @throws IllegalArgumentException If {@code proxyUri} has a scheme other than {@code http}.
+   * @throws IllegalArgumentException If {@code proxyUri} has a scheme other than {@code http}, a
+   *     missing host, or an invalid port outside {@code 1}–{@code 65535}.
    */
   @VisibleForTesting
   @Nullable
@@ -145,6 +146,15 @@ final class GcsHttpTransportFactory {
         "HTTP proxy URI '%s' has invalid scheme '%s'. Only plain HTTP ('http://') is supported.",
         proxyUri,
         proxyUri.getScheme());
+    checkArgument(
+        proxyUri.getHost() != null
+            && !proxyUri.getHost().isEmpty()
+            && proxyUri.getPort() >= GcsAuthOptions.MIN_PROXY_PORT
+            && proxyUri.getPort() <= GcsAuthOptions.MAX_PROXY_PORT,
+        "HTTP proxy URI '%s' must specify a host and a port between %s and %s.",
+        proxyUri,
+        GcsAuthOptions.MIN_PROXY_PORT,
+        GcsAuthOptions.MAX_PROXY_PORT);
     return new Proxy(
         Proxy.Type.HTTP, new InetSocketAddress(proxyUri.getHost(), proxyUri.getPort()));
   }

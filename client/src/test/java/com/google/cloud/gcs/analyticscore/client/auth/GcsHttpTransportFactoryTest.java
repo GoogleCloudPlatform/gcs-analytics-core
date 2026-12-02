@@ -93,6 +93,28 @@ class GcsHttpTransportFactoryTest {
     assertThat(exception).hasMessageThat().contains("plain HTTP");
   }
 
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "http://:8080",
+        "http:///path",
+        "http://127.0.0.1",
+        "//127.0.0.1",
+        "http://127.0.0.1:0",
+        "//127.0.0.1:0",
+        "http://127.0.0.1:65536"
+      })
+  void createProxy_missingHostOrInvalidPort_throwsIllegalArgumentException(String proxyUri) {
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> GcsHttpTransportFactory.createProxy(URI.create(proxyUri)));
+
+    assertThat(exception)
+        .hasMessageThat()
+        .contains("must specify a host and a port between 1 and 65535");
+  }
+
   @Test
   void createNetHttpTransportBuilder_installsKeepAliveSslSocketFactory()
       throws IOException, GeneralSecurityException {
