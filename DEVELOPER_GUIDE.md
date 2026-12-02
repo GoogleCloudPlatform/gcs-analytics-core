@@ -205,7 +205,11 @@ try (GoogleCloudStorageInputStream stream = GoogleCloudStorageInputStream.create
 }
 
 // Alternative (Best for performance): If your engine (like Iceberg) already knows the file size,
-// pass GcsFileInfo directly to avoid the redundant metadata network call entirely:
+// pass GcsFileInfo directly to avoid the redundant metadata network call entirely.
+// Note: Shared small-object caching requires a positive contentGeneration (> 0L) on GcsItemId;
+// caller-constructed GcsFileInfo instances without a generation enable footer prefetching but
+// bypass the shared small-object cache (whereas opening by URI or passing a GcsFileInfo whose
+// GcsItemId carries a positive contentGeneration enables small-object caching):
 // GoogleCloudStorageInputStream stream = GoogleCloudStorageInputStream.create(gcsFileSystem, myGcsFileInfo);
 ```
 
@@ -231,6 +235,7 @@ Because reading from Google Cloud Storage is an I/O-bound operation, the thread 
 The in-memory caches (for footers and small objects) are effective but must be tuned to respect your JVM's heap constraints.
 *   **Reusability:** The caches are bound to the lifecycle of the `GcsFileSystem`. They are only effective if your engine initializes a single `GcsFileSystem` instance and shares it across multiple tasks or queries on the same node. If your engine creates a new file system instance per task, disable the caches to save memory.
 *   **Memory Limits:** Always set a strict byte boundary (e.g., `analytics-core.small-file.cache.max-size-bytes`). A good rule of thumb is allocating ~100MB to 500MB per cache type on a standard executor, ensuring it doesn't compete with the engine's own memory execution pools. As a benchmark, dedicating a 500 MB small object cache on a 30-node cluster provides up to a 5% scan time improvement for the TPCDS 10TB benchmark in Apache Iceberg.
+*   **Generation Requirement:** The shared small-object cache keys entries by `GcsItemId` and requires a positive `contentGeneration` (`> 0L`). Opening by `URI` or passing a `GcsFileInfo` populated with a positive `contentGeneration` enables small-object caching, while caller-constructed `GcsFileInfo` instances without a generation (or with a non-positive generation) bypass the shared small-object cache.
 
 ### Lifecycle Management (Crucial)
 The `GcsFileSystem` instance acts as a container for long-lived resources, including the Caffeine caches and the Vectored I/O `ThreadPoolExecutor`.

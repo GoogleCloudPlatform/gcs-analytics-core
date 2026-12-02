@@ -20,6 +20,10 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.cloud.gcs.analyticscore.client.AnalyticsCacheManager;
@@ -44,6 +48,7 @@ import com.google.cloud.gcs.analyticscore.core.GoogleCloudStorageInputStream;
 import com.google.cloud.storage.BlobInfo;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -53,8 +58,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SmallObjectOptimizerTest {
 
@@ -563,62 +572,29 @@ class SmallObjectOptimizerTest {
     }
   }
 
-  @Test
-  void isApplicable_fileInfo_missingOrNonPositiveContentGeneration_returnsFalse() {
-    GcsFileInfo missingGenFile =
-        FILE_INFO.toBuilder()
-            .setItemInfo(
-                ITEM_INFO.toBuilder()
-                    .setItemId(
-                        GcsItemId.builder()
-                            .setBucketName("b")
-                            .setObjectName("test.parquet")
-                            .build())
-                    .build())
-            .build();
-    GcsFileInfo zeroGenFile =
-        FILE_INFO.toBuilder()
-            .setItemInfo(
-                ITEM_INFO.toBuilder()
-                    .setItemId(
-                        GcsItemId.builder()
-                            .setBucketName("b")
-                            .setObjectName("test.parquet")
-                            .setContentGeneration(0L)
-                            .build())
-                    .build())
-            .build();
-    GcsFileInfo negativeGenFile =
-        FILE_INFO.toBuilder()
-            .setItemInfo(
-                ITEM_INFO.toBuilder()
-                    .setItemId(
-                        GcsItemId.builder()
-                            .setBucketName("b")
-                            .setObjectName("test.parquet")
-                            .setContentGeneration(-1L)
-                            .build())
-                    .build())
-            .build();
-    GcsFileInfo negativeSizeFile =
-        FILE_INFO.toBuilder().setItemInfo(ITEM_INFO.toBuilder().setSize(-1L).build()).build();
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(longs = {0L, -1L})
+  void isApplicable_fileInfo_missingOrNonPositiveContentGeneration_returnsFalse(
+      Long contentGeneration) {
+    GcsFileInfo fileInfo = createTestFileInfo(contentGeneration, 100L);
 
-    assertThat(optimizer.isApplicable(missingGenFile)).isFalse();
-    assertThat(optimizer.isApplicable(zeroGenFile)).isFalse();
-    assertThat(optimizer.isApplicable(negativeGenFile)).isFalse();
-    assertThat(optimizer.isApplicable(negativeSizeFile)).isFalse();
+    assertThat(optimizer.isApplicable(fileInfo)).isFalse();
   }
 
   @Test
-  void read_missingOrNonPositiveContentGeneration_bypassesSharedCache() throws IOException {
-    GcsItemId unpinnedId =
-        GcsItemId.builder().setBucketName("b").setObjectName("test.parquet").build();
-    GcsItemId zeroGenId =
-        GcsItemId.builder()
-            .setBucketName("b")
-            .setObjectName("test.parquet")
-            .setContentGeneration(0L)
-            .build();
+  void isApplicable_fileInfo_negativeSize_returnsFalse() {
+    GcsFileInfo negativeSizeFile = createTestFileInfo(1L, -1L);
+
+    assertThat(optimizer.isApplicable(negativeSizeFile)).isFalse();
+  }
+
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(longs = {0L, -1L})
+  void read_missingOrNonPositiveContentGeneration_bypassesSharedCache(Long contentGeneration)
+      throws IOException {
+    GcsItemId itemId = createTestItemId(contentGeneration);
     byte[] staleData = new byte[100];
     Arrays.fill(staleData, (byte) 0x11);
     byte[] updatedData = new byte[100];
@@ -626,53 +602,79 @@ class SmallObjectOptimizerTest {
       updatedData[i] = (byte) (i + 20);
     }
 
-    cacheManager.getSmallObject(unpinnedId, id -> ByteBuffer.wrap(staleData.clone()));
-    cacheManager.getSmallObject(zeroGenId, id -> ByteBuffer.wrap(staleData.clone()));
-    fakeFileSystem
-        .getCacheManager()
-        .getSmallObject(unpinnedId, id -> ByteBuffer.wrap(staleData.clone()));
-    fakeFileSystem
-        .getCacheManager()
-        .getSmallObject(zeroGenId, id -> ByteBuffer.wrap(staleData.clone()));
-
+    cacheManager.getSmallObject(itemId, id -> ByteBuffer.wrap(staleData.clone()));
     FakeGcsClientImpl.storage.create(
         BlobInfo.newBuilder("b", "test.parquet", 2L).build(), updatedData);
 
-    GcsFileInfo unpinnedFileInfo =
-        FILE_INFO.toBuilder()
-            .setItemInfo(GcsItemInfo.builder().setItemId(unpinnedId).setSize(100).build())
-            .build();
-    GcsFileInfo zeroGenFileInfo =
-        FILE_INFO.toBuilder()
-            .setItemInfo(GcsItemInfo.builder().setItemId(zeroGenId).setSize(100).build())
-            .build();
-
-    try (VectoredSeekableByteChannel updatedSource =
-        fakeFileSystem.open(unpinnedFileInfo, readOptions)) {
-      optimizer.onOpen(unpinnedFileInfo, cacheManager);
+    GcsFileInfo fileInfo = createTestFileInfo(contentGeneration, 100L);
+    try (VectoredSeekableByteChannel updatedSource = fakeFileSystem.open(fileInfo, readOptions)) {
+      optimizer.onOpen(fileInfo, cacheManager);
       ByteBuffer dst = ByteBuffer.allocate(10);
-      assertThat(optimizer.read(0, dst, updatedSource)).isEqualTo(0);
 
-      SmallObjectOptimizer zeroGenOptimizer =
-          new SmallObjectOptimizer(cacheOptions, readOptions, telemetry);
-      zeroGenOptimizer.onOpen(zeroGenFileInfo, cacheManager);
-      dst.clear();
-      assertThat(zeroGenOptimizer.read(0, dst, updatedSource)).isEqualTo(0);
+      int bytesRead = optimizer.read(0, dst, updatedSource);
+
+      assertThat(bytesRead).isEqualTo(0);
+    }
+  }
+
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(longs = {0L, -1L})
+  void read_missingOrNonPositiveContentGeneration_doesNotPopulateSharedCache(Long contentGeneration)
+      throws IOException {
+    GcsItemId itemId = createTestItemId(contentGeneration);
+    GcsFileInfo fileInfo = createTestFileInfo(contentGeneration, 100L);
+    optimizer.onOpen(fileInfo, cacheManager);
+
+    assertThat(optimizer.read(0, ByteBuffer.allocate(10), realSource)).isEqualTo(0);
+    IOException missException =
+        assertThrows(
+            IOException.class,
+            () ->
+                cacheManager.getSmallObject(
+                    itemId,
+                    id -> {
+                      throw new IOException("cache miss");
+                    }));
+    assertThat(missException).hasMessageThat().contains("cache miss");
+  }
+
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(longs = {0L})
+  void inputStream_missingOrNonPositiveContentGeneration_readsUpdatedSameSizeObject(
+      Long contentGeneration) throws IOException {
+    GcsItemId itemId = createTestItemId(contentGeneration);
+    byte[] staleData = new byte[100];
+    Arrays.fill(staleData, (byte) 0x11);
+    byte[] updatedData = new byte[100];
+    for (int i = 0; i < updatedData.length; i++) {
+      updatedData[i] = (byte) (i + 20);
     }
 
+    fakeFileSystem
+        .getCacheManager()
+        .getSmallObject(itemId, id -> ByteBuffer.wrap(staleData.clone()));
+    FakeGcsClientImpl.storage.create(
+        BlobInfo.newBuilder("b", "test.parquet", 2L).build(), updatedData);
+
+    GcsFileInfo fileInfo = createTestFileInfo(contentGeneration, 100L);
     try (GoogleCloudStorageInputStream stream =
-        GoogleCloudStorageInputStream.create(fakeFileSystem, unpinnedFileInfo)) {
+        GoogleCloudStorageInputStream.create(fakeFileSystem, fileInfo)) {
       byte[] actual = new byte[100];
       stream.readFully(0, actual, 0, actual.length);
       assertThat(actual).isEqualTo(updatedData);
     }
+  }
 
-    try (GoogleCloudStorageInputStream stream =
-        GoogleCloudStorageInputStream.create(fakeFileSystem, zeroGenFileInfo)) {
-      byte[] actual = new byte[100];
-      stream.readFully(0, actual, 0, actual.length);
-      assertThat(actual).isEqualTo(updatedData);
-    }
+  @Test
+  void inputStream_missingContentGeneration_readsUpdatedLargerObject() throws IOException {
+    GcsItemId unpinnedId = createTestItemId(null);
+    byte[] staleData = new byte[100];
+    Arrays.fill(staleData, (byte) 0x11);
+    fakeFileSystem
+        .getCacheManager()
+        .getSmallObject(unpinnedId, id -> ByteBuffer.wrap(staleData.clone()));
 
     byte[] largerData = new byte[150];
     for (int i = 0; i < largerData.length; i++) {
@@ -680,10 +682,7 @@ class SmallObjectOptimizerTest {
     }
     FakeGcsClientImpl.storage.create(
         BlobInfo.newBuilder("b", "test.parquet", 3L).build(), largerData);
-    GcsFileInfo largerUnpinnedFileInfo =
-        FILE_INFO.toBuilder()
-            .setItemInfo(GcsItemInfo.builder().setItemId(unpinnedId).setSize(150).build())
-            .build();
+    GcsFileInfo largerUnpinnedFileInfo = createTestFileInfo(null, 150L);
 
     try (GoogleCloudStorageInputStream stream =
         GoogleCloudStorageInputStream.create(fakeFileSystem, largerUnpinnedFileInfo)) {
@@ -691,59 +690,35 @@ class SmallObjectOptimizerTest {
       stream.seek(110);
       stream.readFully(110, tail, 0, tail.length);
       assertThat(tail).isEqualTo(Arrays.copyOfRange(largerData, 110, 150));
+    } finally {
+      FakeGcsClientImpl.storage.delete("b", "test.parquet");
     }
   }
 
-  @Test
-  void readVectored_missingOrNonPositiveContentGeneration_bypassesSharedCache() throws IOException {
-    GcsItemId unpinnedId =
-        GcsItemId.builder().setBucketName("b").setObjectName("test.parquet").build();
-    GcsItemId zeroGenId =
-        GcsItemId.builder()
-            .setBucketName("b")
-            .setObjectName("test.parquet")
-            .setContentGeneration(0L)
-            .build();
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(longs = {0L, -1L})
+  void readVectored_missingOrNonPositiveContentGeneration_bypassesSharedCache(
+      Long contentGeneration) throws IOException {
+    GcsItemId itemId = createTestItemId(contentGeneration);
     byte[] cachedData = new byte[100];
     Arrays.fill(cachedData, (byte) 0x33);
-    cacheManager.getSmallObject(unpinnedId, id -> ByteBuffer.wrap(cachedData.clone()));
-    cacheManager.getSmallObject(zeroGenId, id -> ByteBuffer.wrap(cachedData.clone()));
+    cacheManager.getSmallObject(itemId, id -> ByteBuffer.wrap(cachedData.clone()));
 
-    GcsFileInfo unpinnedFileInfo =
-        FILE_INFO.toBuilder()
-            .setItemInfo(GcsItemInfo.builder().setItemId(unpinnedId).setSize(100).build())
-            .build();
-    GcsObjectRange unpinnedRange =
+    GcsFileInfo fileInfo = createTestFileInfo(contentGeneration, 100L);
+    GcsObjectRange range =
         GcsObjectRange.builder()
             .setOffset(0)
             .setLength(10)
             .setByteBufferFuture(new CompletableFuture<>())
             .build();
-    List<GcsObjectRange> unpinnedRanges = List.of(unpinnedRange);
-    optimizer.onOpen(unpinnedFileInfo, cacheManager);
-    List<GcsObjectRange> unpinnedRemaining =
-        optimizer.readVectored(unpinnedRanges, ByteBuffer::allocate);
-    assertThat(unpinnedRemaining).isSameInstanceAs(unpinnedRanges);
-    assertThat(unpinnedRange.getByteBufferFuture().isDone()).isFalse();
+    List<GcsObjectRange> ranges = List.of(range);
+    optimizer.onOpen(fileInfo, cacheManager);
 
-    GcsFileInfo zeroGenFileInfo =
-        FILE_INFO.toBuilder()
-            .setItemInfo(GcsItemInfo.builder().setItemId(zeroGenId).setSize(100).build())
-            .build();
-    GcsObjectRange zeroGenRange =
-        GcsObjectRange.builder()
-            .setOffset(0)
-            .setLength(10)
-            .setByteBufferFuture(new CompletableFuture<>())
-            .build();
-    List<GcsObjectRange> zeroGenRanges = List.of(zeroGenRange);
-    SmallObjectOptimizer zeroGenOptimizer =
-        new SmallObjectOptimizer(cacheOptions, readOptions, telemetry);
-    zeroGenOptimizer.onOpen(zeroGenFileInfo, cacheManager);
-    List<GcsObjectRange> zeroGenRemaining =
-        zeroGenOptimizer.readVectored(zeroGenRanges, ByteBuffer::allocate);
-    assertThat(zeroGenRemaining).isSameInstanceAs(zeroGenRanges);
-    assertThat(zeroGenRange.getByteBufferFuture().isDone()).isFalse();
+    List<GcsObjectRange> remaining = optimizer.readVectored(ranges, ByteBuffer::allocate);
+
+    assertThat(remaining).isSameInstanceAs(ranges);
+    assertThat(range.getByteBufferFuture().isDone()).isFalse();
   }
 
   @Test
@@ -817,51 +792,299 @@ class SmallObjectOptimizerTest {
   }
 
   @Test
-  void read_and_readVectored_cachedBufferSizeMismatch_fallsBackToDelegate() throws IOException {
-    for (int cachedLength : new int[] {50, 150}) {
-      AnalyticsCacheManager mismatchedCacheManager = new AnalyticsCacheManager(cacheOptions);
-      byte[] mismatchedBytes = new byte[cachedLength];
-      Arrays.fill(mismatchedBytes, (byte) 0x55);
-      mismatchedCacheManager.getSmallObject(ITEM_ID, id -> ByteBuffer.wrap(mismatchedBytes));
+  void onOpen_withItemIdAfterPinnedFileInfo_resetsStreamLocalState() throws IOException {
+    optimizer.onOpen(FILE_INFO, cacheManager);
+    assertThat(optimizer.read(0, ByteBuffer.allocate(10), realSource)).isEqualTo(10);
 
-      List<Metric> recordedMetrics = new ArrayList<>();
-      OperationListener listener =
-          new OperationListener() {
-            @Override
-            public void onOperationStart(Operation operation) {}
+    optimizer.onOpen(ITEM_ID, cacheManager);
 
-            @Override
-            public void onOperationEnd(Operation operation, Map<MetricKey, Long> metrics) {
-              for (MetricKey key : metrics.keySet()) {
-                recordedMetrics.add(key.getMetric());
-              }
-            }
-          };
+    assertThat(optimizer.read(0, ByteBuffer.allocate(10), realSource)).isEqualTo(0);
+  }
 
-      try (Telemetry mismatchTelemetry = new Telemetry(ImmutableList.of(listener))) {
-        SmallObjectOptimizer mismatchOptimizer =
-            new SmallObjectOptimizer(cacheOptions, readOptions, mismatchTelemetry);
-        mismatchOptimizer.onOpen(FILE_INFO, mismatchedCacheManager);
+  @Test
+  void onOpen_afterCacheBypassed_resetsCacheBypassedFlag() throws IOException {
+    AnalyticsCacheManager mismatchedCacheManager = new AnalyticsCacheManager(cacheOptions);
+    mismatchedCacheManager.getSmallObject(ITEM_ID, id -> ByteBuffer.wrap(new byte[50]));
+    optimizer.onOpen(FILE_INFO, mismatchedCacheManager);
+    assertThat(optimizer.read(0, ByteBuffer.allocate(10), realSource)).isEqualTo(0);
 
-        ByteBuffer dst = ByteBuffer.allocate(10);
-        int bytesRead = mismatchOptimizer.read(60, dst, realSource);
-        assertThat(bytesRead).isEqualTo(0);
+    optimizer.onOpen(FILE_INFO, cacheManager);
+    ByteBuffer dst = ByteBuffer.allocate(10);
 
-        GcsObjectRange range =
-            GcsObjectRange.builder()
-                .setOffset(60)
-                .setLength(10)
-                .setByteBufferFuture(new CompletableFuture<>())
-                .build();
-        List<GcsObjectRange> ranges = List.of(range);
-        List<GcsObjectRange> remaining =
-            mismatchOptimizer.readVectored(ranges, ByteBuffer::allocate);
+    assertThat(optimizer.read(0, dst, realSource)).isEqualTo(10);
+    assertThat(dst.array()).isEqualTo(new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+  }
 
-        assertThat(remaining).isSameInstanceAs(ranges);
-        assertThat(range.getByteBufferFuture().isDone()).isFalse();
-        assertThat(recordedMetrics)
-            .doesNotContain(GcsAnalyticsCoreTelemetryConstants.Metric.SMALL_OBJECT_CACHE_HIT);
-      }
+  @ParameterizedTest
+  @ValueSource(ints = {50, 150})
+  void read_cachedBufferSizeMismatch_fallsBackAndSkipsSubsequentCacheLookups(int cachedLength)
+      throws IOException {
+    AnalyticsCacheManager spyCacheManager = spy(new AnalyticsCacheManager(cacheOptions));
+    byte[] mismatchedBytes = new byte[cachedLength];
+    Arrays.fill(mismatchedBytes, (byte) 0x55);
+    spyCacheManager.getSmallObject(ITEM_ID, id -> ByteBuffer.wrap(mismatchedBytes));
+
+    List<Metric> recordedMetrics = new ArrayList<>();
+    try (Telemetry mismatchTelemetry = createMetricRecordingTelemetry(recordedMetrics)) {
+      SmallObjectOptimizer mismatchOptimizer =
+          new SmallObjectOptimizer(cacheOptions, readOptions, mismatchTelemetry);
+      mismatchOptimizer.onOpen(FILE_INFO, spyCacheManager);
+
+      ByteBuffer dst = ByteBuffer.allocate(10);
+      assertThat(mismatchOptimizer.read(60, dst, realSource)).isEqualTo(0);
+      dst.clear();
+      assertThat(mismatchOptimizer.read(20, dst, realSource)).isEqualTo(0);
+
+      GcsObjectRange range =
+          GcsObjectRange.builder()
+              .setOffset(60)
+              .setLength(10)
+              .setByteBufferFuture(new CompletableFuture<>())
+              .build();
+      List<GcsObjectRange> ranges = List.of(range);
+      assertThat(mismatchOptimizer.readVectored(ranges, ByteBuffer::allocate))
+          .isSameInstanceAs(ranges);
+      assertThat(range.getByteBufferFuture().isDone()).isFalse();
+
+      // 1 initial seed in this test + 1 lookup on the first read() = 2 total calls.
+      verify(spyCacheManager, times(2)).getSmallObject(any(), any());
+      verify(spyCacheManager, never()).invalidateSmallObject(any());
+      assertThat(recordedMetrics)
+          .doesNotContain(GcsAnalyticsCoreTelemetryConstants.Metric.SMALL_OBJECT_CACHE_HIT);
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {50, 150})
+  void readVectored_cachedBufferSizeMismatch_fallsBackAndSkipsSubsequentCacheLookups(
+      int cachedLength) throws IOException {
+    AnalyticsCacheManager spyCacheManager = spy(new AnalyticsCacheManager(cacheOptions));
+    byte[] mismatchedBytes = new byte[cachedLength];
+    Arrays.fill(mismatchedBytes, (byte) 0x55);
+    spyCacheManager.getSmallObject(ITEM_ID, id -> ByteBuffer.wrap(mismatchedBytes));
+
+    List<Metric> recordedMetrics = new ArrayList<>();
+    try (Telemetry mismatchTelemetry = createMetricRecordingTelemetry(recordedMetrics)) {
+      SmallObjectOptimizer mismatchOptimizer =
+          new SmallObjectOptimizer(cacheOptions, readOptions, mismatchTelemetry);
+      mismatchOptimizer.onOpen(FILE_INFO, spyCacheManager);
+
+      GcsObjectRange firstRange =
+          GcsObjectRange.builder()
+              .setOffset(60)
+              .setLength(10)
+              .setByteBufferFuture(new CompletableFuture<>())
+              .build();
+      List<GcsObjectRange> firstRanges = List.of(firstRange);
+      assertThat(mismatchOptimizer.readVectored(firstRanges, ByteBuffer::allocate))
+          .isSameInstanceAs(firstRanges);
+      assertThat(firstRange.getByteBufferFuture().isDone()).isFalse();
+
+      GcsObjectRange secondRange =
+          GcsObjectRange.builder()
+              .setOffset(20)
+              .setLength(10)
+              .setByteBufferFuture(new CompletableFuture<>())
+              .build();
+      List<GcsObjectRange> secondRanges = List.of(secondRange);
+      assertThat(mismatchOptimizer.readVectored(secondRanges, ByteBuffer::allocate))
+          .isSameInstanceAs(secondRanges);
+      assertThat(secondRange.getByteBufferFuture().isDone()).isFalse();
+      assertThat(mismatchOptimizer.read(20, ByteBuffer.allocate(10), realSource)).isEqualTo(0);
+
+      // 1 initial seed in this test + 1 lookup on the first readVectored() = 2 total calls.
+      verify(spyCacheManager, times(2)).getSmallObject(any(), any());
+      verify(spyCacheManager, never()).invalidateSmallObject(any());
+      assertThat(recordedMetrics)
+          .doesNotContain(GcsAnalyticsCoreTelemetryConstants.Metric.SMALL_OBJECT_CACHE_HIT);
+    }
+  }
+
+  @Test
+  void inputStream_cachedBufferSizeMismatch_readsDelegateBytes() throws IOException {
+    byte[] expectedBytes = new byte[100];
+    for (int i = 0; i < expectedBytes.length; i++) {
+      expectedBytes[i] = (byte) i;
+    }
+    byte[] mismatchedBytes = new byte[50];
+    Arrays.fill(mismatchedBytes, (byte) 0x55);
+    fakeFileSystem
+        .getCacheManager()
+        .getSmallObject(ITEM_ID, id -> ByteBuffer.wrap(mismatchedBytes));
+
+    try (GoogleCloudStorageInputStream stream =
+        GoogleCloudStorageInputStream.create(fakeFileSystem, FILE_INFO)) {
+      byte[] actual = new byte[100];
+      stream.readFully(0, actual, 0, actual.length);
+      assertThat(actual).isEqualTo(expectedBytes);
+    }
+  }
+
+  @Test
+  void readVectored_zeroByteCachedObject_zeroLengthRange_completesWithEmptyBuffer()
+      throws Exception {
+    GcsItemId emptyId =
+        GcsItemId.builder()
+            .setBucketName("b")
+            .setObjectName("empty.parquet")
+            .setContentGeneration(1L)
+            .build();
+    GcsFileInfo emptyFileInfo =
+        GcsFileInfo.builder()
+            .setItemInfo(GcsItemInfo.builder().setItemId(emptyId).setSize(0L).build())
+            .setUri(URI.create("gs://b/empty.parquet"))
+            .setAttributes(ImmutableMap.of())
+            .build();
+    cacheManager.getSmallObject(emptyId, id -> ByteBuffer.allocate(0));
+    optimizer.onOpen(emptyFileInfo, cacheManager);
+
+    GcsObjectRange zeroRange =
+        GcsObjectRange.builder()
+            .setOffset(0)
+            .setLength(0)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+    AtomicBoolean allocateCalled = new AtomicBoolean(false);
+    List<GcsObjectRange> remaining =
+        optimizer.readVectored(
+            List.of(zeroRange),
+            size -> {
+              allocateCalled.set(true);
+              return ByteBuffer.allocate(size);
+            });
+
+    assertThat(remaining).isEmpty();
+    assertThat(allocateCalled.get()).isFalse();
+    assertThat(zeroRange.getByteBufferFuture().get().remaining()).isEqualTo(0);
+  }
+
+  @Test
+  void readVectored_zeroLengthRangeAtEof_completesWithEmptyBuffer() throws Exception {
+    optimizer.onOpen(FILE_INFO, cacheManager);
+    optimizer.read(0, ByteBuffer.allocate(10), realSource);
+
+    GcsObjectRange eofZeroRange =
+        GcsObjectRange.builder()
+            .setOffset(100)
+            .setLength(0)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+    AtomicBoolean allocateCalled = new AtomicBoolean(false);
+    List<GcsObjectRange> remaining =
+        optimizer.readVectored(
+            List.of(eofZeroRange),
+            size -> {
+              allocateCalled.set(true);
+              return ByteBuffer.allocate(size);
+            });
+
+    assertThat(remaining).isEmpty();
+    assertThat(allocateCalled.get()).isFalse();
+    assertThat(eofZeroRange.getByteBufferFuture().get().remaining()).isEqualTo(0);
+  }
+
+  @Test
+  void readVectored_negativeOffsetWithValidSibling_failsInvalidRangeAndCompletesSibling()
+      throws Exception {
+    optimizer.onOpen(FILE_INFO, cacheManager);
+    optimizer.read(0, ByteBuffer.allocate(10), realSource);
+
+    GcsObjectRange negativeOffsetRange =
+        GcsObjectRange.builder()
+            .setOffset(-1)
+            .setLength(10)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+    GcsObjectRange validSibling =
+        GcsObjectRange.builder()
+            .setOffset(10)
+            .setLength(10)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+
+    List<GcsObjectRange> remaining =
+        optimizer.readVectored(List.of(negativeOffsetRange, validSibling), ByteBuffer::allocate);
+
+    assertThat(remaining).isEmpty();
+    ExecutionException exception =
+        assertThrows(
+            ExecutionException.class, () -> negativeOffsetRange.getByteBufferFuture().get());
+    assertThat(exception).hasCauseThat().isInstanceOf(EOFException.class);
+    assertThat(exception).hasCauseThat().hasMessageThat().contains("Invalid seek offset");
+
+    ByteBuffer siblingBuffer = validSibling.getByteBufferFuture().get();
+    byte[] siblingBytes = new byte[siblingBuffer.remaining()];
+    siblingBuffer.get(siblingBytes);
+    assertThat(siblingBytes).isEqualTo(new byte[] {10, 11, 12, 13, 14, 15, 16, 17, 18, 19});
+  }
+
+  @Test
+  void readVectored_negativeLengthWithValidSibling_failsInvalidRangeAndCompletesSibling()
+      throws Exception {
+    optimizer.onOpen(FILE_INFO, cacheManager);
+    optimizer.read(0, ByteBuffer.allocate(10), realSource);
+
+    GcsObjectRange negativeLengthRange =
+        GcsObjectRange.builder()
+            .setOffset(0)
+            .setLength(-5)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+    GcsObjectRange validSibling =
+        GcsObjectRange.builder()
+            .setOffset(20)
+            .setLength(10)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+
+    List<GcsObjectRange> remaining =
+        optimizer.readVectored(List.of(negativeLengthRange, validSibling), ByteBuffer::allocate);
+
+    assertThat(remaining).isEmpty();
+    ExecutionException exception =
+        assertThrows(
+            ExecutionException.class, () -> negativeLengthRange.getByteBufferFuture().get());
+    assertThat(exception).hasCauseThat().isInstanceOf(IllegalArgumentException.class);
+    assertThat(exception).hasCauseThat().hasMessageThat().contains("Invalid range length");
+
+    ByteBuffer siblingBuffer = validSibling.getByteBufferFuture().get();
+    byte[] siblingBytes = new byte[siblingBuffer.remaining()];
+    siblingBuffer.get(siblingBytes);
+    assertThat(siblingBytes).isEqualTo(new byte[] {20, 21, 22, 23, 24, 25, 26, 27, 28, 29});
+  }
+
+  private static GcsItemId createTestItemId(Long contentGeneration) {
+    GcsItemId.Builder builder =
+        GcsItemId.builder().setBucketName("b").setObjectName("test.parquet");
+    if (contentGeneration != null) {
+      builder.setContentGeneration(contentGeneration);
+    }
+    return builder.build();
+  }
+
+  private static GcsFileInfo createTestFileInfo(Long contentGeneration, long size) {
+    return FILE_INFO.toBuilder()
+        .setItemInfo(
+            GcsItemInfo.builder()
+                .setItemId(createTestItemId(contentGeneration))
+                .setSize(size)
+                .build())
+        .build();
+  }
+
+  private static Telemetry createMetricRecordingTelemetry(List<Metric> recordedMetrics) {
+    OperationListener listener =
+        new OperationListener() {
+          @Override
+          public void onOperationStart(Operation operation) {}
+
+          @Override
+          public void onOperationEnd(Operation operation, Map<MetricKey, Long> metrics) {
+            for (MetricKey key : metrics.keySet()) {
+              recordedMetrics.add(key.getMetric());
+            }
+          }
+        };
+    return new Telemetry(ImmutableList.of(listener));
   }
 }

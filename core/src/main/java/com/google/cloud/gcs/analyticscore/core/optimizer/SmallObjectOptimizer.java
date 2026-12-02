@@ -36,7 +36,16 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntFunction;
 
-/** A {@link FormatOptimizer} that caches and serves small objects in a private buffer. */
+/**
+ * A {@link FormatOptimizer} that caches and serves small objects in a private buffer.
+ *
+ * <p>Shared small-object caching applies only when the opened {@link GcsFileInfo} carries a
+ * positive {@code contentGeneration} ({@code > 0L}) on its {@link GcsItemId}, a non-negative size
+ * within the configured threshold, and a supported data file extension. Opens without a positive
+ * {@code contentGeneration} (including caller-constructed {@link GcsFileInfo} instances without a
+ * generation) bypass the shared cache and read directly through the delegate channel without
+ * touching {@link AnalyticsCacheManager}.
+ */
 public class SmallObjectOptimizer implements FormatOptimizer {
 
   private static final ImmutableList<String> DATA_FILE_EXTENSIONS =
@@ -50,6 +59,7 @@ public class SmallObjectOptimizer implements FormatOptimizer {
   private GcsItemId currentItemId;
   private long fileSize = -1;
   private ByteBuffer localCachedBuffer;
+  private boolean cacheBypassed;
 
   public SmallObjectOptimizer(
       GcsCacheOptions cacheOptions, GcsReadOptions readOptions, Telemetry telemetry) {
@@ -63,6 +73,12 @@ public class SmallObjectOptimizer implements FormatOptimizer {
     return false; // File size is required to determine applicability
   }
 
+  /**
+   * Returns whether small-object caching applies to {@code fileInfo}. Requires small-object caching
+   * to be enabled, a non-negative size within the configured threshold, a positive {@code
+   * contentGeneration} ({@code > 0L}) on {@code fileInfo.getItemInfo().getItemId()}, and a
+   * supported data file extension.
+   */
   @Override
   public boolean isApplicable(GcsFileInfo fileInfo) {
     long size = fileInfo.getItemInfo().getSize();
@@ -75,13 +91,16 @@ public class SmallObjectOptimizer implements FormatOptimizer {
   }
 
   private static boolean hasPinnedGeneration(GcsItemId itemId) {
-    return itemId != null && itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent();
+    return itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent();
   }
 
   @Override
   public void onOpen(GcsItemId itemId, AnalyticsCacheManager cacheManager) {
     this.currentItemId = itemId;
     this.cacheManager = cacheManager;
+    this.fileSize = -1;
+    this.localCachedBuffer = null;
+    this.cacheBypassed = false;
   }
 
   @Override
@@ -89,12 +108,15 @@ public class SmallObjectOptimizer implements FormatOptimizer {
     this.currentItemId = fileInfo.getItemInfo().getItemId();
     this.cacheManager = cacheManager;
     this.fileSize = fileInfo.getItemInfo().getSize();
+    this.localCachedBuffer = null;
+    this.cacheBypassed = false;
   }
 
   @Override
   public int read(long position, ByteBuffer dst, VectoredSeekableByteChannel source)
       throws IOException {
-    if (fileSize < 0
+    if (cacheBypassed
+        || fileSize < 0
         || fileSize > readOptions.getSmallObjectCacheThresholdBytes()
         || !hasPinnedGeneration(currentItemId)) {
       return 0;
@@ -114,6 +136,7 @@ public class SmallObjectOptimizer implements FormatOptimizer {
                 return ensureCached(source);
               });
       if (candidate.limit() != fileSize) {
+        cacheBypassed = true;
         return 0;
       }
       localCachedBuffer = candidate;
@@ -130,7 +153,8 @@ public class SmallObjectOptimizer implements FormatOptimizer {
   @Override
   public List<GcsObjectRange> readVectored(
       List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate) throws IOException {
-    if (fileSize < 0
+    if (cacheBypassed
+        || fileSize < 0
         || fileSize > readOptions.getSmallObjectCacheThresholdBytes()
         || !hasPinnedGeneration(currentItemId)) {
       return ranges;
@@ -149,11 +173,36 @@ public class SmallObjectOptimizer implements FormatOptimizer {
     }
 
     if (cachedBuffer.limit() != fileSize) {
+      cacheBypassed = true;
       return ranges;
     }
 
     telemetry.recordMetric(Metric.SMALL_OBJECT_CACHE_HIT, ranges.size(), Collections.emptyMap());
     for (GcsObjectRange range : ranges) {
+      if (range.getOffset() < 0) {
+        range
+            .getByteBufferFuture()
+            .completeExceptionally(
+                new EOFException(
+                    String.format(
+                        "Invalid seek offset: position value (%d) must be >= 0 for '%s'",
+                        range.getOffset(), currentItemId)));
+        continue;
+      }
+      if (range.getLength() < 0) {
+        range
+            .getByteBufferFuture()
+            .completeExceptionally(
+                new IllegalArgumentException(
+                    String.format(
+                        "Invalid range length: length value (%d) must be >= 0 for '%s'",
+                        range.getLength(), currentItemId)));
+        continue;
+      }
+      if (range.getLength() == 0) {
+        range.getByteBufferFuture().complete(ByteBuffer.allocate(0));
+        continue;
+      }
       ByteBuffer dest = allocate.apply(range.getLength());
       if (dest == null) {
         range
@@ -196,7 +245,7 @@ public class SmallObjectOptimizer implements FormatOptimizer {
   }
 
   private int serveFromCache(long currPosition, ByteBuffer buffer, ByteBuffer cachedBuffer) {
-    if (currPosition >= fileSize || currPosition >= cachedBuffer.limit()) {
+    if (currPosition >= fileSize) {
       return -1;
     }
     ByteBuffer cacheView = cachedBuffer.duplicate();
