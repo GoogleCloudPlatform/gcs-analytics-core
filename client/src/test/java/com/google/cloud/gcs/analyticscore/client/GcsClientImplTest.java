@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -84,6 +85,8 @@ import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.Storage.BlobField;
 import com.google.cloud.storage.Storage.BlobListOption;
 import com.google.cloud.storage.Storage.BucketGetOption;
+import com.google.cloud.storage.StorageBatch;
+import com.google.cloud.storage.StorageBatchResult;
 import com.google.cloud.storage.StorageClass;
 import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.StorageOptions;
@@ -6517,6 +6520,141 @@ class GcsClientImplTest {
     assertThat(e)
         .hasMessageThat()
         .isEqualTo("deleteObject is not implemented by " + minimalClient.getClass().getName());
+  }
+
+  @Test
+  void deleteObjects_http_sendsOneBatchAndTreatsMissingObjectAsDeleted() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    StorageBatch batch = mock(StorageBatch.class);
+    when(mockStorage.batch()).thenReturn(batch);
+    StorageBatchResult<Boolean> deleted = batchDeleteResult(true);
+    StorageBatchResult<Boolean> notFound = batchDeleteResult(false);
+    when(batch.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(deleted, notFound);
+    GcsItemId versionedId = moveObjectId("a", TEST_CONTENT_GENERATION);
+
+    createClientWithMockStorage(mockStorage).deleteObjects(List.of(versionedId, moveObjectId("b")));
+
+    verify(batch)
+        .delete(
+            BlobId.of(TEST_BUCKET, "a"),
+            Storage.BlobSourceOption.generationMatch(TEST_CONTENT_GENERATION));
+    verify(batch).delete(BlobId.of(TEST_BUCKET, "b"));
+    verify(batch).submit();
+    verify(mockStorage, never()).delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void deleteObjects_retryableFailureOrNoResult_retriesTheObjectOnItsOwn() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    StorageBatch batch = mock(StorageBatch.class);
+    when(mockStorage.batch()).thenReturn(batch);
+    StorageBatchResult<Boolean> unavailable =
+        batchDeleteResult(new StorageException(503, "Unavailable"));
+    StorageBatchResult<Boolean> noResult = batchDeleteResult(null);
+    when(batch.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(unavailable, noResult);
+    doThrow(new StorageException(503, "Unavailable")).when(batch).submit();
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(true);
+
+    createClientWithMockStorage(mockStorage)
+        .deleteObjects(List.of(moveObjectId("a"), moveObjectId("b")));
+
+    Storage.BlobSourceOption[] noOptions = {};
+    verify(mockStorage).delete(BlobId.of(TEST_BUCKET, "a"), noOptions);
+    verify(mockStorage).delete(BlobId.of(TEST_BUCKET, "b"), noOptions);
+  }
+
+  @Test
+  void deleteObjects_nonRetryableFailures_throwsFirstWithOthersSuppressedWithoutRetrying() {
+    Storage mockStorage = mock(Storage.class);
+    StorageBatch batch = mock(StorageBatch.class);
+    when(mockStorage.batch()).thenReturn(batch);
+    StorageBatchResult<Boolean> forbidden = batchDeleteResult(new StorageException(403, "No"));
+    StorageBatchResult<Boolean> conflict = batchDeleteResult(new StorageException(409, "Busy"));
+    when(batch.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(forbidden, conflict);
+    GcsClientImpl client = createClientWithMockStorage(mockStorage);
+
+    AccessDeniedException e =
+        assertThrows(
+            AccessDeniedException.class,
+            () -> client.deleteObjects(List.of(moveObjectId("a"), moveObjectId("b"))));
+
+    assertThat(e.getFile()).isEqualTo("gs://" + TEST_BUCKET + "/a");
+    assertThat(e.getSuppressed()).hasLength(1);
+    assertThat(e.getSuppressed()[0])
+        .hasMessageThat()
+        .isEqualTo("Failed to delete object: gs://" + TEST_BUCKET + "/b");
+    verify(mockStorage, never()).delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"HTTP, 1", "GRPC, 2", "BIDI, 2"})
+  void deleteObjects_oneObjectOrGrpc_deletesEachObjectWithoutBatch(
+      GcsClientOptions.Protocol protocol, int objectCount) throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(true);
+    GcsClientOptions options = GcsClientOptions.builder().setProtocol(protocol).build();
+    List<GcsItemId> itemIds = List.of(moveObjectId("a"), moveObjectId("b")).subList(0, objectCount);
+
+    createClientWithMockStorage(mockStorage, options).deleteObjects(itemIds);
+
+    verify(mockStorage, times(objectCount))
+        .delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
+    verify(mockStorage, never()).batch();
+  }
+
+  @Test
+  void deleteObjects_invalidItem_throwsBeforeSendingTheBatch() {
+    Storage mockStorage = mock(Storage.class);
+    StorageBatch batch = mock(StorageBatch.class);
+    when(mockStorage.batch()).thenReturn(batch);
+    GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage);
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> client.deleteObjects(List.of(TEST_ITEM_ID, bucketId)));
+
+    verify(batch, never()).submit();
+  }
+
+  @Test
+  void deleteObjects_defaultMethod_deletesEveryObjectAndThrowsFirstFailureWithOthersSuppressed()
+      throws IOException {
+    GcsClient client = mock(GcsClient.class, Answers.CALLS_REAL_METHODS);
+    IOException first = new IOException("first");
+    IOException second = new IOException("second");
+    doThrow(first).when(client).deleteObject(moveObjectId("a"));
+    doNothing().when(client).deleteObject(moveObjectId("b"));
+    doThrow(second).when(client).deleteObject(moveObjectId("c"));
+
+    IOException e =
+        assertThrows(
+            IOException.class,
+            () ->
+                client.deleteObjects(
+                    List.of(moveObjectId("a"), moveObjectId("b"), moveObjectId("c"))));
+
+    assertThat(e).isSameInstanceAs(first);
+    assertThat(e.getSuppressed()).asList().containsExactly(second);
+    verify(client).deleteObject(moveObjectId("b"));
+  }
+
+  /** Returns a batch delete result that is not completed when {@code outcome} is null. */
+  @SuppressWarnings("unchecked")
+  private static StorageBatchResult<Boolean> batchDeleteResult(Object outcome) {
+    StorageBatchResult<Boolean> result = mock(StorageBatchResult.class);
+    when(result.completed()).thenReturn(outcome != null);
+    if (outcome instanceof StorageException) {
+      when(result.get()).thenThrow((StorageException) outcome);
+    } else if (outcome != null) {
+      when(result.get()).thenReturn((Boolean) outcome);
+    }
+    return result;
   }
 
   @Test

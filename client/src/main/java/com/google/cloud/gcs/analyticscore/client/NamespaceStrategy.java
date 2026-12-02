@@ -20,8 +20,10 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Strategy interface for handling directory operations across different namespace models (Flat vs.
@@ -31,7 +33,6 @@ import java.util.List;
  *
  * <ul>
  *   <li>{@code boolean isDirectoryEmpty(GcsItemId id) throws IOException;}
- *   <li>{@code void renameDirectory(GcsItemId src, GcsItemId dst) throws IOException;}
  *   <li>{@code java.util.List<GcsItemInfo> listRecursive(GcsItemId id) throws IOException;}
  * </ul>
  */
@@ -77,6 +78,16 @@ interface NamespaceStrategy {
   default GcsItemInfo getDirectoryInfo(GcsItemId id) throws IOException {
     return getDirectoryInfo(id, /* inferImplicitDirectories= */ true);
   }
+
+  /**
+   * Minimal field projection used when recursively listing objects for deletion. Requests only
+   * object names and content generations so {@link GcsClient#deleteObject(GcsItemId)} can enforce
+   * generation-match preconditions while minimizing listing payload size.
+   */
+  GcsListOptions DELETE_LIST_OPTIONS =
+      GcsListOptions.LIST_RECURSIVE.toBuilder()
+          .setFields(GcsListOptions.ListField.NAME, GcsListOptions.ListField.GENERATION)
+          .build();
 
   /**
    * Retrieves directory metadata for the given {@link GcsItemId}.
@@ -128,4 +139,107 @@ interface NamespaceStrategy {
    */
   List<GcsItemInfo> completeDirectoryListing(GcsItemId id, GcsListPage<GcsItemInfo> firstPage)
       throws IOException;
+
+  /**
+   * Returns {@code true} if deleting or renaming an object or directory under this namespace model
+   * and current {@link GcsFileSystemOptions} should repair an implicit source parent directory by
+   * creating a 0-byte placeholder marker.
+   */
+  boolean shouldRepairImplicitParentDirectory();
+
+  /**
+   * Deletes the directory described by {@code dirInfo}.
+   *
+   * @param dirInfo metadata for the existing directory to delete
+   * @param recursive if {@code true}, deletes all nested objects and subdirectories; if {@code
+   *     false}, throws {@link DirectoryNotEmptyException} when the directory is not empty
+   * @throws DirectoryNotEmptyException if {@code recursive} is {@code false} and the directory is
+   *     not empty
+   * @throws IOException if an I/O error occurs
+   */
+  void deleteDirectory(GcsItemInfo dirInfo, boolean recursive) throws IOException;
+
+  /**
+   * Verifies emptiness of (when {@code recursive} is {@code false}) or deletes all contents inside
+   * (when {@code recursive} is {@code true}) the bucket identified by {@code bucketId}, without
+   * deleting the bucket resource itself.
+   *
+   * @param bucketId the bucket identifier
+   * @param recursive if {@code true}, deletes all objects and folders in the bucket; if {@code
+   *     false}, throws {@link DirectoryNotEmptyException} when the bucket is not empty
+   * @throws DirectoryNotEmptyException if {@code recursive} is {@code false} and the bucket is not
+   *     empty
+   * @throws IOException if an I/O error occurs
+   */
+  void deleteBucketContents(GcsItemId bucketId, boolean recursive) throws IOException;
+
+  /**
+   * Renames an existing directory (and all of its contents) to a non-existent destination directory
+   * within the same bucket.
+   *
+   * @param srcDirId the existing source directory identifier
+   * @param dstDirId the target destination directory identifier
+   * @throws IOException if the directory cannot be renamed
+   */
+  void renameDirectory(GcsItemId srcDirId, GcsItemId dstDirId) throws IOException;
+
+  /**
+   * Throws {@link InterruptedIOException} (preserving the thread's interrupt status) if the current
+   * thread has been interrupted while deleting {@code itemId}.
+   */
+  static void checkNotInterrupted(GcsItemId itemId) throws InterruptedIOException {
+    if (Thread.currentThread().isInterrupted()) {
+      throw new InterruptedIOException(
+          "Interrupted while deleting: " + UriUtil.getStringPath(itemId));
+    }
+  }
+
+  /**
+   * Queues the deletion of {@code objectIds} on {@code batchExecutor}. Over HTTP the objects are
+   * grouped into batch requests of up to {@link GcsClientOptions#getMaxRequestsPerBatch()} deletes,
+   * as in hadoop-connectors; gRPC has no batch requests, so each object gets its own request.
+   */
+  static void queueObjectDeletes(
+      GcsClient gcsClient,
+      GcsClientOptions clientOptions,
+      BatchExecutor batchExecutor,
+      List<GcsItemId> objectIds) {
+    int batchSize = clientOptions.isGrpcEnabled() ? 1 : clientOptions.getMaxRequestsPerBatch();
+    int batchThreads = clientOptions.getBatchThreads();
+    if (batchThreads > 0) {
+      // Use smaller batches when that spreads the deletes across all the batch threads.
+      int spreadSize = (objectIds.size() + batchThreads - 1) / batchThreads;
+      batchSize = Math.max(1, Math.min(batchSize, spreadSize));
+    }
+    for (int start = 0; start < objectIds.size(); start += batchSize) {
+      List<GcsItemId> batch =
+          List.copyOf(objectIds.subList(start, Math.min(start + batchSize, objectIds.size())));
+      batchExecutor.queue(
+          () -> {
+            gcsClient.deleteObjects(batch);
+            return null;
+          },
+          null);
+    }
+  }
+
+  /**
+   * Returns an identifier for {@code itemInfo} carrying a positive content generation if known from
+   * either {@link GcsItemInfo#getItemId()} or {@link GcsItemInfo#getContentGeneration()}, or
+   * without any generation otherwise (stripping non-positive generations).
+   */
+  static GcsItemId itemIdWithPositiveGeneration(GcsItemInfo itemInfo) {
+    GcsItemId itemId = itemInfo.getItemId();
+    if (itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent()) {
+      return itemId;
+    }
+    Optional<Long> infoGen = itemInfo.getContentGeneration().filter(gen -> gen > 0L);
+    if (infoGen.isPresent()) {
+      GcsItemId.Builder builder = GcsItemId.builder().setBucketName(itemId.getBucketName());
+      itemId.getObjectName().ifPresent(builder::setObjectName);
+      builder.setContentGeneration(infoGen.get());
+      return builder.build();
+    }
+    return UriUtil.withoutContentGeneration(itemId);
+  }
 }
