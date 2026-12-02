@@ -102,6 +102,11 @@ public final class PrefetchBufferCache {
     this.nanoClock = checkNotNull(nanoClock, "nanoClock cannot be null");
   }
 
+  /** Returns the maximum total bytes this cache stores, including in-flight ranges. */
+  public long getMaxSizeBytes() {
+    return maxSizeBytes;
+  }
+
   /**
    * Registers an open stream reading {@code itemId} and returns a handle through which the stream
    * offers ranges. The item's cached ranges are evicted when its last open stream closes.

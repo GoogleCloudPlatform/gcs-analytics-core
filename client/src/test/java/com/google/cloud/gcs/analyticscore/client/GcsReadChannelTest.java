@@ -20,10 +20,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.api.services.storage.model.StorageObject;
 import com.google.cloud.ReadChannel;
+import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants;
 import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants.Metric;
 import com.google.cloud.gcs.analyticscore.common.telemetry.MetricKey;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Operation;
 import com.google.cloud.gcs.analyticscore.common.telemetry.OperationListener;
+import com.google.cloud.gcs.analyticscore.common.telemetry.RecordingOperationListener;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.Storage;
@@ -35,6 +37,7 @@ import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import com.google.common.util.concurrent.MoreExecutors;
 import java.io.EOFException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -632,6 +635,96 @@ class GcsReadChannelTest {
     // Clean up.
 
     gcsReadChannel.close();
+  }
+
+  @Test
+  void prefetchVectored_overlappingRanges_doesNotMergeOrShareBackingBuffer() throws Exception {
+    try (GcsReadChannel gcsReadChannel =
+        createDirectExecutorChannel("hello world", new RecordingOperationListener())) {
+      ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5, 3L, 8));
+
+      gcsReadChannel.prefetchVectored(ranges, ByteBuffer::allocate);
+
+      ByteBuffer first = ranges.get(0).getByteBufferFuture().get();
+      ByteBuffer second = ranges.get(1).getByteBufferFuture().get();
+      assertThat(first.capacity()).isEqualTo(5);
+      assertThat(second.capacity()).isEqualTo(8);
+      assertThat(StandardCharsets.UTF_8.decode(first.duplicate()).toString()).isEqualTo("hello");
+      assertThat(StandardCharsets.UTF_8.decode(second.duplicate()).toString())
+          .isEqualTo("lo world");
+    }
+  }
+
+  @Test
+  void prefetchVectored_recordsPrefetchVectoredReadOperation() throws IOException {
+    List<String> operations = Lists.newCopyOnWriteArrayList();
+    OperationListener operationNameRecorder =
+        new OperationListener() {
+          @Override
+          public void onOperationStart(Operation operation) {
+            operations.add(operation.getName());
+          }
+
+          @Override
+          public void onOperationEnd(Operation operation, Map<MetricKey, Long> metrics) {}
+        };
+    try (GcsReadChannel gcsReadChannel =
+        createDirectExecutorChannel("hello world", operationNameRecorder)) {
+
+      gcsReadChannel.prefetchVectored(createRanges(ImmutableMap.of(0L, 3)), ByteBuffer::allocate);
+
+      assertThat(operations)
+          .containsExactly(
+              GcsAnalyticsCoreTelemetryConstants.Operation.PREFETCH_VECTORED_READ.name());
+    }
+  }
+
+  @Test
+  void prefetchVectored_allRangesCanceled_sendsNoRequest() throws IOException {
+    try (GcsReadChannel gcsReadChannel =
+        createDirectExecutorChannel("hello world", new RecordingOperationListener())) {
+      ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5));
+      ranges.get(0).getByteBufferFuture().cancel(/* mayInterruptIfRunning= */ false);
+      Mockito.clearInvocations(storage);
+
+      gcsReadChannel.prefetchVectored(ranges, ByteBuffer::allocate);
+
+      Mockito.verify(storage, Mockito.never())
+          .reader(Mockito.any(BlobId.class), Mockito.any(BlobSourceOption[].class));
+    }
+  }
+
+  @Test
+  void prefetchVectored_allocatorThrowsError_failsTheRange() throws IOException {
+    try (GcsReadChannel gcsReadChannel =
+        createDirectExecutorChannel("hello world", new RecordingOperationListener())) {
+      ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5));
+      IntFunction<ByteBuffer> failingAllocator =
+          length -> {
+            throw new OutOfMemoryError("simulated");
+          };
+
+      assertThrows(
+          OutOfMemoryError.class, () -> gcsReadChannel.prefetchVectored(ranges, failingAllocator));
+
+      assertThat(ranges.get(0).getByteBufferFuture().isCompletedExceptionally()).isTrue();
+    }
+  }
+
+  private GcsReadChannel createDirectExecutorChannel(String objectData, OperationListener listener)
+      throws IOException {
+    GcsItemId itemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
+    GcsItemInfo itemInfo =
+        GcsItemInfo.builder().setItemId(itemId).setSize(objectData.length()).build();
+    StorageTestUtils.createBlobInStorage(
+        storage, BlobId.of(itemId.getBucketName(), itemId.getObjectName().get()), objectData);
+    return new GcsReadChannel(
+        storage,
+        itemInfo,
+        TEST_GCS_READ_OPTIONS,
+        Suppliers.ofInstance(MoreExecutors.newDirectExecutorService()),
+        new Telemetry(ImmutableList.of(listener)));
   }
 
   @Test
