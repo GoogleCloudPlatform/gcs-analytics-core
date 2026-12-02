@@ -42,6 +42,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
 class GcsHttpTransportFactoryTest {
@@ -70,6 +71,26 @@ class GcsHttpTransportFactoryTest {
     Proxy proxy = GcsHttpTransportFactory.createProxy(URI.create("//127.0.0.1:3128"));
 
     assertThat(proxy.address()).isEqualTo(new InetSocketAddress("127.0.0.1", 3128));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"http://127.0.0.1:3128", "HTTP://127.0.0.1:3128"})
+  void createProxy_httpScheme_returnsHttpProxy(String proxyUri) {
+    Proxy proxy = GcsHttpTransportFactory.createProxy(URI.create(proxyUri));
+
+    assertThat(proxy.type()).isEqualTo(Proxy.Type.HTTP);
+    assertThat(proxy.address()).isEqualTo(new InetSocketAddress("127.0.0.1", 3128));
+  }
+
+  @Test
+  void createProxy_httpsScheme_throwsIllegalArgumentException() {
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> GcsHttpTransportFactory.createProxy(URI.create("https://127.0.0.1:8443")));
+
+    assertThat(exception).hasMessageThat().contains("invalid scheme");
+    assertThat(exception).hasMessageThat().contains("plain HTTP");
   }
 
   @Test

@@ -81,7 +81,8 @@ public final class GcsCredentialsFactory {
    * <ul>
    *   <li>The default {@link Authenticator}. The last proxy set wins.
    *   <li>The {@code jdk.http.auth.tunneling.disabledSchemes} system property, which is cleared so
-   *       that the JDK allows Basic authentication to HTTPS proxies.
+   *       that the JDK allows Basic authentication when tunneling HTTPS connections through an HTTP
+   *       proxy.
    * </ul>
    *
    * <p>Call this before anything opens an HTTP connection, because the JDK reads the system

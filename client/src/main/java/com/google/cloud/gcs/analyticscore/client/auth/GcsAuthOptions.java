@@ -231,12 +231,12 @@ public abstract class GcsAuthOptions {
   }
 
   /**
-   * Parses and validates a proxy address of the form {@code [https?://]hostname:port}.
+   * Parses and validates a proxy address of the form {@code [http://]hostname:port}.
    *
    * @param proxyAddress The proxy address string to validate, or {@code null}.
    * @return The parsed {@link URI}, or {@code null} if {@code proxyAddress} is null or empty.
    * @throws IllegalArgumentException If the proxy address does not match {@code
-   *     [https?://]hostname:port} with a port between 1 and 65535.
+   *     [http://]hostname:port} with a port between 1 and 65535.
    */
   @Nullable
   static URI parseProxyAddress(@Nullable String proxyAddress) {
@@ -250,8 +250,9 @@ public abstract class GcsAuthOptions {
       String host = uri.getHost();
       int port = uri.getPort();
       checkArgument(
-          isNullOrEmpty(scheme) || scheme.matches("https?"),
-          "HTTP proxy address '%s' has invalid scheme '%s'.",
+          isNullOrEmpty(scheme) || "http".equalsIgnoreCase(scheme),
+          "HTTP proxy address '%s' has invalid scheme '%s'. Only plain HTTP ('http://') is"
+              + " supported.",
           proxyAddress,
           scheme);
       checkArgument(!isNullOrEmpty(host), "Proxy address '%s' has no host.", proxyAddress);

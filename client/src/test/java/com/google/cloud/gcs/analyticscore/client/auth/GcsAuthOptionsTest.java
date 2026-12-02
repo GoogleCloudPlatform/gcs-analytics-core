@@ -159,7 +159,7 @@ class GcsAuthOptionsTest {
                 "target@iam.gserviceaccount.com")
             .put("gcs.analytics-core.auth.token-server-uri", "https://oauth2.googleapis.com/token")
             .put("gcs.analytics-core.auth.credential-access-boundary", CREDENTIAL_ACCESS_BOUNDARY)
-            .put("gcs.analytics-core.auth.proxy.address", "https://proxy:8443")
+            .put("gcs.analytics-core.auth.proxy.address", "http://proxy:8443")
             .put("gcs.analytics-core.auth.proxy.username", "user")
             .put("gcs.analytics-core.auth.proxy.password", "pass")
             .put("gcs.analytics-core.auth.http.connect-timeout-ms", "8000")
@@ -178,7 +178,7 @@ class GcsAuthOptionsTest {
     assertThat(options.getTokenServerUri())
         .hasValue(URI.create("https://oauth2.googleapis.com/token"));
     assertThat(options.getCredentialAccessBoundary()).hasValue(CREDENTIAL_ACCESS_BOUNDARY);
-    assertThat(options.getProxyAddress()).hasValue("https://proxy:8443");
+    assertThat(options.getProxyAddress()).hasValue("http://proxy:8443");
     assertThat(options.getProxyUsername()).hasValue(RedactedString.create("user"));
     assertThat(options.getProxyPassword()).hasValue(RedactedString.create("pass"));
     assertThat(options.getHttpConnectTimeout()).isEqualTo(Duration.ofSeconds(8));
@@ -617,7 +617,7 @@ class GcsAuthOptionsTest {
     "proxy.example.com:8080, //proxy.example.com:8080",
     "proxy.example.com:65535, //proxy.example.com:65535",
     "http://proxy.example.com:8080, http://proxy.example.com:8080",
-    "https://proxy.example.com:8443, https://proxy.example.com:8443",
+    "HTTP://proxy.example.com:8080, HTTP://proxy.example.com:8080",
     "127.0.0.1:3128, //127.0.0.1:3128"
   })
   void parseProxyAddress_validAddress_returnsExpectedUri(String input, String expected) {
@@ -637,12 +637,14 @@ class GcsAuthOptionsTest {
   @ParameterizedTest
   @CsvSource({
     "socks5://foo-host:1234, HTTP proxy address 'socks5://foo-host:1234' has invalid scheme 'socks5'.",
+    "https://proxy.example.com:8443, HTTP proxy address 'https://proxy.example.com:8443' has invalid scheme 'https'. Only plain HTTP ('http://') is supported.",
+    "HTTPS://proxy.example.com:8443, HTTP proxy address 'HTTPS://proxy.example.com:8443' has invalid scheme 'HTTPS'. Only plain HTTP ('http://') is supported.",
     ":1234, Proxy address ':1234' has no host.",
     "foo-host, Proxy address 'foo-host' has no port.",
     "foo-host:0, Proxy address 'foo-host:0' has invalid port '0'; port must be between 1 and 65535.",
     "http://foo-host:0, Proxy address 'http://foo-host:0' has invalid port '0'; port must be between 1 and 65535.",
     "foo-host:65536, Proxy address 'foo-host:65536' has invalid port '65536'; port must be between 1 and 65535.",
-    "https://foo-host:70000, Proxy address 'https://foo-host:70000' has invalid port '70000'; port must be between 1 and 65535.",
+    "http://foo-host:70000, Proxy address 'http://foo-host:70000' has invalid port '70000'; port must be between 1 and 65535.",
     "foo-host-with-illegal-char^:1234, Invalid proxy address 'foo-host-with-illegal-char^:1234'.",
     "foo-host:1234/some/path, Invalid proxy address 'foo-host:1234/some/path'."
   })
@@ -661,6 +663,8 @@ class GcsAuthOptionsTest {
         "this is not a proxy",
         "proxy.example.com",
         "ftp://proxy.example.com:8080",
+        "https://proxy.example.com:8443",
+        "HTTPS://proxy.example.com:8443",
         "http://proxy.example.com:8080/path",
         ":8080",
         "http://proxy.example.com:notaport",
@@ -689,6 +693,18 @@ class GcsAuthOptionsTest {
             IllegalArgumentException.class, () -> GcsAuthOptions.createFromOptions(map, ""));
 
     assertThat(exception).hasMessageThat().contains("has invalid port");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"https://proxy.example.com:8443", "HTTPS://proxy.example.com:8443"})
+  void createFromOptions_httpsProxyAddress_throwsIllegalArgumentException(String proxyAddress) {
+    Map<String, String> map = ImmutableMap.of("analytics-core.auth.proxy.address", proxyAddress);
+
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class, () -> GcsAuthOptions.createFromOptions(map, ""));
+
+    assertThat(exception).hasMessageThat().contains("Only plain HTTP ('http://') is supported.");
   }
 
   @Test
