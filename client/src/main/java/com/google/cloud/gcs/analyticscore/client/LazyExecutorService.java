@@ -77,6 +77,7 @@ final class LazyExecutorService extends AbstractExecutorService {
   /** Returns whether the executor has been shut down. */
   @Override
   public boolean awaitTermination(long timeout, TimeUnit unit) {
+    checkNotNull(unit, "unit should not be null");
     return isShutdown;
   }
 
@@ -158,6 +159,7 @@ final class LazyExecutorService extends AbstractExecutorService {
     @Override
     public V get(long timeout, TimeUnit unit)
         throws InterruptedException, ExecutionException, TimeoutException {
+      checkNotNull(unit, "unit should not be null");
       if (!isDone()) {
         if (Thread.interrupted()) {
           throw new InterruptedException();
