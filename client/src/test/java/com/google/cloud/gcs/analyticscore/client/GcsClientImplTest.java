@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -28,6 +30,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -6529,23 +6532,30 @@ class GcsClientImplTest {
     when(mockStorage.batch()).thenReturn(batch);
     StorageBatchResult<Boolean> deleted = batchDeleteResult(true);
     StorageBatchResult<Boolean> notFound = batchDeleteResult(false);
+    @SuppressWarnings("unchecked")
+    StorageBatchResult<Boolean> nullCompleted = mock(StorageBatchResult.class);
+    when(nullCompleted.completed()).thenReturn(true);
+    when(nullCompleted.get()).thenReturn(null);
     when(batch.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
-        .thenReturn(deleted, notFound);
+        .thenReturn(deleted, notFound, nullCompleted);
     GcsItemId versionedId = moveObjectId("a", TEST_CONTENT_GENERATION);
 
-    createClientWithMockStorage(mockStorage).deleteObjects(List.of(versionedId, moveObjectId("b")));
+    createClientWithMockStorage(mockStorage)
+        .deleteObjects(List.of(versionedId, moveObjectId("b"), moveObjectId("c")));
 
     verify(batch)
         .delete(
             BlobId.of(TEST_BUCKET, "a"),
             Storage.BlobSourceOption.generationMatch(TEST_CONTENT_GENERATION));
     verify(batch).delete(BlobId.of(TEST_BUCKET, "b"));
+    verify(batch).delete(BlobId.of(TEST_BUCKET, "c"));
     verify(batch).submit();
     verify(mockStorage, never()).delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
   }
 
   @Test
-  void deleteObjects_retryableFailureOrNoResult_retriesTheObjectOnItsOwn() throws IOException {
+  void deleteObjects_retryableFailureOrNoResultForVersionedObject_retriesTheObjectOnItsOwn()
+      throws IOException {
     Storage mockStorage = mock(Storage.class);
     StorageBatch batch = mock(StorageBatch.class);
     when(mockStorage.batch()).thenReturn(batch);
@@ -6559,11 +6569,141 @@ class GcsClientImplTest {
         .thenReturn(true);
 
     createClientWithMockStorage(mockStorage)
-        .deleteObjects(List.of(moveObjectId("a"), moveObjectId("b")));
+        .deleteObjects(
+            List.of(
+                moveObjectId("a", TEST_CONTENT_GENERATION),
+                moveObjectId("b", TEST_CONTENT_GENERATION)));
+
+    Storage.BlobSourceOption generationMatch =
+        Storage.BlobSourceOption.generationMatch(TEST_CONTENT_GENERATION);
+    verify(mockStorage).delete(BlobId.of(TEST_BUCKET, "a"), generationMatch);
+    verify(mockStorage).delete(BlobId.of(TEST_BUCKET, "b"), generationMatch);
+  }
+
+  @Test
+  void deleteObjects_unversionedRetryableOrUnsetResult_throwsWithoutRetryingOrNpe() {
+    Storage mockStorage = mock(Storage.class);
+    StorageBatch batch = mock(StorageBatch.class);
+    when(mockStorage.batch()).thenReturn(batch);
+    StorageBatchResult<Boolean> unavailable =
+        batchDeleteResult(new StorageException(503, "Unavailable"));
+    StorageBatchResult<Boolean> unsetResult = batchDeleteResult(null);
+    when(batch.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(unavailable, unsetResult);
+    GcsClientImpl client = createClientWithMockStorage(mockStorage);
+
+    IOException e =
+        assertThrows(
+            IOException.class,
+            () -> client.deleteObjects(List.of(moveObjectId("a"), moveObjectId("b"))));
+
+    assertThat(e).hasMessageThat().contains("gs://" + TEST_BUCKET + "/a");
+    assertThat(e.getSuppressed()).hasLength(1);
+    assertThat(e.getSuppressed()[0]).hasMessageThat().contains("without a result");
+    verify(mockStorage, never()).delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void deleteObjects_maxAttemptsOne_doesNotRetryVersionedRetryableFailure() {
+    Storage mockStorage = mock(Storage.class);
+    StorageBatch batch = mock(StorageBatch.class);
+    when(mockStorage.batch()).thenReturn(batch);
+    StorageBatchResult<Boolean> unavailable =
+        batchDeleteResult(new StorageException(503, "Unavailable"));
+    StorageBatchResult<Boolean> deleted = batchDeleteResult(true);
+    when(batch.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(unavailable, deleted);
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setGcsRetryOptions(GcsRetryOptions.builder().setMaxAttempts(1).build())
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    assertThrows(
+        IOException.class,
+        () ->
+            client.deleteObjects(
+                List.of(
+                    moveObjectId("a", TEST_CONTENT_GENERATION),
+                    moveObjectId("b", TEST_CONTENT_GENERATION))));
+
+    verify(mockStorage, never()).delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void deleteObjects_chunksByMaxRequestsPerBatchAndHonorsBatchSizeOne() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    StorageBatch batch = mock(StorageBatch.class);
+    when(mockStorage.batch()).thenReturn(batch);
+    StorageBatchResult<Boolean> firstDeleted = batchDeleteResult(true);
+    StorageBatchResult<Boolean> secondDeleted = batchDeleteResult(true);
+    when(batch.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(firstDeleted, secondDeleted);
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(true);
+
+    GcsClientOptions chunkedOptions = GcsClientOptions.builder().setMaxRequestsPerBatch(2).build();
+    createClientWithMockStorage(mockStorage, chunkedOptions)
+        .deleteObjects(List.of(moveObjectId("a"), moveObjectId("b"), moveObjectId("c")));
 
     Storage.BlobSourceOption[] noOptions = {};
-    verify(mockStorage).delete(BlobId.of(TEST_BUCKET, "a"), noOptions);
-    verify(mockStorage).delete(BlobId.of(TEST_BUCKET, "b"), noOptions);
+    verify(mockStorage, times(1)).batch();
+    verify(batch, times(1)).submit();
+    verify(mockStorage).delete(BlobId.of(TEST_BUCKET, "c"), noOptions);
+
+    reset(mockStorage);
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(true);
+    GcsClientOptions batchOneOptions = GcsClientOptions.builder().setMaxRequestsPerBatch(1).build();
+    createClientWithMockStorage(mockStorage, batchOneOptions)
+        .deleteObjects(List.of(moveObjectId("a"), moveObjectId("b")));
+
+    verify(mockStorage, never()).batch();
+    verify(mockStorage, times(2)).delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void deleteObjects_interruptedBeforeFallbackOrNextChunk_stopsAndPreservesPriorFailure() {
+    Storage mockStorage = mock(Storage.class);
+    StorageBatch batch = mock(StorageBatch.class);
+    when(mockStorage.batch()).thenReturn(batch);
+    StorageBatchResult<Boolean> forbidden = batchDeleteResult(new StorageException(403, "No"));
+    StorageBatchResult<Boolean> retryable =
+        batchDeleteResult(new StorageException(503, "Unavailable"));
+    when(batch.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(forbidden, retryable);
+    doAnswer(
+            inv -> {
+              Thread.currentThread().interrupt();
+              return null;
+            })
+        .when(batch)
+        .submit();
+    GcsClientImpl client =
+        createClientWithMockStorage(
+            mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
+
+    InterruptedIOException e;
+    boolean stillInterrupted;
+    try {
+      e =
+          assertThrows(
+              InterruptedIOException.class,
+              () ->
+                  client.deleteObjects(
+                      List.of(
+                          moveObjectId("a", TEST_CONTENT_GENERATION),
+                          moveObjectId("b", TEST_CONTENT_GENERATION),
+                          moveObjectId("c", TEST_CONTENT_GENERATION))));
+    } finally {
+      stillInterrupted = Thread.interrupted();
+    }
+
+    assertThat(stillInterrupted).isTrue();
+    assertThat(e.getSuppressed()).hasLength(1);
+    assertThat(e.getSuppressed()[0]).isInstanceOf(AccessDeniedException.class);
+    verify(mockStorage, times(1)).batch();
+    verify(mockStorage, never()).delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
   }
 
   @Test
@@ -6608,24 +6748,31 @@ class GcsClientImplTest {
   }
 
   @Test
-  void deleteObjects_invalidItem_throwsBeforeSendingTheBatch() {
+  void deleteObjects_invalidItemInLaterChunk_throwsBeforeSendingFirstBatch() {
     Storage mockStorage = mock(Storage.class);
-    StorageBatch batch = mock(StorageBatch.class);
-    when(mockStorage.batch()).thenReturn(batch);
     GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
-    GcsClientImpl client = createClientWithMockStorage(mockStorage);
+    GcsClientImpl client =
+        createClientWithMockStorage(
+            mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
 
     assertThrows(
         IllegalArgumentException.class,
-        () -> client.deleteObjects(List.of(TEST_ITEM_ID, bucketId)));
+        () -> client.deleteObjects(List.of(moveObjectId("a"), moveObjectId("b"), bucketId)));
 
-    verify(batch, never()).submit();
+    verify(mockStorage, never()).batch();
   }
 
   @Test
-  void deleteObjects_defaultMethod_deletesEveryObjectAndThrowsFirstFailureWithOthersSuppressed()
+  void deleteObjects_defaultMethod_validatesUpFrontStopsOnInterruptAndCapsSuppressed()
       throws IOException {
     GcsClient client = mock(GcsClient.class, Answers.CALLS_REAL_METHODS);
+    GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> client.deleteObjects(List.of(moveObjectId("a"), bucketId)));
+    verify(client, never()).deleteObject(any());
+
     IOException first = new IOException("first");
     IOException second = new IOException("second");
     doThrow(first).when(client).deleteObject(moveObjectId("a"));
@@ -6642,6 +6789,56 @@ class GcsClientImplTest {
     assertThat(e).isSameInstanceAs(first);
     assertThat(e.getSuppressed()).asList().containsExactly(second);
     verify(client).deleteObject(moveObjectId("b"));
+
+    reset(client);
+    doCallRealMethod().when(client).deleteObjects(any());
+    doAnswer(
+            inv -> {
+              throw new IOException("boom");
+            })
+        .when(client)
+        .deleteObject(any());
+    List<GcsItemId> many = new java.util.ArrayList<>();
+    for (int i = 0; i < BatchExecutor.MAX_SUPPRESSED + 10; i++) {
+      many.add(moveObjectId("obj-" + i));
+    }
+    IOException capped = assertThrows(IOException.class, () -> client.deleteObjects(many));
+    assertThat(capped.getSuppressed()).hasLength(BatchExecutor.MAX_SUPPRESSED);
+
+    reset(client);
+    doCallRealMethod().when(client).deleteObjects(any());
+    IOException sameFailure = new IOException("same");
+    doThrow(sameFailure).when(client).deleteObject(any());
+    IOException nonSelfSuppressed =
+        assertThrows(
+            IOException.class,
+            () -> client.deleteObjects(List.of(moveObjectId("a"), moveObjectId("b"))));
+    assertThat(nonSelfSuppressed).isSameInstanceAs(sameFailure);
+    assertThat(nonSelfSuppressed.getSuppressed()).isEmpty();
+
+    reset(client);
+    doCallRealMethod().when(client).deleteObjects(any());
+    IOException prior = new IOException("prior");
+    doAnswer(
+            inv -> {
+              Thread.currentThread().interrupt();
+              throw prior;
+            })
+        .when(client)
+        .deleteObject(moveObjectId("a"));
+    InterruptedIOException interrupted;
+    boolean stillInterrupted;
+    try {
+      interrupted =
+          assertThrows(
+              InterruptedIOException.class,
+              () -> client.deleteObjects(List.of(moveObjectId("a"), moveObjectId("b"))));
+    } finally {
+      stillInterrupted = Thread.interrupted();
+    }
+    assertThat(stillInterrupted).isTrue();
+    assertThat(interrupted.getSuppressed()).asList().containsExactly(prior);
+    verify(client, never()).deleteObject(moveObjectId("b"));
   }
 
   /** Returns a batch delete result that is not completed when {@code outcome} is null. */

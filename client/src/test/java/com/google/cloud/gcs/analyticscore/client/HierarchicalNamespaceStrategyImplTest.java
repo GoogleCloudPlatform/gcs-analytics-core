@@ -629,6 +629,33 @@ class HierarchicalNamespaceStrategyImplTest {
     order.verify(mockClient).deleteFolder(folderA);
   }
 
+  @Test
+  void deleteDirectory_recursiveClientSideInterruptedMidFolderLevel_stopsQueuingRemainingFolders()
+      throws IOException {
+    GcsItemId rootFolder = createFolderId("root/");
+    GcsItemId subA = createFolderId("root/a/");
+    GcsItemId subB = createFolderId("root/b/");
+    when(mockClient.listObjectsPage(rootFolder, NamespaceStrategy.DELETE_LIST_OPTIONS))
+        .thenReturn(GcsListPage.<GcsItemInfo>builder().build());
+    when(mockClient.listFolders(rootFolder))
+        .thenReturn(List.of(folderInfo(rootFolder), folderInfo(subA), folderInfo(subB)));
+    doAnswer(
+            inv -> {
+              Thread.currentThread().interrupt();
+              return null;
+            })
+        .when(mockClient)
+        .deleteFolder(subA);
+
+    assertInterruptedIOException(
+        () ->
+            createSyncStrategy(/* recursiveDeleteEnabled= */ false)
+                .deleteDirectory(folderInfo(rootFolder), /* recursive= */ true));
+    verify(mockClient).deleteFolder(subA);
+    verify(mockClient, never()).deleteFolder(subB);
+    verify(mockClient, never()).deleteFolder(rootFolder);
+  }
+
   private HierarchicalNamespaceStrategyImpl createSyncStrategy(boolean recursiveDeleteEnabled) {
     return new HierarchicalNamespaceStrategyImpl(
         mockClient,

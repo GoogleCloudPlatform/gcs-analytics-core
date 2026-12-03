@@ -53,6 +53,7 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
 import java.net.Authenticator;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.channels.WritableByteChannel;
@@ -3622,16 +3623,17 @@ class GcsFileSystemImplTest {
       doThrow(new IOException("repair failed")).when(mockClient).createEmptyObject(parentDir);
       fs.delete(fileLookup, /* recursive= */ false);
 
-      doThrow(new InterruptedIOException("interrupted during repair probe"))
+      doThrow(new SocketTimeoutException("read timed out"))
           .when(mockClient)
           .getGcsItemInfo(parentDir);
-      boolean stillInterrupted;
-      try {
-        fs.delete(fileLookup, /* recursive= */ false);
-      } finally {
-        stillInterrupted = Thread.interrupted();
-      }
-      assertThat(stillInterrupted).isTrue();
+      fs.delete(fileLookup, /* recursive= */ false);
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
+
+      doThrow(new InterruptedIOException("background probe interrupted"))
+          .when(mockClient)
+          .getGcsItemInfo(parentDir);
+      fs.delete(fileLookup, /* recursive= */ false);
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
 
       AssertionError probeError = new AssertionError("fatal probe error");
       doThrow(probeError).when(mockClient).getGcsItemInfo(parentDir);
@@ -3646,6 +3648,40 @@ class GcsFileSystemImplTest {
       assertThat(assertThrows(OutOfMemoryError.class, () -> fs.delete(fileLookup, false)))
           .isSameInstanceAs(createError);
     }
+
+    CountDownLatch probeStarted = new CountDownLatch(1);
+    CountDownLatch releaseProbe = new CountDownLatch(1);
+    doAnswer(
+            inv -> {
+              probeStarted.countDown();
+              releaseProbe.await();
+              return deletePlaceholderInfo(parentDir);
+            })
+        .when(mockClient)
+        .getGcsItemInfo(parentDir);
+    doAnswer(
+            inv -> {
+              probeStarted.await();
+              Thread.currentThread().interrupt();
+              return null;
+            })
+        .when(mockClient)
+        .deleteObject(fileResolved);
+    boolean stillInterrupted;
+    try (GcsFileSystemImpl parallelFs =
+        createSyncDeleteFs(
+            testOptionsBuilder()
+                .setMetadataLookupParallelEnabled(true)
+                .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(2).build())
+                .build())) {
+      try {
+        parallelFs.delete(fileLookup, /* recursive= */ false);
+      } finally {
+        stillInterrupted = Thread.interrupted();
+        releaseProbe.countDown();
+      }
+    }
+    assertThat(stillInterrupted).isTrue();
   }
 
   @Test

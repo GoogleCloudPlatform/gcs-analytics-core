@@ -1435,39 +1435,70 @@ class GcsClientImpl implements GcsClient {
   }
 
   /**
-   * Deletes the objects in one HTTP batch request, as hadoop-connectors does. Without batch
-   * requests, or for one object, which needs none, they are deleted with {@link #deleteObject}.
+   * Deletes the objects in HTTP batch requests of up to {@link
+   * GcsClientOptions#getMaxRequestsPerBatch()} items, as hadoop-connectors does. Without batch
+   * requests, with batch size 1, or for fewer than two objects, they are deleted with {@link
+   * #deleteObject}.
    */
+  // TODO(https://github.com/googleapis/google-cloud-java/issues/12629): Storage#batch() does not
+  // apply StorageOptions retry settings to batch requests; remove the per-item retry fallback in
+  // completeBatchDelete once the client library supports retries on StorageBatch.
   @Override
   public void deleteObjects(List<GcsItemId> itemIds) throws IOException {
     checkNotNull(itemIds, "itemIds must not be null");
-    if (itemIds.size() < 2 || !supportsBatchRequests()) {
+    int maxBatchSize = clientOptions.getMaxRequestsPerBatch();
+    if (itemIds.size() < 2 || maxBatchSize <= 1 || !supportsBatchRequests()) {
       GcsClient.super.deleteObjects(itemIds);
       return;
     }
-    StorageBatch batch = storage.batch();
-    List<StorageBatchResult<Boolean>> results = new ArrayList<>(itemIds.size());
+    List<Storage.BlobSourceOption[]> sourceOptionsByItem = new ArrayList<>(itemIds.size());
     for (GcsItemId itemId : itemIds) {
-      Storage.BlobSourceOption[] sourceOptions = deleteObjectOptions(itemId);
-      BlobId blobId = BlobId.of(itemId.getBucketName(), itemId.getObjectName().get());
-      results.add(batch.delete(blobId, sourceOptions));
-    }
-    StorageException batchFailure = null;
-    try {
-      batch.submit();
-    } catch (StorageException e) {
-      // The request failed as a whole: deletes left without a result are handled below.
-      batchFailure = e;
+      sourceOptionsByItem.add(deleteObjectOptions(itemId));
     }
     IOException failure = null;
-    for (int i = 0; i < itemIds.size(); i++) {
-      try {
-        completeBatchDelete(itemIds.get(i), results.get(i), batchFailure);
-      } catch (IOException e) {
-        if (failure == null) {
-          failure = e;
-        } else {
-          failure.addSuppressed(e);
+    int suppressedCount = 0;
+    for (int start = 0; start < itemIds.size(); start += maxBatchSize) {
+      if (Thread.currentThread().isInterrupted()) {
+        throw interruptedDeleteObjects(failure);
+      }
+      int end = Math.min(start + maxBatchSize, itemIds.size());
+      List<StorageBatchResult<Boolean>> results = null;
+      StorageException batchFailure = null;
+      if (end - start > 1) {
+        StorageBatch batch = storage.batch();
+        results = new ArrayList<>(end - start);
+        for (int i = start; i < end; i++) {
+          GcsItemId itemId = itemIds.get(i);
+          BlobId blobId = BlobId.of(itemId.getBucketName(), itemId.getObjectName().get());
+          results.add(batch.delete(blobId, sourceOptionsByItem.get(i)));
+        }
+        try {
+          batch.submit();
+        } catch (StorageException e) {
+          // The request failed as a whole: deletes left without a result are handled below.
+          batchFailure = e;
+        }
+      }
+      for (int i = start; i < end; i++) {
+        try {
+          if (results == null) {
+            deleteObject(itemIds.get(i));
+          } else {
+            completeBatchDelete(itemIds.get(i), results.get(i - start), batchFailure);
+          }
+        } catch (IOException e) {
+          if (e instanceof InterruptedIOException && Thread.currentThread().isInterrupted()) {
+            if (failure != null && failure != e) {
+              e.addSuppressed(failure);
+            }
+            throw e;
+          }
+          if (failure == null) {
+            failure = e;
+          } else if (e != failure && suppressedCount < BatchExecutor.MAX_SUPPRESSED) {
+            failure.addSuppressed(e);
+            suppressedCount++;
+          }
         }
       }
     }
@@ -1476,10 +1507,19 @@ class GcsClientImpl implements GcsClient {
     }
   }
 
+  private static InterruptedIOException interruptedDeleteObjects(@Nullable IOException failure) {
+    InterruptedIOException interrupted =
+        new InterruptedIOException("Interrupted while deleting objects");
+    if (failure != null) {
+      interrupted.addSuppressed(failure);
+    }
+    return interrupted;
+  }
+
   /**
    * Checks the result of one delete of a batch request. The client library does not apply its retry
-   * settings to a batch request, so a delete that failed with a retryable error is sent again on
-   * its own.
+   * settings to a batch request, so a versioned delete that failed with a retryable error (or
+   * received no result) is sent again on its own when retries are enabled.
    */
   private void completeBatchDelete(
       GcsItemId itemId, StorageBatchResult<Boolean> result, @Nullable StorageException batchFailure)
@@ -1487,7 +1527,7 @@ class GcsClientImpl implements GcsClient {
     StorageException error = batchFailure;
     if (result.completed()) {
       try {
-        if (!result.get()) {
+        if (Boolean.FALSE.equals(result.get())) {
           LOG.debug("Object to delete was not found: {}", itemId);
         }
         return;
@@ -1495,10 +1535,20 @@ class GcsClientImpl implements GcsClient {
         error = e;
       }
     }
-    if (error != null && !error.isRetryable()) {
+    boolean canRetry =
+        itemId.getContentGeneration().isPresent()
+            && clientOptions.getGcsRetryOptions().getMaxAttempts().map(m -> m > 1).orElse(true);
+    if (canRetry && (error == null || error.isRetryable())) {
+      if (Thread.currentThread().isInterrupted()) {
+        throw new InterruptedIOException("Interrupted while retrying delete: " + itemId);
+      }
+      deleteObject(itemId);
+      return;
+    }
+    if (error != null) {
       throw GcsExceptionUtil.translateDeleteObjectException(error, itemId);
     }
-    deleteObject(itemId);
+    throw new IOException("Batch delete ended without a result for object: " + itemId);
   }
 
   /** Returns whether the storage client has batch requests, which only JSON over HTTP does. */

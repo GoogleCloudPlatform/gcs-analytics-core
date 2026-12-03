@@ -24,6 +24,7 @@ import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 @VisibleForTesting
@@ -404,30 +405,56 @@ public interface GcsClient {
 
   /**
    * Deletes the GCS objects identified by {@code itemIds}, each as {@link #deleteObject(GcsItemId)}
-   * does. Implementations may send the deletes in one batch request.
+   * does. Implementations may send the deletes in one or more batch requests.
    *
-   * <p>Every delete is attempted. If some fail, the first failure is thrown with the others
-   * suppressed, so other objects of {@code itemIds} may have been deleted.
+   * <p>Every delete is attempted unless the calling thread is interrupted. If some fail, the first
+   * failure is thrown with later failures suppressed (capped), so other objects of {@code itemIds}
+   * may have been deleted.
    *
-   * <p>The default implementation calls {@link #deleteObject(GcsItemId)} for each object.
+   * <p>The default implementation validates all elements up front and calls {@link
+   * #deleteObject(GcsItemId)} for each object.
    *
    * @param itemIds the identities of the GCS objects to delete
+   * @throws NullPointerException if {@code itemIds} or any element is null
    * @throws IllegalArgumentException if an element does not denote a GCS object or specifies a
    *     non-positive content generation
    * @throws AccessDeniedException if the caller lacks permission to delete an object
    * @throws UnsupportedOperationException if this implementation does not support deleting objects
+   * @throws InterruptedIOException if the calling thread is interrupted while deleting objects
    * @throws IOException if a generation mismatch or other I/O error occurs while deleting an object
    */
   default void deleteObjects(List<GcsItemId> itemIds) throws IOException {
-    IOException failure = null;
+    Objects.requireNonNull(itemIds, "itemIds must not be null");
     for (GcsItemId itemId : itemIds) {
+      Objects.requireNonNull(itemId, "itemId must not be null");
+      if (!itemId.isGcsObject()) {
+        throw new IllegalArgumentException("Expected a GCS object itemId, but got: " + itemId);
+      }
+      if (itemId.getContentGeneration().isPresent() && itemId.getContentGeneration().get() <= 0L) {
+        throw new IllegalArgumentException(
+            "Expected positive contentGeneration for deleteObject, but got: "
+                + itemId.getContentGeneration().get());
+      }
+    }
+    IOException failure = null;
+    int suppressedCount = 0;
+    for (GcsItemId itemId : itemIds) {
+      if (Thread.currentThread().isInterrupted()) {
+        InterruptedIOException interrupted =
+            new InterruptedIOException("Interrupted while deleting objects");
+        if (failure != null) {
+          interrupted.addSuppressed(failure);
+        }
+        throw interrupted;
+      }
       try {
         deleteObject(itemId);
       } catch (IOException e) {
         if (failure == null) {
           failure = e;
-        } else {
+        } else if (e != failure && suppressedCount < BatchExecutor.MAX_SUPPRESSED) {
           failure.addSuppressed(e);
+          suppressedCount++;
         }
       }
     }

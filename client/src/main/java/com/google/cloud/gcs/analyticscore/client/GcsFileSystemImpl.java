@@ -629,21 +629,24 @@ public class GcsFileSystemImpl implements GcsFileSystem {
       if (existingParent.isEmpty()) {
         gcsClient.createEmptyObject(parentId);
       }
-    } catch (InterruptedIOException e) {
-      // Preserve the interrupt status without failing an already-completed delete.
-      Thread.currentThread().interrupt();
-      LOG.warn(
-          "Interrupted while repairing implicit parent directory in bucket {}",
-          parentId.getBucketName());
-      LOG.debug(
-          "Interrupted while repairing implicit parent directory {}",
-          UriUtil.getStringPath(parentId),
-          e);
     } catch (IOException | RuntimeException e) {
       // Log only the bucket at WARN: directory names may contain sensitive data.
-      LOG.warn("Failed to repair implicit parent directory in bucket {}", parentId.getBucketName());
-      LOG.debug(
-          "Failed to repair implicit parent directory {}", UriUtil.getStringPath(parentId), e);
+      // getFromFuture already restores the interrupt status on InterruptedException; do not set it
+      // unconditionally on InterruptedIOException, which SocketTimeoutException also extends.
+      if (Thread.currentThread().isInterrupted()) {
+        LOG.warn(
+            "Interrupted while repairing implicit parent directory in bucket {}",
+            parentId.getBucketName());
+        LOG.debug(
+            "Interrupted while repairing implicit parent directory {}",
+            UriUtil.getStringPath(parentId),
+            e);
+      } else {
+        LOG.warn(
+            "Failed to repair implicit parent directory in bucket {}", parentId.getBucketName());
+        LOG.debug(
+            "Failed to repair implicit parent directory {}", UriUtil.getStringPath(parentId), e);
+      }
     }
   }
 

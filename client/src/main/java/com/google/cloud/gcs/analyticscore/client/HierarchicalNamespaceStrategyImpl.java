@@ -214,7 +214,8 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
         for (GcsItemInfo item : page.getItems()) {
           objectIds.add(NamespaceStrategy.itemIdWithPositiveGeneration(item));
         }
-        NamespaceStrategy.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, objectIds);
+        NamespaceStrategy.queueObjectDeletes(
+            gcsClient, clientOptions, batchExecutor, prefixId, objectIds);
         if (!page.hasNextPage()) {
           break;
         }
@@ -250,8 +251,8 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
         }
       }
       for (List<GcsItemId> level : foldersByDepth.values()) {
-        NamespaceStrategy.checkNotInterrupted(prefixId);
         for (GcsItemId folderId : level) {
+          NamespaceStrategy.checkNotInterrupted(prefixId);
           batchExecutor.queue(
               () -> {
                 gcsClient.deleteFolder(folderId);

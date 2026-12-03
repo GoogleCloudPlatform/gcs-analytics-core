@@ -574,13 +574,44 @@ class FlatNamespaceStrategyImplTest {
         .deleteObjects(any());
 
     try (BatchExecutor batchExecutor = new BatchExecutor(batchThreads)) {
-      NamespaceStrategy.queueObjectDeletes(mockClient, clientOptions, batchExecutor, objectIds);
+      NamespaceStrategy.queueObjectDeletes(
+          mockClient, clientOptions, batchExecutor, createGcsItemId("dir/"), objectIds);
     }
 
     assertThat(batches).hasSize((objectCount + expectedBatchSize - 1) / expectedBatchSize);
     assertThat(batches.stream().mapToInt(List::size).max().getAsInt()).isEqualTo(expectedBatchSize);
     assertThat(batches.stream().flatMap(List::stream).collect(Collectors.toList()))
         .containsExactlyElementsIn(objectIds);
+  }
+
+  @Test
+  void queueObjectDeletes_interruptedMidPage_stopsQueuingRemainingBatches() throws IOException {
+    GcsClientOptions clientOptions =
+        GcsClientOptions.builder().setBatchThreads(0).setMaxRequestsPerBatch(2).build();
+    List<GcsItemId> objectIds =
+        List.of(
+            createGcsItemId("f0"),
+            createGcsItemId("f1"),
+            createGcsItemId("f2"),
+            createGcsItemId("f3"));
+    List<List<GcsItemId>> batches = new ArrayList<>();
+    doAnswer(
+            inv -> {
+              batches.add(inv.getArgument(0));
+              Thread.currentThread().interrupt();
+              return null;
+            })
+        .when(mockClient)
+        .deleteObjects(any());
+
+    assertInterruptedIOException(
+        () -> {
+          try (BatchExecutor batchExecutor = new BatchExecutor(0)) {
+            NamespaceStrategy.queueObjectDeletes(
+                mockClient, clientOptions, batchExecutor, createGcsItemId("dir/"), objectIds);
+          }
+        });
+    assertThat(batches).hasSize(1);
   }
 
   private FlatNamespaceStrategyImpl createSyncStrategy() {

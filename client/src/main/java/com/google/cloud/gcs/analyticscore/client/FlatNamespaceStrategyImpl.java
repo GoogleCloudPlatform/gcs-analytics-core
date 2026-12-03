@@ -202,7 +202,8 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
           GcsItemId targetId = NamespaceStrategy.itemIdWithPositiveGeneration(item);
           (targetId.isDirectory() ? nestedDirPlaceholders : fileIds).add(targetId);
         }
-        NamespaceStrategy.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, fileIds);
+        NamespaceStrategy.queueObjectDeletes(
+            gcsClient, clientOptions, batchExecutor, prefixId, fileIds);
         if (!page.hasNextPage()) {
           break;
         }
@@ -225,7 +226,8 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
         }
         for (List<GcsItemId> level : placeholdersByDepth.values()) {
           NamespaceStrategy.checkNotInterrupted(prefixId);
-          NamespaceStrategy.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, level);
+          NamespaceStrategy.queueObjectDeletes(
+              gcsClient, clientOptions, batchExecutor, prefixId, level);
           batchExecutor.awaitRequestsCompletion();
         }
       }
