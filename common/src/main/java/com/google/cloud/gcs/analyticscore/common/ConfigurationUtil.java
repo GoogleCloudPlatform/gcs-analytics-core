@@ -27,35 +27,50 @@ public final class ConfigurationUtil {
   private ConfigurationUtil() {}
 
   /**
-   * Parses a string configuration value into an integer, failing if it overflows {@code int}.
+   * Parses a string configuration value into an integer, failing if it is outside the {@code int}
+   * range.
    *
    * @param key The configuration property key, used in error messages.
    * @param valueStr The string value to parse.
    * @return The parsed integer value.
-   * @throws IllegalArgumentException If the value overflows {@code int} or is not a valid integer.
+   * @throws NullPointerException If {@code key} or {@code valueStr} is null.
+   * @throws IllegalArgumentException If the value is outside the {@code int} range or is not a
+   *     valid integer.
    */
   public static int safeParseInteger(String key, String valueStr) {
+    checkNotNull(key, "key cannot be null");
+    checkNotNull(valueStr, "value for key %s cannot be null", key);
+    long parsed = Long.parseLong(valueStr);
     try {
-      return Math.toIntExact(Long.parseLong(valueStr));
+      return Math.toIntExact(parsed);
     } catch (ArithmeticException e) {
-      throw new IllegalArgumentException(
-          String.format(
-              "%s=%s cannot be greater than Integer.MAX_VALUE (%d)",
-              key, valueStr, Integer.MAX_VALUE),
-          e);
+      String message =
+          parsed < Integer.MIN_VALUE
+              ? String.format(
+                  "%s=%s cannot be less than Integer.MIN_VALUE (%d)",
+                  key, valueStr, Integer.MIN_VALUE)
+              : String.format(
+                  "%s=%s cannot be greater than Integer.MAX_VALUE (%d)",
+                  key, valueStr, Integer.MAX_VALUE);
+      throw new IllegalArgumentException(message, e);
     }
   }
 
   /**
-   * Parses a string configuration value from a map into an integer, failing if it overflows {@code
-   * int}.
+   * Parses a string configuration value from a map into an integer, failing if it is outside the
+   * {@code int} range.
    *
    * @param options The configuration properties map.
    * @param key The configuration property key to read.
    * @return The parsed integer value.
-   * @throws IllegalArgumentException If the value overflows {@code int} or is not a valid integer.
+   * @throws NullPointerException If {@code options}, {@code key}, or the value mapped to {@code
+   *     key} is null.
+   * @throws IllegalArgumentException If the value is outside the {@code int} range or is not a
+   *     valid integer.
    */
   public static int safeParseInteger(Map<String, String> options, String key) {
+    checkNotNull(options, "options cannot be null");
+    checkNotNull(key, "key cannot be null");
     return safeParseInteger(key, options.get(key));
   }
 
