@@ -312,6 +312,31 @@ class SmartReadChannelTest {
   }
 
   @Test
+  void prefetchVectored_delegatesToDelegate() throws IOException {
+    SmartReadChannel smartChannel =
+        SmartReadChannel.builder()
+            .setDelegate(mockDelegate)
+            .setItemId(ITEM_ID)
+            .setCacheManager(mockCacheManager)
+            .addOptimizer(mockOptimizer)
+            .build();
+    List<GcsObjectRange> ranges = ImmutableList.of(newPendingRange());
+    IntFunction<ByteBuffer> allocate = (i) -> ByteBuffer.allocate(i);
+
+    smartChannel.prefetchVectored(ranges, allocate);
+
+    verify(mockDelegate).prefetchVectored(ranges, allocate);
+  }
+
+  private static GcsObjectRange newPendingRange() {
+    return GcsObjectRange.builder()
+        .setOffset(0)
+        .setLength(10)
+        .setByteBufferFuture(new CompletableFuture<>())
+        .build();
+  }
+
+  @Test
   void write_delegatesToDelegate() throws IOException {
     SmartReadChannel smartChannel =
         SmartReadChannel.builder()
