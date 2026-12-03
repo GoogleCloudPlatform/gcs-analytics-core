@@ -33,6 +33,11 @@ public abstract class GcsFileSystemOptions {
       "analytics-core.metadata.lookup.parallel.enable";
   private static final String CREATE_ITEMS_CONFLICT_CHECK_ENABLE_KEY =
       "analytics-core.create.items.conflict.check.enable";
+  private static final String AUTO_REPAIR_IMPLICIT_DIRECTORIES_ENABLE_KEY =
+      "analytics-core.directory.implicit-repair.enable";
+  private static final String BUCKET_DELETE_ENABLE_KEY = "analytics-core.bucket.delete.enable";
+  private static final String HNS_RECURSIVE_DELETE_ENABLE_KEY =
+      "analytics-core.hierarchical.namespace.recursive-delete.enable";
 
   /**
    * Cloud Storage client to use.
@@ -77,6 +82,25 @@ public abstract class GcsFileSystemOptions {
    */
   public abstract boolean isCreateItemsConflictCheckEnabled();
 
+  /**
+   * Returns whether deleting an item on a flat-namespace bucket performs a best-effort repair of an
+   * implicit parent directory by creating a 0-byte placeholder marker (default {@code true}).
+   * Ignored on HNS buckets.
+   */
+  public abstract boolean isAutoRepairImplicitDirectoriesEnabled();
+
+  /**
+   * Returns whether {@link GcsFileSystem#delete} deletes the bucket resource itself after checking
+   * or clearing its contents (default {@code false}).
+   */
+  public abstract boolean isBucketDeleteEnabled();
+
+  /**
+   * Returns whether recursive directory deletes on HNS buckets use the Storage Control {@code
+   * DeleteFolderRecursive} operation (default {@code true}) rather than client-side deletion.
+   */
+  public abstract boolean isHnsRecursiveDeleteEnabled();
+
   public abstract Builder toBuilder();
 
   @SuppressWarnings("deprecation")
@@ -87,6 +111,9 @@ public abstract class GcsFileSystemOptions {
         .setHnsApiEnabled(true)
         .setMetadataLookupParallelEnabled(true)
         .setCreateItemsConflictCheckEnabled(true)
+        .setAutoRepairImplicitDirectoriesEnabled(true)
+        .setBucketDeleteEnabled(false)
+        .setHnsRecursiveDeleteEnabled(true)
         .setGcsAuthOptions(GcsAuthOptions.builder().build())
         .setGcsClientOptions(GcsClientOptions.builder().build())
         .setGcsCacheOptions(GcsCacheOptions.builder().build())
@@ -128,6 +155,17 @@ public abstract class GcsFileSystemOptions {
       optionsBuilder.setCreateItemsConflictCheckEnabled(
           Boolean.parseBoolean(createItemsConflictCheckEnabled.get()));
     }
+    ConfigurationUtil.getTrimmedValue(
+            analyticsCoreOptions, prefix + AUTO_REPAIR_IMPLICIT_DIRECTORIES_ENABLE_KEY)
+        .map(Boolean::parseBoolean)
+        .ifPresent(optionsBuilder::setAutoRepairImplicitDirectoriesEnabled);
+    ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + BUCKET_DELETE_ENABLE_KEY)
+        .map(Boolean::parseBoolean)
+        .ifPresent(optionsBuilder::setBucketDeleteEnabled);
+    ConfigurationUtil.getTrimmedValue(
+            analyticsCoreOptions, prefix + HNS_RECURSIVE_DELETE_ENABLE_KEY)
+        .map(Boolean::parseBoolean)
+        .ifPresent(optionsBuilder::setHnsRecursiveDeleteEnabled);
 
     optionsBuilder.setGcsAuthOptions(
         GcsAuthOptions.createFromOptions(analyticsCoreOptions, prefix));
@@ -159,6 +197,13 @@ public abstract class GcsFileSystemOptions {
 
     public abstract Builder setCreateItemsConflictCheckEnabled(
         boolean isCreateItemsConflictCheckEnabled);
+
+    public abstract Builder setAutoRepairImplicitDirectoriesEnabled(
+        boolean isAutoRepairImplicitDirectoriesEnabled);
+
+    public abstract Builder setBucketDeleteEnabled(boolean isBucketDeleteEnabled);
+
+    public abstract Builder setHnsRecursiveDeleteEnabled(boolean isHnsRecursiveDeleteEnabled);
 
     public abstract Builder setMetadataLookupParallelEnabled(
         boolean isMetadataLookupParallelEnabled);

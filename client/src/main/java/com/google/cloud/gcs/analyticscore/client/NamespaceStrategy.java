@@ -21,7 +21,15 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.NavigableMap;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Strategy interface for handling directory operations across different namespace models (Flat vs.
@@ -78,6 +86,12 @@ interface NamespaceStrategy {
     return getDirectoryInfo(id, /* inferImplicitDirectories= */ true);
   }
 
+  /** Minimal field projection (name + generation) for recursive delete listings. */
+  GcsListOptions DELETE_LIST_OPTIONS =
+      GcsListOptions.LIST_RECURSIVE.toBuilder()
+          .setFields(GcsListOptions.ListField.NAME, GcsListOptions.ListField.GENERATION)
+          .build();
+
   /**
    * Retrieves directory metadata for the given {@link GcsItemId}.
    *
@@ -128,4 +142,103 @@ interface NamespaceStrategy {
    */
   List<GcsItemInfo> completeDirectoryListing(GcsItemId id, GcsListPage<GcsItemInfo> firstPage)
       throws IOException;
+
+  /** Returns whether deletes should repair an implicit parent directory with a 0-byte marker. */
+  boolean shouldRepairImplicitParentDirectory();
+
+  /** Deletes the directory described by {@code dirInfo}, recursively or only when empty. */
+  void deleteDirectory(GcsItemInfo dirInfo, boolean recursive) throws IOException;
+
+  /** Checks emptiness ({@code recursive=false}) or deletes all contents inside {@code bucketId}. */
+  void deleteBucketContents(GcsItemId bucketId, boolean recursive) throws IOException;
+
+  /** Throws {@link InterruptedIOException} (preserving interrupt status) if interrupted. */
+  static void checkNotInterrupted(GcsItemId itemId) throws InterruptedIOException {
+    if (Thread.currentThread().isInterrupted()) {
+      throw new InterruptedIOException(
+          "Interrupted while deleting: " + UriUtil.getStringPath(itemId));
+    }
+  }
+
+  /** Returns {@code true} if no items or prefixes exist under {@code prefixId}. */
+  static boolean isPrefixEmpty(GcsClient gcsClient, GcsItemId prefixId, GcsListOptions baseOptions)
+      throws IOException {
+    GcsListOptions listOptions = baseOptions;
+    while (true) {
+      checkNotInterrupted(prefixId);
+      GcsListPage<GcsItemInfo> page = gcsClient.listObjectsPage(prefixId, listOptions);
+      if (!page.getItems().isEmpty() || !page.getPrefixes().isEmpty()) {
+        return false;
+      }
+      if (!page.hasNextPage()) {
+        return true;
+      }
+      listOptions =
+          baseOptions.toBuilder().setPageToken(page.getNextPageToken().orElseThrow()).build();
+    }
+  }
+
+  /** Deduplicates directory IDs by path and groups them from deepest to shallowest. */
+  static Collection<List<GcsItemId>> groupByDepthDescending(List<GcsItemId> dirIds) {
+    NavigableMap<Integer, List<GcsItemId>> byDepth = new TreeMap<>(Collections.reverseOrder());
+    Set<String> seenPaths = new HashSet<>();
+    for (GcsItemId dirId : dirIds) {
+      String path = dirId.getObjectName().orElse("");
+      if (!path.isEmpty() && seenPaths.add(path)) {
+        byDepth
+            .computeIfAbsent(UriUtil.directoryDepth(dirId), ignored -> new ArrayList<>())
+            .add(dirId);
+      }
+    }
+    return byDepth.values();
+  }
+
+  /**
+   * Queues deletes of {@code objectIds} on {@code batchExecutor}, grouping up to {@code
+   * maxRequestsPerBatch} over HTTP (spread across {@code batchThreads}) and 1 per call over gRPC.
+   */
+  static void queueObjectDeletes(
+      GcsClient gcsClient,
+      GcsClientOptions clientOptions,
+      BatchExecutor batchExecutor,
+      GcsItemId contextId,
+      List<GcsItemId> objectIds)
+      throws InterruptedIOException {
+    if (objectIds.isEmpty()) {
+      return;
+    }
+    int batchSize = clientOptions.isGrpcEnabled() ? 1 : clientOptions.getMaxRequestsPerBatch();
+    int batchThreads = clientOptions.getBatchThreads();
+    if (batchThreads > 0) {
+      long spreadSize = ((long) objectIds.size() + batchThreads - 1L) / batchThreads;
+      batchSize = (int) Math.max(1L, Math.min(batchSize, spreadSize));
+    }
+    for (int start = 0; start < objectIds.size(); start += batchSize) {
+      checkNotInterrupted(contextId);
+      List<GcsItemId> batch =
+          List.copyOf(objectIds.subList(start, Math.min(start + batchSize, objectIds.size())));
+      batchExecutor.queue(
+          () -> {
+            gcsClient.deleteObjects(batch);
+            return null;
+          },
+          null);
+    }
+  }
+
+  /** Returns {@code itemInfo}'s ID with a positive content generation if known, or none. */
+  static GcsItemId itemIdWithPositiveGeneration(GcsItemInfo itemInfo) {
+    GcsItemId itemId = itemInfo.getItemId();
+    if (itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent()) {
+      return itemId;
+    }
+    Optional<Long> infoGen = itemInfo.getContentGeneration().filter(gen -> gen > 0L);
+    if (infoGen.isPresent()) {
+      GcsItemId.Builder builder = GcsItemId.builder().setBucketName(itemId.getBucketName());
+      itemId.getObjectName().ifPresent(builder::setObjectName);
+      builder.setContentGeneration(infoGen.get());
+      return builder.build();
+    }
+    return UriUtil.withoutContentGeneration(itemId);
+  }
 }

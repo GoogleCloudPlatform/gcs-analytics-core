@@ -24,6 +24,7 @@ import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 @VisibleForTesting
@@ -400,6 +401,57 @@ public interface GcsClient {
   default void deleteObject(GcsItemId itemId) throws IOException {
     throw new UnsupportedOperationException(
         "deleteObject is not implemented by " + getClass().getName());
+  }
+
+  /**
+   * Deletes the GCS objects in {@code itemIds} as {@link #deleteObject(GcsItemId)} does, optionally
+   * in batch requests. Validates all elements up front and attempts every delete unless
+   * interrupted; throws the first failure with later failures suppressed (capped).
+   */
+  default void deleteObjects(List<GcsItemId> itemIds) throws IOException {
+    Objects.requireNonNull(itemIds, "itemIds must not be null");
+    for (GcsItemId itemId : itemIds) {
+      Objects.requireNonNull(itemId, "itemId must not be null");
+      if (!itemId.isGcsObject()) {
+        throw new IllegalArgumentException("Expected a GCS object itemId, but got: " + itemId);
+      }
+      if (itemId.getContentGeneration().isPresent() && itemId.getContentGeneration().get() <= 0L) {
+        throw new IllegalArgumentException(
+            "Expected positive contentGeneration for deleteObject, but got: "
+                + itemId.getContentGeneration().get());
+      }
+    }
+    IOException failure = null;
+    int suppressedCount = 0;
+    for (GcsItemId itemId : itemIds) {
+      if (Thread.currentThread().isInterrupted()) {
+        InterruptedIOException interrupted =
+            new InterruptedIOException("Interrupted while deleting objects");
+        if (failure != null) {
+          interrupted.addSuppressed(failure);
+        }
+        throw interrupted;
+      }
+      try {
+        deleteObject(itemId);
+      } catch (IOException e) {
+        if (e instanceof InterruptedIOException && Thread.currentThread().isInterrupted()) {
+          if (failure != null && failure != e) {
+            e.addSuppressed(failure);
+          }
+          throw e;
+        }
+        if (failure == null) {
+          failure = e;
+        } else if (e != failure && suppressedCount < BatchExecutor.MAX_SUPPRESSED) {
+          failure.addSuppressed(e);
+          suppressedCount++;
+        }
+      }
+    }
+    if (failure != null) {
+      throw failure;
+    }
   }
 
   /**
