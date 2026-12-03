@@ -41,6 +41,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.SeekableByteChannel;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -269,10 +270,14 @@ class GcsBidiReadChannel extends GcsReadChannel {
     String bucketName = itemId.getBucketName();
     checkArgument(itemId.getObjectName().isPresent(), "ObjectName cannot be empty");
     String objectName = itemId.getObjectName().get();
-    return itemId
-        .getContentGeneration()
+    Optional<Long> contentGeneration = itemId.getContentGeneration();
+    contentGeneration.ifPresent(
+        gen ->
+            checkArgument(gen >= 0L, "contentGeneration must not be negative, but got: %s", gen));
+    return contentGeneration
+        .filter(gen -> gen > 0L)
         .map(gen -> BlobId.of(bucketName, objectName, gen))
-        .orElse(BlobId.of(bucketName, objectName));
+        .orElseGet(() -> BlobId.of(bucketName, objectName));
   }
 
   private int readBytesFromSession(ByteBuffer dst, long offset, long length) throws IOException {

@@ -342,6 +342,149 @@ class GcsClientImplTest {
   }
 
   @Test
+  void getGcsItemInfo_pinnedGeneration_requestsPinnedBlobIdAndReturnsPinnedInfo()
+      throws IOException {
+    Blob pinnedBlob = createVersionedBlob(TEST_BUCKET, TEST_OBJECT, 1L, 11L);
+    Blob liveBlob = createVersionedBlob(TEST_BUCKET, TEST_OBJECT, 2L, 22L);
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.get(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class)))
+        .thenReturn(liveBlob);
+    when(mockStorage.get(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)), any(Storage.BlobGetOption[].class)))
+        .thenReturn(pinnedBlob);
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId pinnedItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(1L)
+            .build();
+
+    GcsItemInfo itemInfo = clientWithMock.getGcsItemInfo(pinnedItemId);
+
+    assertThat(itemInfo.getItemId()).isEqualTo(pinnedItemId);
+    assertThat(itemInfo.getContentGeneration()).hasValue(1L);
+    assertThat(itemInfo.getSize()).isEqualTo(11L);
+    verify(mockStorage)
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)), any(Storage.BlobGetOption[].class));
+    verify(mockStorage, never())
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class));
+  }
+
+  @Test
+  void getGcsItemInfo_pinnedGenerationMissing_throwsFileNotFoundException() {
+    Blob liveBlob = createVersionedBlob(TEST_BUCKET, TEST_OBJECT, 2L, 22L);
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.get(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class)))
+        .thenReturn(liveBlob);
+    when(mockStorage.get(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)), any(Storage.BlobGetOption[].class)))
+        .thenReturn(null);
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId pinnedItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(1L)
+            .build();
+
+    FileNotFoundException e =
+        assertThrows(
+            FileNotFoundException.class, () -> clientWithMock.getGcsItemInfo(pinnedItemId));
+
+    assertThat(e).hasMessageThat().contains("#1");
+    assertThat(e.getCause()).isInstanceOf(StorageException.class);
+    assertThat(((StorageException) e.getCause()).getCode()).isEqualTo(404);
+    verify(mockStorage)
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)), any(Storage.BlobGetOption[].class));
+    verify(mockStorage, never())
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class));
+  }
+
+  @Test
+  void getGcsItemInfo_pinnedGeneration_storageThrows404_throwsFileNotFoundException() {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.get(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)), any(Storage.BlobGetOption[].class)))
+        .thenThrow(new StorageException(404, "Not Found"));
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId pinnedItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(1L)
+            .build();
+
+    FileNotFoundException e =
+        assertThrows(
+            FileNotFoundException.class, () -> clientWithMock.getGcsItemInfo(pinnedItemId));
+
+    assertThat(e).hasMessageThat().contains("#1");
+    assertThat(e.getCause()).isInstanceOf(StorageException.class);
+    assertThat(((StorageException) e.getCause()).getCode()).isEqualTo(404);
+    verify(mockStorage)
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)), any(Storage.BlobGetOption[].class));
+    verify(mockStorage, never())
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class));
+  }
+
+  @Test
+  void getGcsItemInfo_pinnedGeneration_storageThrows403_throwsAccessDeniedException() {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.get(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)), any(Storage.BlobGetOption[].class)))
+        .thenThrow(new StorageException(403, "Forbidden"));
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId pinnedItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(1L)
+            .build();
+
+    AccessDeniedException e =
+        assertThrows(
+            AccessDeniedException.class, () -> clientWithMock.getGcsItemInfo(pinnedItemId));
+
+    assertThat(e).hasMessageThat().contains("Access denied to object during metadata lookup");
+    assertThat(e.getCause()).isInstanceOf(StorageException.class);
+    assertThat(((StorageException) e.getCause()).getCode()).isEqualTo(403);
+    verify(mockStorage)
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)), any(Storage.BlobGetOption[].class));
+    verify(mockStorage, never())
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class));
+  }
+
+  @Test
+  void getGcsItemInfo_zeroContentGeneration_requestsUnversionedBlobIdAndReturnsLiveInfo()
+      throws IOException {
+    Blob liveBlob = createVersionedBlob(TEST_BUCKET, TEST_OBJECT, 2L, 22L);
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.get(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class)))
+        .thenReturn(liveBlob);
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId zeroGenItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(0L)
+            .build();
+
+    GcsItemInfo itemInfo = clientWithMock.getGcsItemInfo(zeroGenItemId);
+
+    assertThat(itemInfo.getContentGeneration()).hasValue(2L);
+    assertThat(itemInfo.getItemId().getContentGeneration()).hasValue(2L);
+    assertThat(itemInfo.getSize()).isEqualTo(22L);
+    verify(mockStorage)
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class));
+    verify(mockStorage, never())
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 0L)), any(Storage.BlobGetOption[].class));
+  }
+
+  @Test
   void openReadChannel_gcsObjectExists_returnsChannelWithCorrectSizeAndContent()
       throws IOException {
     String objectData = "hello world";
@@ -385,6 +528,230 @@ class GcsClientImplTest {
         .isEqualTo(objectData.length()); // Call twice to cover cached size branch
     assertThat(bytesRead).isEqualTo(objectData.length());
     assertThat(new String(buffer.array(), UTF_8)).isEqualTo(objectData);
+  }
+
+  @Test
+  void openReadChannel_pinnedGeneration_sizeThenRandomReadUsesPinnedGeneration()
+      throws IOException {
+    String pinnedPayload = "version-one";
+    String livePayload = "version-two";
+    Blob pinnedBlob = createVersionedBlob(TEST_BUCKET, TEST_OBJECT, 1L, pinnedPayload.length());
+    Blob liveBlob = createVersionedBlob(TEST_BUCKET, TEST_OBJECT, 2L, livePayload.length());
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.get(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class)))
+        .thenReturn(liveBlob);
+    when(mockStorage.get(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)), any(Storage.BlobGetOption[].class)))
+        .thenReturn(pinnedBlob);
+    ReadChannel pinnedReadChannel = createMockReadChannel(pinnedPayload);
+    ReadChannel liveReadChannel = createMockReadChannel(livePayload);
+    when(mockStorage.reader(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(pinnedReadChannel);
+    when(mockStorage.reader(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 2L)), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(liveReadChannel);
+
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId pinnedItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(1L)
+            .build();
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setFileAccessPattern(FileAccessPattern.RANDOM).build();
+
+    try (SeekableByteChannel channel = clientWithMock.openReadChannel(pinnedItemId, readOptions)) {
+      assertThat(channel.size()).isEqualTo(pinnedPayload.length());
+
+      ByteBuffer buffer = ByteBuffer.allocate(pinnedPayload.length());
+      int bytesRead = channel.read(buffer);
+
+      assertThat(bytesRead).isEqualTo(pinnedPayload.length());
+      assertThat(new String(buffer.array(), UTF_8)).isEqualTo(pinnedPayload);
+    }
+
+    verify(mockStorage)
+        .reader(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 1L)), any(Storage.BlobSourceOption[].class));
+    verify(mockStorage, never())
+        .reader(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 2L)), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void openReadChannel_zeroContentGeneration_sizeAndRandomReadUseLiveObject() throws IOException {
+    String livePayload = "version-two";
+    Blob liveBlob = createVersionedBlob(TEST_BUCKET, TEST_OBJECT, 2L, livePayload.length());
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.get(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class)))
+        .thenReturn(liveBlob);
+    ReadChannel liveReadChannel = createMockReadChannel(livePayload);
+    when(mockStorage.reader(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 2L)), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(liveReadChannel);
+
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId zeroGenItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(0L)
+            .build();
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setFileAccessPattern(FileAccessPattern.RANDOM).build();
+
+    try (SeekableByteChannel channel = clientWithMock.openReadChannel(zeroGenItemId, readOptions)) {
+      assertThat(channel.size()).isEqualTo(livePayload.length());
+
+      ByteBuffer buffer = ByteBuffer.allocate(livePayload.length());
+      int bytesRead = channel.read(buffer);
+
+      assertThat(bytesRead).isEqualTo(livePayload.length());
+      assertThat(new String(buffer.array(), UTF_8)).isEqualTo(livePayload);
+    }
+
+    verify(mockStorage)
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class));
+    verify(mockStorage, never())
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 0L)), any(Storage.BlobGetOption[].class));
+    verify(mockStorage)
+        .reader(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 2L)), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void openReadChannel_zeroContentGeneration_defaultAutoSequentialSizeThenReadUsesLiveObject()
+      throws IOException {
+    String livePayload = "version-two";
+    Blob liveBlob = createVersionedBlob(TEST_BUCKET, TEST_OBJECT, 2L, livePayload.length());
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.get(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class)))
+        .thenReturn(liveBlob);
+    ReadChannel unreadUnversionedChannel = mock(ReadChannel.class);
+    when(unreadUnversionedChannel.isOpen()).thenReturn(true);
+    ReadChannel liveReadChannel = createMockReadChannel(livePayload);
+    when(mockStorage.reader(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(unreadUnversionedChannel);
+    when(mockStorage.reader(
+            eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 2L)), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(liveReadChannel);
+
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId zeroGenItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(0L)
+            .build();
+    GcsReadOptions defaultOptions = GcsReadOptions.builder().build();
+
+    try (SeekableByteChannel channel =
+        clientWithMock.openReadChannel(zeroGenItemId, defaultOptions)) {
+      assertThat(channel.size()).isEqualTo(livePayload.length());
+
+      ByteBuffer buffer = ByteBuffer.allocate(livePayload.length());
+      int bytesRead = channel.read(buffer);
+
+      assertThat(bytesRead).isEqualTo(livePayload.length());
+      assertThat(new String(buffer.array(), UTF_8)).isEqualTo(livePayload);
+    }
+
+    verify(unreadUnversionedChannel).close();
+    verify(unreadUnversionedChannel, never()).read(any(ByteBuffer.class));
+    verify(mockStorage)
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), any(Storage.BlobGetOption[].class));
+    verify(mockStorage, never())
+        .get(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 0L)), any(Storage.BlobGetOption[].class));
+    verify(mockStorage, never())
+        .reader(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 0L)), any(Storage.BlobSourceOption[].class));
+    verify(mockStorage)
+        .reader(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT, 2L)), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void
+      getGcsItemInfo_negativeContentGeneration_throwsIllegalArgumentExceptionWithoutCallingStorage() {
+    Storage mockStorage = mock(Storage.class);
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId negativeGenItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(-1L)
+            .build();
+
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class, () -> clientWithMock.getGcsItemInfo(negativeGenItemId));
+
+    assertThat(e).hasMessageThat().contains("contentGeneration");
+    verifyNoInteractions(mockStorage);
+  }
+
+  @Test
+  void
+      openReadChannel_negativeContentGeneration_throwsIllegalArgumentExceptionWithoutCallingStorage() {
+    Storage mockStorage = mock(Storage.class);
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId negativeGenItemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(TEST_OBJECT)
+            .setContentGeneration(-1L)
+            .build();
+
+    IllegalArgumentException sequentialException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                clientWithMock.openReadChannel(
+                    negativeGenItemId, GcsReadOptions.builder().build()));
+    IllegalArgumentException randomException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                clientWithMock.openReadChannel(
+                    negativeGenItemId,
+                    GcsReadOptions.builder()
+                        .setFileAccessPattern(FileAccessPattern.RANDOM)
+                        .build()));
+    assertThat(sequentialException).hasMessageThat().contains("contentGeneration");
+    assertThat(randomException).hasMessageThat().contains("contentGeneration");
+    verifyNoInteractions(mockStorage);
+  }
+
+  private static Blob createVersionedBlob(
+      String bucket, String object, long generation, long size) {
+    Blob blob = mock(Blob.class);
+    when(blob.getBucket()).thenReturn(bucket);
+    when(blob.getName()).thenReturn(object);
+    when(blob.getGeneration()).thenReturn(generation);
+    when(blob.getSize()).thenReturn(size);
+    return blob;
+  }
+
+  private static ReadChannel createMockReadChannel(String content) throws IOException {
+    byte[] data = content.getBytes(UTF_8);
+    AtomicInteger offset = new AtomicInteger(0);
+    ReadChannel mockReadChannel = mock(ReadChannel.class);
+    when(mockReadChannel.isOpen()).thenReturn(true);
+    when(mockReadChannel.read(any(ByteBuffer.class)))
+        .thenAnswer(
+            invocation -> {
+              int currentOffset = offset.get();
+              if (currentOffset >= data.length) {
+                return -1;
+              }
+              ByteBuffer dst = invocation.getArgument(0);
+              int bytesToCopy = Math.min(dst.remaining(), data.length - currentOffset);
+              dst.put(data, currentOffset, bytesToCopy);
+              offset.addAndGet(bytesToCopy);
+              return bytesToCopy;
+            });
+    return mockReadChannel;
   }
 
   @Test
