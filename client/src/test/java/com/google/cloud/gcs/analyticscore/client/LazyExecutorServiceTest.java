@@ -272,4 +272,87 @@ class LazyExecutorServiceTest {
         UnsupportedOperationException.class,
         () -> executorService.invokeAny(Collections.emptyList(), 10, SECONDS));
   }
+
+  @Test
+  void awaitTermination_whenUnitIsNull_throwsNullPointerException() {
+    NullPointerException runningException =
+        assertThrows(NullPointerException.class, () -> executorService.awaitTermination(0, null));
+    executorService.shutdown();
+    NullPointerException shutdownException =
+        assertThrows(NullPointerException.class, () -> executorService.awaitTermination(10, null));
+
+    assertThat(runningException).hasMessageThat().isEqualTo("unit should not be null");
+    assertThat(shutdownException).hasMessageThat().isEqualTo("unit should not be null");
+  }
+
+  @Test
+  void getWithTimeout_whenUnitIsNull_throwsWithoutRunningTask() throws Exception {
+    Future<String> future = executorService.submit(this::createCallableTask);
+
+    NullPointerException exception =
+        assertThrows(NullPointerException.class, () -> future.get(10, null));
+
+    assertThat(exception).hasMessageThat().isEqualTo("unit should not be null");
+    assertThat(executed.get()).isFalse();
+    assertThat(future.isDone()).isFalse();
+    assertThat(future.get(10, SECONDS)).isEqualTo("success");
+    assertThat(executed.get()).isTrue();
+  }
+
+  @Test
+  void getWithTimeout_whenUnitIsNullAndTimeoutZero_throwsNullPointerException() {
+    Future<String> future = executorService.submit(this::createCallableTask);
+
+    NullPointerException zeroTimeoutException =
+        assertThrows(NullPointerException.class, () -> future.get(0, null));
+    NullPointerException negativeTimeoutException =
+        assertThrows(NullPointerException.class, () -> future.get(-1, null));
+
+    assertThat(zeroTimeoutException).hasMessageThat().isEqualTo("unit should not be null");
+    assertThat(negativeTimeoutException).hasMessageThat().isEqualTo("unit should not be null");
+    assertThat(executed.get()).isFalse();
+  }
+
+  @Test
+  void getWithTimeout_whenUnitIsNullAndInterrupted_keepsInterruptStatus() {
+    Future<String> future = executorService.submit(this::createCallableTask);
+    Thread.currentThread().interrupt();
+
+    NullPointerException exception;
+    boolean wasInterrupted;
+    try {
+      exception = assertThrows(NullPointerException.class, () -> future.get(10, null));
+    } finally {
+      wasInterrupted = Thread.interrupted();
+    }
+
+    assertThat(exception).hasMessageThat().isEqualTo("unit should not be null");
+    assertThat(wasInterrupted).isTrue();
+    assertThat(executed.get()).isFalse();
+  }
+
+  @Test
+  void getWithTimeout_whenUnitIsNullAfterShutdownNow_throwsNullPointerException() {
+    Future<String> future = executorService.submit(this::createCallableTask);
+    executorService.shutdownNow();
+
+    NullPointerException exception =
+        assertThrows(NullPointerException.class, () -> future.get(10, null));
+
+    assertThat(exception).hasMessageThat().isEqualTo("unit should not be null");
+    assertThat(future.isCancelled()).isFalse();
+    assertThat(future.isDone()).isFalse();
+    assertThat(executed.get()).isFalse();
+  }
+
+  @Test
+  void getWithTimeout_whenUnitIsNullAndTaskDone_throwsNullPointerException() throws Exception {
+    Future<String> future = executorService.submit(this::createCallableTask);
+    future.get();
+
+    NullPointerException exception =
+        assertThrows(NullPointerException.class, () -> future.get(10, null));
+
+    assertThat(exception).hasMessageThat().isEqualTo("unit should not be null");
+  }
 }
