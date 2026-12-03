@@ -265,9 +265,24 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
   @Override
   public void readVectored(List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate)
       throws IOException {
+    submitVectoredRanges(ranges, allocate, /* prefetch= */ false);
+  }
+
+  @Override
+  public void prefetchVectored(List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate)
+      throws IOException {
+    submitVectoredRanges(ranges, allocate, /* prefetch= */ true);
+  }
+
+  private void submitVectoredRanges(
+      List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate, boolean prefetch) {
+    GcsAnalyticsCoreTelemetryConstants.Operation operationType =
+        prefetch
+            ? GcsAnalyticsCoreTelemetryConstants.Operation.PREFETCH_VECTORED_READ
+            : GcsAnalyticsCoreTelemetryConstants.Operation.VECTORED_READ;
     Operation operation =
         Operation.builder()
-            .setName(GcsAnalyticsCoreTelemetryConstants.Operation.VECTORED_READ.name())
+            .setName(operationType.name())
             .setDurationMetric(Metric.READ_DURATION)
             .setAttributes(COMMON_ATTRIBUTES)
             .build();
@@ -280,24 +295,54 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
       return;
     }
     ImmutableList<GcsObjectCombinedRange> combinedRanges =
-        VectoredIoUtil.mergeGcsObjectRanges(
-            pendingRanges,
-            vectoredReadOptions.getMaxMergeGap(),
-            vectoredReadOptions.getMaxMergeSize());
+        buildCombinedRanges(pendingRanges, prefetch, vectoredReadOptions);
 
     for (GcsObjectCombinedRange combinedRange : combinedRanges) {
-      var unused =
-          executorService.submit(
-              () -> {
-                readCombinedRange(combinedRange, allocate, operation);
-              });
+      executorService.execute(() -> readCombinedRange(combinedRange, allocate, operation));
     }
   }
 
+  /** Merges foreground ranges; keeps each prefetch range as its own read with its own buffer. */
+  static ImmutableList<GcsObjectCombinedRange> buildCombinedRanges(
+      ImmutableList<GcsObjectRange> pendingRanges,
+      boolean prefetch,
+      GcsVectoredReadOptions vectoredReadOptions) {
+    if (!prefetch) {
+      return VectoredIoUtil.mergeGcsObjectRanges(
+          pendingRanges,
+          vectoredReadOptions.getMaxMergeGap(),
+          vectoredReadOptions.getMaxMergeSize());
+    }
+    ImmutableList.Builder<GcsObjectCombinedRange> singleRanges =
+        ImmutableList.builderWithExpectedSize(pendingRanges.size());
+    for (GcsObjectRange range : pendingRanges) {
+      singleRanges.add(
+          GcsObjectCombinedRange.builder()
+              .setOffset(range.getOffset())
+              .setLength(range.getLength())
+              .setUnderlyingRanges(ImmutableList.of(range))
+              .build());
+    }
+    return singleRanges.build();
+  }
+
+  static boolean allRangesDone(GcsObjectCombinedRange combinedObjectRange) {
+    for (GcsObjectRange child : combinedObjectRange.getUnderlyingRanges()) {
+      if (!child.getByteBufferFuture().isDone()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Reads {@code combinedObjectRange} unless every child range is already done. */
   void readCombinedRange(
       GcsObjectCombinedRange combinedObjectRange,
       IntFunction<ByteBuffer> allocate,
       Operation operation) {
+    if (allRangesDone(combinedObjectRange)) {
+      return;
+    }
     telemetry.measure(
         operation,
         recorder -> {
@@ -345,6 +390,9 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
             completeWithException(
                 combinedObjectRange,
                 isNotFoundStorageException(e) ? createFileNotFoundException(e) : e);
+          } catch (Error e) {
+            completeWithException(combinedObjectRange, e);
+            throw e;
           }
           return null;
         });
