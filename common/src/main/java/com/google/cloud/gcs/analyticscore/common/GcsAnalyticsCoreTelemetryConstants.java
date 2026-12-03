@@ -72,6 +72,7 @@ public class GcsAnalyticsCoreTelemetryConstants {
     READ_TAIL,
     OPEN,
     VECTORED_READ,
+    PREFETCH_VECTORED_READ,
     WRITE,
     CREATE,
     WRITE_CLOSE,
