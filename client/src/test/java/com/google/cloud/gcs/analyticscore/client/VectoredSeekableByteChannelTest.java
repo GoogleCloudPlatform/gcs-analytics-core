@@ -17,7 +17,9 @@
 package com.google.cloud.gcs.analyticscore.client;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
@@ -31,6 +33,16 @@ class VectoredSeekableByteChannelTest {
   void getItemInfo_defaultImplementation_returnsNull() throws Exception {
     try (VectoredSeekableByteChannel channel = new NoOpVectoredChannel()) {
       assertThat(channel.getItemInfo()).isNull();
+    }
+  }
+
+  @Test
+  void prefetchVectored_defaultImplementation_throwsUnsupportedOperationException()
+      throws Exception {
+    try (NoOpVectoredChannel channel = new NoOpVectoredChannel()) {
+      assertThrows(
+          UnsupportedOperationException.class,
+          () -> channel.prefetchVectored(ImmutableList.of(), ByteBuffer::allocate));
     }
   }
 

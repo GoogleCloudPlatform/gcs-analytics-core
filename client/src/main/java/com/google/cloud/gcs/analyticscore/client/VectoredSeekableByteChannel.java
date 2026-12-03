@@ -33,6 +33,30 @@ public interface VectoredSeekableByteChannel extends SeekableByteChannel {
   void readVectored(List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate)
       throws IOException;
 
+  /**
+   * Fetches the provided ranges from the object in the background, ahead of the reads that ask for
+   * them.
+   *
+   * <p>An implementation reads the bytes from the object. It does not serve them from a cache or
+   * pass them through read optimizers, because the caller may have registered each range's future
+   * in that cache, and a range served from the cache would then wait on its own future. It also
+   * does not merge ranges, so no range's buffer holds bytes outside that range.
+   *
+   * <p>When this method returns, each range's future is done or a background read completes it
+   * later. When this method throws, some futures may be left incomplete, and the caller must
+   * complete them.
+   *
+   * @param ranges speculative ranges to fetch in the background
+   * @param allocate function to allocate each range's {@link ByteBuffer}
+   * @throws IOException on any IO failure
+   * @throws UnsupportedOperationException if this channel does not support prefetching, which is
+   *     the default
+   */
+  default void prefetchVectored(List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate)
+      throws IOException {
+    throw new UnsupportedOperationException("This channel does not support prefetching");
+  }
+
   /** Returns the item metadata info if available, or null. */
   @Nullable
   default GcsItemInfo getItemInfo() {
