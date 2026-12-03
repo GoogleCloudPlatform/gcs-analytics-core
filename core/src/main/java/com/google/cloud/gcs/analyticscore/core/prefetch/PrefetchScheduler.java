@@ -1,0 +1,235 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.google.cloud.gcs.analyticscore.core.prefetch;
+
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.collect.ImmutableList.toImmutableList;
+
+import com.google.cloud.gcs.analyticscore.client.GcsItemId;
+import com.google.cloud.gcs.analyticscore.client.GcsObjectRange;
+import com.google.cloud.gcs.analyticscore.client.PrefetchBufferCache;
+import com.google.cloud.gcs.analyticscore.client.VectoredSeekableByteChannel;
+import com.google.common.collect.DiscreteDomain;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Range;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Schedules and cancels speculative range requests for a single open stream against {@link
+ * PrefetchBufferCache}.
+ *
+ * <p>A requested range is skipped when one range in {@link PrefetchBufferCache}, cached or in
+ * flight, covers all of it. Any other range is fetched whole, even when the cache already holds
+ * some of its bytes. The cache drops a range once all of it has been read, so a column chunk
+ * fetched next to its cached dictionary page is still served after the dictionary page is read.
+ *
+ * <p>This class is thread-safe.
+ */
+final class PrefetchScheduler implements AutoCloseable {
+
+  /**
+   * The longest range that one request fetches into one buffer. Some JVMs reserve header words in
+   * every array, so this is the largest array length that all of them can allocate.
+   */
+  private static final long MAX_RANGE_BYTES = Integer.MAX_VALUE - 8;
+
+  private static final Comparator<Range<Long>> BY_START_THEN_LONGEST_FIRST =
+      Comparator.<Range<Long>, Long>comparing(Range::lowerEndpoint)
+          .thenComparing(Range::upperEndpoint, Comparator.reverseOrder());
+
+  private final GcsItemId itemId;
+  private final PrefetchBufferCache bufferCache;
+  private final PrefetchBufferCache.RegisteredStream registeredStream;
+  private final long maxRangeBytes;
+  private final long maxMergeBytes;
+  // The fetches that no reader waits on yet. Futures compare by identity, so two fetches of the
+  // same bytes are two entries.
+  private final ConcurrentHashMap.KeySetView<CompletableFuture<ByteBuffer>, Boolean>
+      cancellableFetches = ConcurrentHashMap.newKeySet();
+
+  /**
+   * @param maxMergeBytes the longest range that touching ranges are joined into; a single range
+   *     longer than this is still fetched whole when it fits in the cache
+   */
+  PrefetchScheduler(GcsItemId itemId, PrefetchBufferCache bufferCache, long maxMergeBytes) {
+    this.itemId = checkNotNull(itemId, "itemId cannot be null");
+    this.bufferCache = checkNotNull(bufferCache, "bufferCache cannot be null");
+    this.registeredStream = bufferCache.registerStream(itemId);
+    this.maxRangeBytes = Math.min(MAX_RANGE_BYTES, bufferCache.getMaxSizeBytes());
+    this.maxMergeBytes = Math.min(maxMergeBytes, maxRangeBytes);
+  }
+
+  /**
+   * Schedules speculative reads for the bytes of the given ranges that lie inside the file.
+   *
+   * <p>A range is skipped when one cached range already covers it, or when it is longer than the
+   * cache's byte limit (or {@code MAX_RANGE_BYTES}). Touching ranges are fetched as one range while
+   * the joined range stays within {@code maxMergeBytes}.
+   *
+   * @param byteRanges byte ranges of the object, in any order
+   * @param fileSize the size of the object; bytes outside {@code [0, fileSize)} are not fetched
+   * @return {@code true} if every in-file range is cached or fetched, or {@code false} if a range
+   *     was too long, the cache did not store a fetch, or {@code source} threw. A fetch that fails
+   *     after this method returns is not reported here: the cache drops its range, and a read of
+   *     those bytes goes to the object.
+   * @throws IllegalArgumentException if {@code fileSize} is negative
+   */
+  boolean schedule(
+      VectoredSeekableByteChannel source, Collection<Range<Long>> byteRanges, long fileSize) {
+    checkArgument(fileSize >= 0, "fileSize must not be negative: %s", fileSize);
+    Range<Long> file = Range.closedOpen(0L, fileSize);
+    List<Range<Long>> uncachedRanges = new ArrayList<>(byteRanges.size());
+    boolean skippedTooLong = false;
+    for (Range<Long> range : byteRanges) {
+      if (!range.isConnected(file)) {
+        continue;
+      }
+      Range<Long> rangeInFile = range.intersection(file).canonical(DiscreteDomain.longs());
+      if (rangeInFile.isEmpty()) {
+        continue;
+      }
+      if (lengthOf(rangeInFile) > maxRangeBytes) {
+        skippedTooLong = true;
+      } else if (!isCovered(rangeInFile)) {
+        uncachedRanges.add(rangeInFile);
+      }
+    }
+    // A cache reader waits on a registered range without a timeout, so every registered range must
+    // complete, even when scheduling fails part way. Every fetch is created before any of them is
+    // registered, so a failure can fail all of them.
+    ImmutableList<GcsObjectRange> fetches = newFetches(joinTouching(uncachedRanges));
+    try {
+      List<GcsObjectRange> registeredFetches = new ArrayList<>(fetches.size());
+      for (GcsObjectRange fetch : fetches) {
+        if (register(fetch)) {
+          registeredFetches.add(fetch);
+        }
+      }
+      if (!registeredFetches.isEmpty()) {
+        source.prefetchVectored(registeredFetches, ByteBuffer::allocate);
+      }
+      return !skippedTooLong && registeredFetches.size() == fetches.size();
+    } catch (IOException | RuntimeException e) {
+      failIncompleteRanges(fetches, e);
+      return false;
+    } catch (Error e) {
+      failIncompleteRanges(fetches, e);
+      throw e;
+    }
+  }
+
+  /**
+   * Joins touching or overlapping ranges while the joined range stays within {@code maxMergeBytes},
+   * and drops a range that lies inside the range before it.
+   */
+  private ImmutableList<Range<Long>> joinTouching(List<Range<Long>> ranges) {
+    ranges.sort(BY_START_THEN_LONGEST_FIRST);
+    ImmutableList.Builder<Range<Long>> joinedRanges = ImmutableList.builder();
+    Range<Long> current = null;
+    for (Range<Long> next : ranges) {
+      if (current == null) {
+        current = next;
+      } else if (current.encloses(next)) {
+        continue;
+      } else if (current.isConnected(next) && lengthOf(current.span(next)) <= maxMergeBytes) {
+        current = current.span(next);
+      } else {
+        joinedRanges.add(current);
+        current = next;
+      }
+    }
+    if (current != null) {
+      joinedRanges.add(current);
+    }
+    return joinedRanges.build();
+  }
+
+  private static ImmutableList<GcsObjectRange> newFetches(List<Range<Long>> ranges) {
+    return ranges.stream()
+        .map(
+            range ->
+                GcsObjectRange.builder()
+                    .setOffset(range.lowerEndpoint())
+                    .setLength(Math.toIntExact(lengthOf(range)))
+                    .setByteBufferFuture(new CompletableFuture<>())
+                    .build())
+        .collect(toImmutableList());
+  }
+
+  /** Offers the fetch to the cache and returns whether the cache stored its range. */
+  private boolean register(GcsObjectRange fetch) {
+    CompletableFuture<ByteBuffer> fetchFuture = fetch.getByteBufferFuture();
+    Runnable stopTracking = () -> cancellableFetches.remove(fetchFuture);
+    // The fetch is tracked before the cache can hand the range to a reader. A reader that starts
+    // waiting on the fetch stops the tracking, so cancelAll() leaves that fetch running.
+    cancellableFetches.add(fetchFuture);
+    CompletableFuture<ByteBuffer> unused =
+        fetchFuture.whenComplete((data, error) -> stopTracking.run());
+    boolean stored =
+        registeredStream.registerRange(
+            fetch.getOffset(), fetch.getLength(), fetchFuture, stopTracking);
+    if (!stored) {
+      stopTracking.run();
+    }
+    return stored;
+  }
+
+  private static void failIncompleteRanges(List<GcsObjectRange> ranges, Throwable failure) {
+    for (GcsObjectRange range : ranges) {
+      range.getByteBufferFuture().completeExceptionally(failure);
+    }
+  }
+
+  private boolean isCovered(Range<Long> range) {
+    return bufferCache.isCovered(itemId, range.lowerEndpoint(), (int) lengthOf(range));
+  }
+
+  private static long lengthOf(Range<Long> range) {
+    return range.upperEndpoint() - range.lowerEndpoint();
+  }
+
+  /**
+   * Cancels every outstanding speculative request that no reader waits on, which removes its range
+   * from the cache. A download that has already started still runs to its end, and its bytes are
+   * dropped.
+   */
+  void cancelAll() {
+    for (CompletableFuture<ByteBuffer> fetchFuture : cancellableFetches) {
+      // Only the thread that removes the fetch cancels it; a reader promoting it after removal
+      // sees a cancelled future and falls back to reading from the object.
+      if (cancellableFetches.remove(fetchFuture)) {
+        fetchFuture.cancel(/* mayInterruptIfRunning= */ false);
+      }
+    }
+  }
+
+  @Override
+  public void close() {
+    // The stream closes first, so a schedule() call that runs at the same time cannot register a
+    // range after the cancel.
+    registeredStream.close();
+    cancelAll();
+  }
+}

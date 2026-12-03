@@ -16,6 +16,7 @@
 package com.google.cloud.gcs.analyticscore.client;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 
 import com.google.api.core.ApiFuture;
 import com.google.api.core.ApiFutureCallback;
@@ -193,6 +194,19 @@ class GcsBidiReadChannel extends GcsReadChannel {
   @Override
   public void readVectored(List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate)
       throws IOException {
+    readVectoredRanges(ranges, allocate, /* prefetch= */ false);
+  }
+
+  /** Reads prefetch ranges through the bidi read session without merging ranges. */
+  @Override
+  public void prefetchVectored(List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate)
+      throws IOException {
+    readVectoredRanges(ranges, allocate, /* prefetch= */ true);
+  }
+
+  private void readVectoredRanges(
+      List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate, boolean prefetch)
+      throws IOException {
     if (closed) {
       ClosedChannelException e =
           new ClosedChannelException() {
@@ -207,7 +221,9 @@ class GcsBidiReadChannel extends GcsReadChannel {
       throw e;
     }
     ImmutableList<GcsObjectRange> pendingRanges =
-        VectoredIoUtil.completeDegenerateRanges(ranges, itemId);
+        VectoredIoUtil.completeDegenerateRanges(ranges, itemId).stream()
+            .filter(range -> !range.getByteBufferFuture().isDone())
+            .collect(toImmutableList());
     if (pendingRanges.isEmpty()) {
       return;
     }
@@ -222,10 +238,7 @@ class GcsBidiReadChannel extends GcsReadChannel {
     }
     GcsVectoredReadOptions vectoredReadOptions = readOptions.getGcsVectoredReadOptions();
     ImmutableList<GcsObjectCombinedRange> combinedRanges =
-        VectoredIoUtil.mergeGcsObjectRanges(
-            pendingRanges,
-            vectoredReadOptions.getMaxMergeGap(),
-            vectoredReadOptions.getMaxMergeSize());
+        buildCombinedRanges(pendingRanges, prefetch, vectoredReadOptions);
     for (GcsObjectCombinedRange combinedRange : combinedRanges) {
       try {
         readAndAttachCallback(combinedRange, session, allocate);
@@ -417,6 +430,10 @@ class GcsBidiReadChannel extends GcsReadChannel {
       IntFunction<ByteBuffer> allocate)
       throws IOException {
     try (DisposableByteString dbs = disposableByteString) {
+      // Every child range may have been cancelled while the read was in flight.
+      if (allRangesDone(combinedRange)) {
+        return;
+      }
       ByteString byteString = dbs.byteString();
       int bytesRead = byteString.size();
       if (bytesRead > combinedRange.getLength()) {

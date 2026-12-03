@@ -24,10 +24,12 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.api.core.ApiFuture;
 import com.google.api.core.ApiFutures;
+import com.google.api.core.SettableApiFuture;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.BlobInfo;
@@ -112,6 +114,83 @@ class GcsBidiReadChannelTest {
     assertThat(result).isNotNull();
     assertThat(result.remaining()).isEqualTo(10);
     assertThat(result.get(0)).isEqualTo((byte) 1);
+  }
+
+  @Test
+  void prefetchVectored_success_readsThroughBidiSession() throws Exception {
+    GcsObjectRange range =
+        GcsObjectRange.builder()
+            .setOffset(0)
+            .setLength(10)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+    byte[] data = new byte[10];
+    Arrays.fill(data, (byte) 1);
+    when(blobReadSession.readAs(any()))
+        .thenReturn(ApiFutures.immediateFuture(disposableByteString));
+    when(disposableByteString.byteString()).thenReturn(ByteString.copyFrom(data));
+
+    reader.prefetchVectored(Arrays.asList(range), ByteBuffer::allocate);
+
+    assertThat(range.getByteBufferFuture().get().get(0)).isEqualTo((byte) 1);
+  }
+
+  @Test
+  void prefetchVectored_rangesWithinMergeGap_issuesSeparateReads() throws Exception {
+    GcsBidiReadChannel mergingReader = newReaderWithMergeOptions(/* maxMergeGap= */ 100);
+    GcsObjectRange first = newRange(/* offset= */ 10, /* length= */ 4);
+    GcsObjectRange second = newRange(/* offset= */ 16, /* length= */ 4);
+    when(blobReadSession.readAs(any()))
+        .thenReturn(ApiFutures.immediateFuture(disposableByteString));
+    when(disposableByteString.byteString()).thenReturn(sequentialBytes(10, 4));
+
+    mergingReader.prefetchVectored(Arrays.asList(first, second), ByteBuffer::allocate);
+
+    verify(blobReadSession, times(2)).readAs(any());
+  }
+
+  @Test
+  void prefetchVectored_cancelledWhileInFlight_skipsAllocation() throws Exception {
+    GcsObjectRange range = newRange(/* offset= */ 0, /* length= */ 10);
+    SettableApiFuture<DisposableByteString> rpcFuture = SettableApiFuture.create();
+    when(blobReadSession.readAs(any())).thenReturn(rpcFuture);
+    when(disposableByteString.byteString()).thenReturn(sequentialBytes(0, 10));
+    AtomicInteger allocations = new AtomicInteger();
+
+    reader.prefetchVectored(
+        Arrays.asList(range),
+        size -> {
+          allocations.incrementAndGet();
+          return ByteBuffer.allocate(size);
+        });
+    range.getByteBufferFuture().cancel(/* mayInterruptIfRunning= */ false);
+    rpcFuture.set(disposableByteString);
+
+    assertThat(allocations.get()).isEqualTo(0);
+  }
+
+  @Test
+  void prefetchVectored_cancelledWhileInFlight_releasesTheResponse() throws Exception {
+    GcsObjectRange range = newRange(/* offset= */ 0, /* length= */ 10);
+    SettableApiFuture<DisposableByteString> rpcFuture = SettableApiFuture.create();
+    when(blobReadSession.readAs(any())).thenReturn(rpcFuture);
+    when(disposableByteString.byteString()).thenReturn(sequentialBytes(0, 10));
+
+    reader.prefetchVectored(Arrays.asList(range), ByteBuffer::allocate);
+    range.getByteBufferFuture().cancel(/* mayInterruptIfRunning= */ false);
+    rpcFuture.set(disposableByteString);
+
+    verify(disposableByteString).close();
+  }
+
+  @Test
+  void prefetchVectored_rangeAlreadyCancelled_issuesNoReadAndSkipsSessionWait() throws Exception {
+    GcsObjectRange range = newRange(/* offset= */ 0, /* length= */ 10);
+    range.getByteBufferFuture().cancel(/* mayInterruptIfRunning= */ false);
+
+    reader.prefetchVectored(Arrays.asList(range), ByteBuffer::allocate);
+
+    verifyNoInteractions(sessionFuture, blobReadSession);
   }
 
   @Test
