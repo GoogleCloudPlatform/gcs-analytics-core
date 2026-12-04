@@ -184,6 +184,9 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
   }
 
   private SdkMeterProvider getMeterProviderWithCloudMonitoringExporter(SdkKey key) {
+    if (key.exportInterval.compareTo(Duration.ZERO) <= 0) {
+      throw new IllegalArgumentException("Export interval must be positive: " + key.exportInterval);
+    }
     Resource resource =
         Resource.getDefault().merge(getGcpResource()).merge(getInstanceResource(key));
     SdkMeterProviderBuilder meterProviderBuilder = SdkMeterProvider.builder().setResource(resource);

@@ -20,7 +20,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
@@ -41,6 +40,12 @@ import io.opentelemetry.api.metrics.LongCounterBuilder;
 import io.opentelemetry.api.metrics.LongHistogram;
 import io.opentelemetry.api.metrics.LongHistogramBuilder;
 import io.opentelemetry.api.metrics.Meter;
+import io.opentelemetry.sdk.common.CompletableResultCode;
+import io.opentelemetry.sdk.metrics.InstrumentType;
+import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
+import io.opentelemetry.sdk.metrics.data.MetricData;
+import io.opentelemetry.sdk.metrics.export.MetricExporter;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -257,7 +262,11 @@ class OpenTelemetryReporterTest {
             .setExportIntervalSeconds(0)
             .build();
 
-    assertThrows(IllegalArgumentException.class, () -> new OpenTelemetryReporter(options));
+    try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
+        mockStatic(GoogleCloudMetricExporter.class)) {
+      assertThrows(IllegalArgumentException.class, () -> new OpenTelemetryReporter(options));
+      exporterMock.verifyNoInteractions();
+    }
   }
 
   @Test
@@ -401,7 +410,7 @@ class OpenTelemetryReporterTest {
     AtomicInteger exporterCreations = new AtomicInteger();
 
     try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
-        mockStatic(GoogleCloudMetricExporter.class, CALLS_REAL_METHODS)) {
+        mockStatic(GoogleCloudMetricExporter.class)) {
       exporterMock
           .when(
               () ->
@@ -411,7 +420,7 @@ class OpenTelemetryReporterTest {
                 if (exporterCreations.incrementAndGet() == 1) {
                   throw new IllegalStateException("Simulated exporter init failure");
                 }
-                return invocation.callRealMethod();
+                return new NoOpMetricExporter();
               });
 
       IllegalStateException exception =
@@ -511,5 +520,27 @@ class OpenTelemetryReporterTest {
         .setDurationMetric(TestMetric.of("testOp.duration", Metric.MetricType.DURATION))
         .setAttributes(Map.of("opId", opId))
         .build();
+  }
+
+  private static final class NoOpMetricExporter implements MetricExporter {
+    @Override
+    public AggregationTemporality getAggregationTemporality(InstrumentType instrumentType) {
+      return AggregationTemporality.CUMULATIVE;
+    }
+
+    @Override
+    public CompletableResultCode export(Collection<MetricData> metrics) {
+      return CompletableResultCode.ofSuccess();
+    }
+
+    @Override
+    public CompletableResultCode flush() {
+      return CompletableResultCode.ofSuccess();
+    }
+
+    @Override
+    public CompletableResultCode shutdown() {
+      return CompletableResultCode.ofSuccess();
+    }
   }
 }
