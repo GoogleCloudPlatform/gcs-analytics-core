@@ -41,11 +41,13 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
@@ -71,6 +73,7 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
   private static final Logger LOG =
       LoggerFactory.getLogger(CloudMonitoringOpenTelemetryProvider.class);
 
+  private static final String JVM_INSTANCE_SEED = UUID.randomUUID().toString();
   private static final ConcurrentHashMap<SdkKey, SdkEntry> SDK_ENTRIES = new ConcurrentHashMap<>();
 
   private final Duration exportInterval;
@@ -126,7 +129,7 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
         SDK_ENTRIES.compute(
             this.sdkKey,
             (key, existing) -> {
-              SdkEntry entry = (existing == null || existing.retired) ? new SdkEntry() : existing;
+              SdkEntry entry = existing == null ? new SdkEntry(key.deriveInstanceId()) : existing;
               entry.activeCount++;
               return entry;
             });
@@ -141,20 +144,33 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
     if (existingSdk != null) {
       return existingSdk;
     }
+    OpenTelemetrySdk sdkToDiscard = null;
     synchronized (sdkEntry.sdkInitLock) {
       if (closed.get() || sdkEntry.retired) {
         throw new IllegalStateException("CloudMonitoringOpenTelemetryProvider is closed");
       }
       if (sdkEntry.sdk == null) {
-        sdkEntry.sdk =
-            OpenTelemetrySdk.builder()
-                .setMeterProvider(
-                    getMeterProviderWithCloudMonitoringExporter(
-                        exportInterval, sdkEntry.instanceId))
-                .build();
+        OpenTelemetrySdk builtSdk = buildOpenTelemetrySdk(exportInterval, sdkEntry.instanceId);
+        if (closed.get() || sdkEntry.retired) {
+          sdkToDiscard = builtSdk;
+        } else {
+          sdkEntry.sdk = builtSdk;
+          return builtSdk;
+        }
+      } else {
+        return sdkEntry.sdk;
       }
-      return sdkEntry.sdk;
     }
+    IllegalStateException ise =
+        new IllegalStateException("CloudMonitoringOpenTelemetryProvider is closed");
+    try {
+      closeSdk(sdkToDiscard);
+    } catch (Throwable closeThrowable) {
+      if (closeThrowable != ise) {
+        ise.addSuppressed(closeThrowable);
+      }
+    }
+    throw ise;
   }
 
   @Override
@@ -166,9 +182,6 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
     SDK_ENTRIES.computeIfPresent(
         sdkKey,
         (key, entry) -> {
-          if (entry != sdkEntry) {
-            return entry;
-          }
           entry.activeCount--;
           if (entry.activeCount <= 0) {
             entry.retired = true;
@@ -210,7 +223,9 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
         closeAction.run();
       } catch (Throwable closeThrowable) {
         if (primaryError != null) {
-          primaryError.addSuppressed(closeThrowable);
+          if (closeThrowable != primaryError) {
+            primaryError.addSuppressed(closeThrowable);
+          }
         } else {
           primaryError = closeThrowable;
         }
@@ -220,10 +235,7 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
       if (primaryError instanceof Error) {
         throw (Error) primaryError;
       }
-      if (primaryError instanceof RuntimeException) {
-        throw (RuntimeException) primaryError;
-      }
-      throw new RuntimeException("Failed to close OpenTelemetrySdk", primaryError);
+      throw (RuntimeException) primaryError;
     }
   }
 
@@ -241,21 +253,64 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
     }
   }
 
+  private OpenTelemetrySdk buildOpenTelemetrySdk(Duration exportInterval, String instanceId) {
+    SdkMeterProvider meterProvider =
+        getMeterProviderWithCloudMonitoringExporter(exportInterval, instanceId);
+    try {
+      return buildOpenTelemetrySdkFromMeterProvider(meterProvider);
+    } catch (Throwable t) {
+      try {
+        meterProvider.close();
+      } catch (Throwable closeThrowable) {
+        if (closeThrowable != t) {
+          t.addSuppressed(closeThrowable);
+        }
+      }
+      throw t;
+    }
+  }
+
+  @VisibleForTesting
+  OpenTelemetrySdk buildOpenTelemetrySdkFromMeterProvider(SdkMeterProvider meterProvider) {
+    return OpenTelemetrySdk.builder().setMeterProvider(meterProvider).build();
+  }
+
+  @VisibleForTesting
+  void closeSdk(OpenTelemetrySdk sdk) {
+    sdk.close();
+  }
+
   private SdkMeterProvider getMeterProviderWithCloudMonitoringExporter(
       Duration exportInterval, String instanceId) {
     Resource resource =
         Resource.getDefault().merge(getGcpResource()).merge(getInstanceResource(instanceId));
     SdkMeterProviderBuilder meterProviderBuilder = SdkMeterProvider.builder().setResource(resource);
-    MetricExporter cloudExporter = createMetricExporter(getMetricConfiguration());
-    PeriodicMetricReader metricReader =
-        PeriodicMetricReader.builder(cloudExporter).setInterval(exportInterval).build();
+    MetricExporter cloudExporter = null;
+    PeriodicMetricReader metricReader = null;
+    try {
+      cloudExporter = createMetricExporter(getMetricConfiguration());
+      metricReader =
+          PeriodicMetricReader.builder(cloudExporter).setInterval(exportInterval).build();
 
-    // Dropping OTEL internal metrics to avoid high cardinality data points.
-    meterProviderBuilder.registerView(
-        InstrumentSelector.builder().setName("otel.sdk.*").build(),
-        View.builder().setAggregation(Aggregation.drop()).build());
+      // Dropping OTEL internal metrics to avoid high cardinality data points.
+      meterProviderBuilder.registerView(
+          InstrumentSelector.builder().setName("otel.sdk.*").build(),
+          View.builder().setAggregation(Aggregation.drop()).build());
 
-    return meterProviderBuilder.registerMetricReader(metricReader).build();
+      return meterProviderBuilder.registerMetricReader(metricReader).build();
+    } catch (Throwable t) {
+      AutoCloseable toClose = metricReader != null ? metricReader : cloudExporter;
+      if (toClose != null) {
+        try {
+          toClose.close();
+        } catch (Throwable closeThrowable) {
+          if (closeThrowable != t) {
+            t.addSuppressed(closeThrowable);
+          }
+        }
+      }
+      throw t;
+    }
   }
 
   private Resource getInstanceResource(String instanceId) {
@@ -305,6 +360,22 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
       this.credentialKey = CredentialKey.from(credentials);
     }
 
+    String deriveInstanceId() {
+      if (!credentialKey.isDeterministic()) {
+        return UUID.randomUUID().toString();
+      }
+      try {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        updateString(digest, JVM_INSTANCE_SEED);
+        updatePart(digest, projectId.orElse(null));
+        updateString(digest, exportInterval.toString());
+        credentialKey.updateDigest(digest);
+        return UUID.nameUUIDFromBytes(digest.digest()).toString();
+      } catch (NoSuchAlgorithmException e) {
+        throw new IllegalStateException("SHA-256 digest unavailable", e);
+      }
+    }
+
     @Override
     public boolean equals(Object o) {
       if (this == o) {
@@ -332,6 +403,10 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
   private interface CredentialKey {
     CredentialKey NULL_CREDENTIAL = new NullCredentialKey();
 
+    boolean isDeterministic();
+
+    void updateDigest(MessageDigest digest);
+
     static CredentialKey from(Credentials credentials) {
       if (credentials == null) {
         return NULL_CREDENTIAL;
@@ -355,13 +430,16 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
       }
       if (credentials instanceof ComputeEngineCredentials) {
         ComputeEngineCredentials ce = (ComputeEngineCredentials) credentials;
+        ComputeEngineCredentials.Builder ceBuilder = ce.toBuilder();
         // Avoid getAccount() and getUniverseDomain() directly because they may query the GCE
         // metadata server.
         return new ValueCredentialKey(
             ce.getClass(),
             copyOfSet(ce.getScopes()),
             ce.getQuotaProjectId(),
-            safeUniverseDomain(ce));
+            ceBuilder != null ? ceBuilder.getGoogleAuthTransport() : null,
+            ceBuilder != null ? ceBuilder.getBindingEnforcement() : null,
+            ceBuilder != null ? ceBuilder.getUniverseDomain() : null);
       }
       if (credentials instanceof ImpersonatedCredentials) {
         ImpersonatedCredentials imp = (ImpersonatedCredentials) credentials;
@@ -376,8 +454,9 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
             account,
             copyOfList(builder.getScopes()),
             copyOfList(builder.getDelegates()),
+            builder.getLifetime(),
             imp.getQuotaProjectId(),
-            safeUniverseDomain(imp),
+            builder.getUniverseDomain(),
             sourceKey);
       }
       if (credentials instanceof UserCredentials) {
@@ -403,11 +482,6 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
     }
 
     private static String safeUniverseDomain(GoogleCredentials credentials) {
-      if (credentials instanceof ComputeEngineCredentials
-          || credentials instanceof ImpersonatedCredentials) {
-        GoogleCredentials.Builder builder = credentials.toBuilder();
-        return builder != null ? builder.getUniverseDomain() : null;
-      }
       try {
         return credentials.getUniverseDomain();
       } catch (IOException e) {
@@ -448,7 +522,98 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
     }
   }
 
+  private static void updateInt(MessageDigest digest, int value) {
+    digest.update((byte) (value >>> 24));
+    digest.update((byte) (value >>> 16));
+    digest.update((byte) (value >>> 8));
+    digest.update((byte) value);
+  }
+
+  private static void updateString(MessageDigest digest, String value) {
+    byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+    updateInt(digest, bytes.length);
+    digest.update(bytes);
+  }
+
+  private static void updatePart(MessageDigest digest, Object part) {
+    if (part == null) {
+      digest.update((byte) 'N');
+      return;
+    }
+    if (part instanceof Class<?>) {
+      digest.update((byte) 'C');
+      updateString(digest, ((Class<?>) part).getName());
+      return;
+    }
+    if (part instanceof String) {
+      digest.update((byte) 'S');
+      updateString(digest, (String) part);
+      return;
+    }
+    if (part instanceof Boolean) {
+      digest.update((byte) 'B');
+      digest.update((byte) (((Boolean) part) ? 1 : 0));
+      return;
+    }
+    if (part instanceof Integer) {
+      digest.update((byte) 'I');
+      updateInt(digest, (Integer) part);
+      return;
+    }
+    if (part instanceof Enum<?>) {
+      digest.update((byte) 'E');
+      updateString(digest, part.getClass().getName());
+      updateString(digest, ((Enum<?>) part).name());
+      return;
+    }
+    if (part instanceof URI) {
+      digest.update((byte) 'U');
+      updateString(digest, part.toString());
+      return;
+    }
+    if (part instanceof Set<?>) {
+      digest.update((byte) 'T');
+      Set<?> set = (Set<?>) part;
+      updateInt(digest, set.size());
+      List<String> sorted = new ArrayList<>(set.size());
+      for (Object item : set) {
+        sorted.add(item == null ? null : item.toString());
+      }
+      sorted.sort(Comparator.nullsFirst(Comparator.naturalOrder()));
+      for (String item : sorted) {
+        updatePart(digest, item);
+      }
+      return;
+    }
+    if (part instanceof List<?>) {
+      digest.update((byte) 'L');
+      List<?> list = (List<?>) part;
+      updateInt(digest, list.size());
+      for (Object item : list) {
+        updatePart(digest, item);
+      }
+      return;
+    }
+    if (part instanceof CredentialKey) {
+      ((CredentialKey) part).updateDigest(digest);
+      return;
+    }
+    digest.update((byte) 'O');
+    updateString(digest, part.getClass().getName());
+    updateString(digest, part.toString());
+  }
+
   private static final class NullCredentialKey implements CredentialKey {
+    @Override
+    public boolean isDeterministic() {
+      return true;
+    }
+
+    @Override
+    public void updateDigest(MessageDigest digest) {
+      digest.update((byte) '0');
+    }
+
     @Override
     public boolean equals(Object o) {
       return o instanceof NullCredentialKey;
@@ -467,6 +632,25 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
     ValueCredentialKey(Object... parts) {
       this.parts = Collections.unmodifiableList(Arrays.asList(parts));
       this.hashCode = this.parts.hashCode();
+    }
+
+    @Override
+    public boolean isDeterministic() {
+      for (Object part : parts) {
+        if (part instanceof CredentialKey && !((CredentialKey) part).isDeterministic()) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    @Override
+    public void updateDigest(MessageDigest digest) {
+      digest.update((byte) 'V');
+      updateInt(digest, parts.size());
+      for (Object part : parts) {
+        updatePart(digest, part);
+      }
     }
 
     @Override
@@ -494,6 +678,17 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
     }
 
     @Override
+    public boolean isDeterministic() {
+      return false;
+    }
+
+    @Override
+    public void updateDigest(MessageDigest digest) {
+      throw new IllegalStateException(
+          "IdentityCredentialKey does not support deterministic hashing");
+    }
+
+    @Override
     public boolean equals(Object o) {
       if (this == o) {
         return true;
@@ -512,9 +707,13 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
 
   private static final class SdkEntry {
     private final Object sdkInitLock = new Object();
-    private final String instanceId = UUID.randomUUID().toString();
+    private final String instanceId;
     private int activeCount = 0;
     private volatile boolean retired = false;
     private volatile OpenTelemetrySdk sdk;
+
+    SdkEntry(String instanceId) {
+      this.instanceId = instanceId;
+    }
   }
 }

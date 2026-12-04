@@ -46,6 +46,7 @@ import java.net.URI;
 import java.nio.channels.WritableByteChannel;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -147,9 +148,10 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     this.statusExecutorServiceSupplier = initializeStatusExecutionServiceSupplier();
     this.telemetry =
         createTelemetry(fileSystemOptions.getAnalyticsCoreTelemetryOptions(), credentials);
+    GcsClient createdClient = null;
     try {
       this.cacheManager = new AnalyticsCacheManager(fileSystemOptions.getGcsCacheOptions());
-      this.gcsClient =
+      createdClient =
           telemetry.measure(
               GcsAnalyticsCoreTelemetryConstants.Operation.GCS_CLIENT_CREATE.name(),
               GcsAnalyticsCoreTelemetryConstants.Metric.GCS_CLIENT_CREATE_DURATION,
@@ -162,16 +164,24 @@ public class GcsFileSystemImpl implements GcsFileSystem {
                       telemetry,
                       cacheManager.getBucketPropertiesCache(),
                       fileSystemOptions.getGcsAuthOptions()));
+      this.gcsClient = createdClient;
+      this.flatStrategy = new FlatNamespaceStrategyImpl(createdClient);
+      this.hnsStrategy = new HierarchicalNamespaceStrategyImpl(createdClient);
     } catch (Throwable t) {
+      if (createdClient != null) {
+        try {
+          createdClient.close();
+        } catch (Throwable closeThrowable) {
+          recordFailure(t, closeThrowable);
+        }
+      }
       try {
         this.telemetry.close();
       } catch (Throwable closeThrowable) {
-        t.addSuppressed(closeThrowable);
+        recordFailure(t, closeThrowable);
       }
       throw t;
     }
-    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient);
-    this.hnsStrategy = new HierarchicalNamespaceStrategyImpl(this.gcsClient);
   }
 
   private static Credentials createCredentials(GcsFileSystemOptions fileSystemOptions) {
@@ -476,31 +486,94 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @Override
   public void close() {
-    ExecutorService readExecutorService = readExecutorServiceSupplier.get();
-    ExecutorService statusExecutorService = statusExecutorServiceSupplier.get();
-    readExecutorService.shutdown();
-    statusExecutorService.shutdown();
+    Throwable primaryFailure = null;
+    ExecutorService readExecutorService = null;
+    ExecutorService statusExecutorService = null;
     try {
-      // Wait a total of EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS for both thread pools to terminate.
-      long deadline =
-          System.nanoTime() + TimeUnit.SECONDS.toNanos(EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS);
-      // First, wait for the read executor service to terminate.
-      if (!readExecutorService.awaitTermination(
-          EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-        readExecutorService.shutdownNow();
-      }
-      // Then, wait for the status executor service to terminate, with the remaining time.
-      if (!statusExecutorService.awaitTermination(
-          Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
-        statusExecutorService.shutdownNow();
-      }
-    } catch (InterruptedException e) {
-      readExecutorService.shutdownNow();
-      statusExecutorService.shutdownNow();
-      Thread.currentThread().interrupt();
+      readExecutorService = readExecutorServiceSupplier.get();
+      readExecutorService.shutdown();
+    } catch (Throwable t) {
+      primaryFailure = recordFailure(primaryFailure, t);
     }
-    gcsClient.close();
-    telemetry.close();
+    try {
+      statusExecutorService = statusExecutorServiceSupplier.get();
+      statusExecutorService.shutdown();
+    } catch (Throwable t) {
+      primaryFailure = recordFailure(primaryFailure, t);
+    }
+    // Wait a total of EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS for both thread pools to terminate.
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS);
+    boolean interrupted = false;
+    if (readExecutorService != null) {
+      try {
+        // First, wait for the read executor service to terminate.
+        if (!readExecutorService.awaitTermination(
+            EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+          readExecutorService.shutdownNow();
+        }
+      } catch (InterruptedException e) {
+        interrupted = true;
+        primaryFailure = shutdownNowQuietly(readExecutorService, primaryFailure);
+        primaryFailure = shutdownNowQuietly(statusExecutorService, primaryFailure);
+        Thread.currentThread().interrupt();
+      } catch (Throwable t) {
+        primaryFailure = recordFailure(primaryFailure, t);
+      }
+    }
+    if (!interrupted && statusExecutorService != null) {
+      try {
+        // Then, wait for the status executor service to terminate, with the remaining time.
+        if (!statusExecutorService.awaitTermination(
+            Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+          statusExecutorService.shutdownNow();
+        }
+      } catch (InterruptedException e) {
+        primaryFailure = shutdownNowQuietly(readExecutorService, primaryFailure);
+        primaryFailure = shutdownNowQuietly(statusExecutorService, primaryFailure);
+        Thread.currentThread().interrupt();
+      } catch (Throwable t) {
+        primaryFailure = recordFailure(primaryFailure, t);
+      }
+    }
+    try {
+      gcsClient.close();
+    } catch (Throwable t) {
+      primaryFailure = recordFailure(primaryFailure, t);
+    }
+    try {
+      telemetry.close();
+    } catch (Throwable t) {
+      primaryFailure = recordFailure(primaryFailure, t);
+    }
+    if (primaryFailure != null) {
+      if (primaryFailure instanceof Error) {
+        throw (Error) primaryFailure;
+      }
+      throw (RuntimeException) primaryFailure;
+    }
+  }
+
+  private static Throwable shutdownNowQuietly(
+      @Nullable ExecutorService executorService, @Nullable Throwable primary) {
+    if (executorService == null) {
+      return primary;
+    }
+    try {
+      executorService.shutdownNow();
+    } catch (Throwable t) {
+      return recordFailure(primary, t);
+    }
+    return primary;
+  }
+
+  private static Throwable recordFailure(@Nullable Throwable primary, Throwable failure) {
+    if (primary == null) {
+      return failure;
+    }
+    if (failure != primary) {
+      primary.addSuppressed(failure);
+    }
+    return primary;
   }
 
   @Override
@@ -624,39 +697,51 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   static Telemetry createTelemetry(
       TelemetryOptions telemetryOptions, @Nullable Credentials credentials) {
-    ImmutableList.Builder<OperationListener> listeners = ImmutableList.builder();
-    telemetryOptions
-        .getLoggingTelemetryOptions()
-        .filter(LoggingTelemetryOptions::isEnabled)
-        .ifPresent(options -> listeners.add(new LoggingTelemetryReporter(options)));
-    telemetryOptions
-        .getOpenTelemetryOptions()
-        .filter(OpenTelemetryOptions::isEnabled)
-        .ifPresent(
-            options -> {
-              if (options.getProviderType() == OpenTelemetryOptions.ProviderType.CLOUD_MONITORING) {
-                if (credentials == null || credentials instanceof NoCredentials) {
-                  LOG.warn(
-                      "Skipping Cloud Monitoring OpenTelemetryReporter registration because"
-                          + " filesystem credentials are unauthenticated or unavailable.");
-                  return;
+    List<OperationListener> listeners = new ArrayList<>();
+    try {
+      telemetryOptions
+          .getLoggingTelemetryOptions()
+          .filter(LoggingTelemetryOptions::isEnabled)
+          .ifPresent(options -> listeners.add(new LoggingTelemetryReporter(options)));
+      telemetryOptions
+          .getOpenTelemetryOptions()
+          .filter(OpenTelemetryOptions::isEnabled)
+          .ifPresent(
+              options -> {
+                if (options.getProviderType()
+                    == OpenTelemetryOptions.ProviderType.CLOUD_MONITORING) {
+                  if (credentials == null || credentials instanceof NoCredentials) {
+                    LOG.warn(
+                        "Skipping Cloud Monitoring OpenTelemetryReporter registration because"
+                            + " filesystem credentials are unauthenticated or unavailable.");
+                    return;
+                  }
+                  if (credentials instanceof DownscopedCredentials) {
+                    LOG.warn(
+                        "Skipping Cloud Monitoring OpenTelemetryReporter registration because"
+                            + " downscoped credentials are restricted by a Credential Access"
+                            + " Boundary.");
+                    return;
+                  }
+                  listeners.add(new OpenTelemetryReporter(options, credentials));
+                } else {
+                  listeners.add(new OpenTelemetryReporter(options));
                 }
-                if (credentials instanceof DownscopedCredentials) {
-                  LOG.warn(
-                      "Skipping Cloud Monitoring OpenTelemetryReporter registration because"
-                          + " downscoped credentials are restricted by a Credential Access"
-                          + " Boundary.");
-                  return;
-                }
-                listeners.add(new OpenTelemetryReporter(options, credentials));
-              } else {
-                listeners.add(new OpenTelemetryReporter(options));
-              }
-            });
-    telemetryOptions
-        .getCustomTelemetryOptions()
-        .ifPresent(options -> listeners.addAll(options.getOperationListeners()));
-    return new Telemetry(listeners.build());
+              });
+      telemetryOptions
+          .getCustomTelemetryOptions()
+          .ifPresent(options -> listeners.addAll(options.getOperationListeners()));
+      return new Telemetry(listeners);
+    } catch (Throwable t) {
+      for (OperationListener listener : listeners) {
+        try {
+          listener.close();
+        } catch (Throwable closeThrowable) {
+          recordFailure(t, closeThrowable);
+        }
+      }
+      throw t;
+    }
   }
 
   @VisibleForTesting

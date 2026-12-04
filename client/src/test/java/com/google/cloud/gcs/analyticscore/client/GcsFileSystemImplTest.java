@@ -20,10 +20,25 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.*;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import com.google.auth.Credentials;
 import com.google.auth.http.HttpTransportFactory;
@@ -78,6 +93,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -3432,13 +3448,19 @@ class GcsFileSystemImplTest {
           .when(() -> GoogleCloudMetricExporter.createWithConfiguration(any()))
           .thenReturn(mockExporter);
 
-      try (GcsFileSystemImpl fs1 = new GcsFileSystemImpl(options);
-          GcsFileSystemImpl fs2 = new GcsFileSystemImpl(options)) {
+      GcsFileSystemImpl fs1 = new GcsFileSystemImpl(options);
+      boolean fs1Closed = false;
+      try (GcsFileSystemImpl fs2 = new GcsFileSystemImpl(options)) {
         mockedExporter.verify(
             () -> GoogleCloudMetricExporter.createWithConfiguration(any()), times(1));
 
         fs1.close();
+        fs1Closed = true;
         verify(mockExporter, never()).shutdown();
+      } finally {
+        if (!fs1Closed) {
+          fs1.close();
+        }
       }
       verify(mockExporter, times(1)).shutdown();
     }
@@ -3596,6 +3618,226 @@ class GcsFileSystemImplTest {
       assertThat(listeners).hasSize(1);
       assertThat(listeners.get(0)).isInstanceOf(OpenTelemetryReporter.class);
     }
+  }
+
+  @Test
+  void
+      constructor_withDistinctUserCredentialsOptionsAndCloudMonitoring_isolatesCloudMonitoringExporters() {
+    Map<String, String> properties1 =
+        ImmutableMap.of(
+            "gcs.analytics-core.auth.type", "USER_CREDENTIALS",
+            "gcs.analytics-core.auth.client-id", "test-client-id",
+            "gcs.analytics-core.auth.client-secret", "test-client-secret",
+            "gcs.analytics-core.auth.refresh-token", "distinct-fs-refresh-token-1",
+            "gcs.project-id", TEST_PROJECT);
+    Map<String, String> properties2 =
+        ImmutableMap.of(
+            "gcs.analytics-core.auth.type", "USER_CREDENTIALS",
+            "gcs.analytics-core.auth.client-id", "test-client-id",
+            "gcs.analytics-core.auth.client-secret", "test-client-secret",
+            "gcs.analytics-core.auth.refresh-token", "distinct-fs-refresh-token-2",
+            "gcs.project-id", TEST_PROJECT);
+    OpenTelemetryOptions openTelemetryOptions =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId(TEST_PROJECT)
+            .setExportIntervalSeconds(60)
+            .build();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder().setOpenTelemetryOptions(openTelemetryOptions).build();
+    GcsFileSystemOptions options1 =
+        GcsFileSystemOptions.createFromOptions(properties1, "gcs.").toBuilder()
+            .setAnalyticsCoreTelemetryOptions(telemetryOptions)
+            .build();
+    GcsFileSystemOptions options2 =
+        GcsFileSystemOptions.createFromOptions(properties2, "gcs.").toBuilder()
+            .setAnalyticsCoreTelemetryOptions(telemetryOptions)
+            .build();
+    MetricExporter exporter1 = mockCloudMonitoringExporter();
+    MetricExporter exporter2 = mockCloudMonitoringExporter();
+    AtomicInteger exporterIndex = new AtomicInteger();
+
+    try (MockedStatic<GoogleCloudMetricExporter> mockedExporter =
+        mockStatic(GoogleCloudMetricExporter.class)) {
+      mockedExporter
+          .when(() -> GoogleCloudMetricExporter.createWithConfiguration(any()))
+          .thenAnswer(invocation -> exporterIndex.getAndIncrement() == 0 ? exporter1 : exporter2);
+
+      GcsFileSystemImpl fs1 = new GcsFileSystemImpl(options1);
+      boolean fs1Closed = false;
+      try (GcsFileSystemImpl fs2 = new GcsFileSystemImpl(options2)) {
+        mockedExporter.verify(
+            () -> GoogleCloudMetricExporter.createWithConfiguration(any()), times(2));
+
+        fs1.close();
+        fs1Closed = true;
+        verify(exporter1, times(1)).shutdown();
+        verify(exporter2, never()).shutdown();
+      } finally {
+        if (!fs1Closed) {
+          fs1.close();
+        }
+      }
+      verify(exporter2, times(1)).shutdown();
+    }
+  }
+
+  @Test
+  void constructor_whenStrategyInitThrowsAfterClientCreated_closesClientAndTelemetry() {
+    OperationListener mockListener = mock(OperationListener.class);
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder()
+            .setCustomTelemetryOptions(
+                CustomTelemetryOptions.builder()
+                    .setOperationListeners(ImmutableList.of(mockListener))
+                    .build())
+            .build();
+    GcsFileSystemOptions options =
+        testOptionsBuilder().setAnalyticsCoreTelemetryOptions(telemetryOptions).build();
+
+    try (MockedConstruction<GcsClientImpl> mockedClient = mockConstruction(GcsClientImpl.class);
+        MockedConstruction<FlatNamespaceStrategyImpl> unused =
+            mockConstruction(
+                FlatNamespaceStrategyImpl.class,
+                (mock, context) -> {
+                  throw new IllegalStateException("strategy init failed");
+                })) {
+      org.mockito.exceptions.base.MockitoException thrown =
+          assertThrows(
+              org.mockito.exceptions.base.MockitoException.class,
+              () -> new GcsFileSystemImpl(NoCredentials.getInstance(), options));
+
+      assertThat(thrown).hasCauseThat().isInstanceOf(IllegalStateException.class);
+      assertThat(thrown).hasCauseThat().hasMessageThat().contains("strategy init failed");
+      assertThat(mockedClient.constructed()).hasSize(1);
+      verify(mockedClient.constructed().get(0)).close();
+      verify(mockListener).close();
+    }
+  }
+
+  @Test
+  void constructor_whenClientInitAndTelemetryCloseThrowSameException_doesNotSelfSuppress() {
+    OperationListener mockListener = mock(OperationListener.class);
+    IllegalStateException sharedFailure = new IllegalStateException("shared init failure");
+    doThrow(sharedFailure).when(mockListener).close();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder()
+            .setCustomTelemetryOptions(
+                CustomTelemetryOptions.builder()
+                    .setOperationListeners(ImmutableList.of(mockListener))
+                    .build())
+            .build();
+    GcsFileSystemOptions mockOptions = mock(GcsFileSystemOptions.class);
+    when(mockOptions.getGcsAuthOptions()).thenReturn(GcsAuthOptions.builder().build());
+    when(mockOptions.getAnalyticsCoreTelemetryOptions()).thenReturn(telemetryOptions);
+    when(mockOptions.getGcsCacheOptions()).thenThrow(sharedFailure);
+
+    IllegalStateException thrown =
+        assertThrows(
+            IllegalStateException.class,
+            () -> new GcsFileSystemImpl(NoCredentials.getInstance(), mockOptions));
+
+    assertThat(thrown).isSameInstanceAs(sharedFailure);
+    assertThat(thrown.getSuppressed()).isEmpty();
+    verify(mockListener).close();
+  }
+
+  @Test
+  void createTelemetry_whenLaterStepThrowsAfterOpenTelemetryReporter_closesReporter() {
+    OpenTelemetryOptions openTelemetryOptions =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId(TEST_PROJECT)
+            .setExportIntervalSeconds(60)
+            .build();
+    TelemetryOptions telemetryOptions = mock(TelemetryOptions.class);
+    when(telemetryOptions.getLoggingTelemetryOptions()).thenReturn(Optional.empty());
+    when(telemetryOptions.getOpenTelemetryOptions()).thenReturn(Optional.of(openTelemetryOptions));
+    IllegalStateException laterFailure = new IllegalStateException("custom telemetry failed");
+    when(telemetryOptions.getCustomTelemetryOptions()).thenThrow(laterFailure);
+    UserCredentials credentials =
+        UserCredentials.newBuilder()
+            .setClientId("test-client-id")
+            .setClientSecret("test-client-secret")
+            .setRefreshToken("create-telemetry-cleanup-token")
+            .build();
+    MetricExporter mockExporter = mockCloudMonitoringExporter();
+
+    try (MockedStatic<GoogleCloudMetricExporter> mockedExporter =
+        mockStatic(GoogleCloudMetricExporter.class)) {
+      mockedExporter
+          .when(() -> GoogleCloudMetricExporter.createWithConfiguration(any()))
+          .thenReturn(mockExporter);
+
+      IllegalStateException thrown =
+          assertThrows(
+              IllegalStateException.class,
+              () -> GcsFileSystemImpl.createTelemetry(telemetryOptions, credentials));
+
+      assertThat(thrown).isSameInstanceAs(laterFailure);
+      verify(mockExporter, times(1)).shutdown();
+    }
+  }
+
+  @Test
+  void close_whenGcsClientCloseThrows_stillClosesTelemetryAndAggregatesFailures() {
+    GcsClient failingClient = mock(GcsClient.class);
+    OperationListener mockListener = mock(OperationListener.class);
+    Telemetry telemetry = new Telemetry(List.of(mockListener));
+    IllegalStateException clientFailure = new IllegalStateException("client close failed");
+    IllegalStateException telemetryFailure = new IllegalStateException("telemetry close failed");
+    doThrow(clientFailure).when(failingClient).close();
+    doThrow(telemetryFailure).when(mockListener).close();
+    GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(
+            failingClient,
+            TEST_GCS_FILESYSTEM_OPTIONS,
+            telemetry,
+            new AnalyticsCacheManager(TEST_GCS_FILESYSTEM_OPTIONS.getGcsCacheOptions()));
+
+    IllegalStateException thrown = assertThrows(IllegalStateException.class, fs::close);
+
+    assertThat(thrown).isSameInstanceAs(clientFailure);
+    assertThat(thrown.getSuppressed()).asList().containsExactly(telemetryFailure);
+    verify(failingClient).close();
+    verify(mockListener).close();
+  }
+
+  @Test
+  void close_whenGcsClientAndTelemetryThrowSameException_doesNotSelfSuppress() {
+    GcsClient failingClient = mock(GcsClient.class);
+    OperationListener mockListener = mock(OperationListener.class);
+    Telemetry telemetry = new Telemetry(List.of(mockListener));
+    IllegalStateException sharedFailure = new IllegalStateException("shared close failure");
+    doThrow(sharedFailure).when(failingClient).close();
+    doThrow(sharedFailure).when(mockListener).close();
+    GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(
+            failingClient,
+            TEST_GCS_FILESYSTEM_OPTIONS,
+            telemetry,
+            new AnalyticsCacheManager(TEST_GCS_FILESYSTEM_OPTIONS.getGcsCacheOptions()));
+
+    IllegalStateException thrown = assertThrows(IllegalStateException.class, fs::close);
+
+    assertThat(thrown).isSameInstanceAs(sharedFailure);
+    assertThat(thrown.getSuppressed()).isEmpty();
+    verify(failingClient).close();
+    verify(mockListener).close();
+  }
+
+  private static MetricExporter mockCloudMonitoringExporter() {
+    MetricExporter mockExporter = mock(MetricExporter.class);
+    lenient().when(mockExporter.getDefaultAggregation(any())).thenCallRealMethod();
+    lenient().when(mockExporter.getMemoryMode()).thenCallRealMethod();
+    lenient()
+        .when(mockExporter.getAggregationTemporality(any()))
+        .thenReturn(AggregationTemporality.CUMULATIVE);
+    lenient().when(mockExporter.flush()).thenReturn(CompletableResultCode.ofSuccess());
+    lenient().when(mockExporter.shutdown()).thenReturn(CompletableResultCode.ofSuccess());
+    return mockExporter;
   }
 
   @Test
