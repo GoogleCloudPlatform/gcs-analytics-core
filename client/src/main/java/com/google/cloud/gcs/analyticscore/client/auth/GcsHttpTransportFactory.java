@@ -39,7 +39,6 @@ import java.net.URI;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -64,15 +63,14 @@ final class GcsHttpTransportFactory {
   private static final int MAX_CACHED_PROXY_AUTHENTICATORS = 64;
 
   private static final Map<ProxyAuthenticatorKey, Authenticator> PROXY_AUTHENTICATOR_CACHE =
-      Collections.synchronizedMap(
-          new LinkedHashMap<ProxyAuthenticatorKey, Authenticator>(
-              /* initialCapacity= */ 16, /* loadFactor= */ 0.75f, /* accessOrder= */ true) {
-            @Override
-            protected boolean removeEldestEntry(
-                Map.Entry<ProxyAuthenticatorKey, Authenticator> eldest) {
-              return size() > MAX_CACHED_PROXY_AUTHENTICATORS;
-            }
-          });
+      new LinkedHashMap<ProxyAuthenticatorKey, Authenticator>(
+          /* initialCapacity= */ 16, /* loadFactor= */ 0.75f, /* accessOrder= */ true) {
+        @Override
+        protected boolean removeEldestEntry(
+            Map.Entry<ProxyAuthenticatorKey, Authenticator> eldest) {
+          return size() > MAX_CACHED_PROXY_AUTHENTICATORS;
+        }
+      };
 
   private GcsHttpTransportFactory() {}
 
@@ -272,7 +270,11 @@ final class GcsHttpTransportFactory {
 
   private static String canonicalizeHost(String host) {
     if (InetAddresses.isInetAddress(host)) {
-      return InetAddresses.toAddrString(InetAddresses.forString(host));
+      try {
+        return InetAddresses.toAddrString(InetAddresses.forString(host));
+      } catch (IllegalArgumentException e) {
+        return host.toLowerCase(Locale.ROOT);
+      }
     }
     return host.toLowerCase(Locale.ROOT);
   }
@@ -315,20 +317,9 @@ final class GcsHttpTransportFactory {
     }
   }
 
-  private static boolean hostMatches(String proxyHost, @Nullable String requestingHost) {
-    if (requestingHost == null) {
-      return false;
-    }
-    String normalizedRequestingHost = stripIpv6Brackets(requestingHost);
-    if (proxyHost.equalsIgnoreCase(normalizedRequestingHost)) {
-      return true;
-    }
-    if (InetAddresses.isInetAddress(proxyHost)
-        && InetAddresses.isInetAddress(normalizedRequestingHost)) {
-      return InetAddresses.forString(proxyHost)
-          .equals(InetAddresses.forString(normalizedRequestingHost));
-    }
-    return false;
+  private static boolean hostMatches(String canonicalProxyHost, @Nullable String requestingHost) {
+    return requestingHost != null
+        && canonicalProxyHost.equals(canonicalizeHost(stripIpv6Brackets(requestingHost)));
   }
 
   private static String stripIpv6Brackets(@Nullable String host) {

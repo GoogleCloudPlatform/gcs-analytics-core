@@ -652,6 +652,43 @@ class GcsHttpTransportFactoryTest {
   }
 
   @Test
+  void createProxyAuthenticator_unresolvableScopedIpv6RequestingHost_returnsNull() {
+    Authenticator hostnameProxyAuthenticator =
+        GcsHttpTransportFactory.createProxyAuthenticator(
+            createHttpProxy(PROXY_HOST), new PasswordAuthentication("user", "pass".toCharArray()));
+    Authenticator ipProxyAuthenticator =
+        GcsHttpTransportFactory.createProxyAuthenticator(
+            createHttpProxy("fe80::1"), new PasswordAuthentication("user", "pass".toCharArray()));
+
+    assertThat(
+            requestProxyCredentials(
+                hostnameProxyAuthenticator,
+                "fe80::1%nonexistent0",
+                PROXY_PORT,
+                RequestorType.PROXY))
+        .isNull();
+    assertThat(
+            requestProxyCredentials(
+                ipProxyAuthenticator, "fe80::1%nonexistent0", PROXY_PORT, RequestorType.PROXY))
+        .isNull();
+  }
+
+  @Test
+  void createProxyAuthenticator_differentIpv6ScopeId_returnsNull() {
+    Authenticator authenticator =
+        GcsHttpTransportFactory.createProxyAuthenticator(
+            createHttpProxy("fe80::1%1"), new PasswordAuthentication("user", "pass".toCharArray()));
+
+    PasswordAuthentication matchingScope =
+        requestProxyCredentials(authenticator, "fe80::1%1", PROXY_PORT, RequestorType.PROXY);
+    PasswordAuthentication differentScope =
+        requestProxyCredentials(authenticator, "fe80::1%2", PROXY_PORT, RequestorType.PROXY);
+
+    assertThat(matchingScope.getUserName()).isEqualTo("user");
+    assertThat(differentScope).isNull();
+  }
+
+  @Test
   void createProxyAuthenticator_differentHost_returnsNull() {
     Authenticator authenticator =
         GcsHttpTransportFactory.createProxyAuthenticator(
