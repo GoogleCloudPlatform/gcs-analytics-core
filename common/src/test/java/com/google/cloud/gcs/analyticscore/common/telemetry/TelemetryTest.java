@@ -19,8 +19,16 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -240,6 +248,188 @@ class TelemetryTest {
 
     assertDoesNotThrow(
         () -> telemetryWithFailingListener.recordMetric(testMetric, 1L, Collections.emptyMap()));
+  }
+
+  @Test
+  void measure_withListenerAndRecordedMetric_forwardsMetricToListener() throws Exception {
+    Metric counter = TestMetric.of("bytes", Metric.MetricType.COUNTER);
+
+    String result =
+        telemetry.measure(
+            "READ",
+            TestMetric.of("duration", Metric.MetricType.DURATION),
+            Collections.emptyMap(),
+            recorder -> {
+              recorder.record(counter, 42L, Collections.emptyMap());
+              return "result";
+            });
+
+    assertThat(result).isEqualTo("result");
+    Map<MetricKey, Long> metrics = listener.getEndedMetrics().get(0);
+    assertThat(metrics.get(MetricKey.builder().setMetric(counter).build())).isEqualTo(42L);
+  }
+
+  @Test
+  void close_whenEarlierListenerThrowsRuntimeException_closesRemainingAndClearsListeners() {
+    IllegalStateException firstFailure = new IllegalStateException("first listener failed");
+    IllegalStateException thirdFailure = new IllegalStateException("third listener failed");
+    AtomicBoolean secondClosed = new AtomicBoolean(false);
+    AtomicInteger secondEndNotifications = new AtomicInteger(0);
+    OperationListener first = closeThrowingListener(firstFailure);
+    OperationListener second =
+        new OperationListener() {
+          @Override
+          public void onOperationStart(Operation operation) {}
+
+          @Override
+          public void onOperationEnd(Operation operation, Map<MetricKey, Long> metrics) {
+            secondEndNotifications.incrementAndGet();
+          }
+
+          @Override
+          public void close() {
+            secondClosed.set(true);
+          }
+        };
+    OperationListener third = closeThrowingListener(thirdFailure);
+    Telemetry multiListenerTelemetry = new Telemetry(Arrays.asList(first, second, third));
+
+    IllegalStateException thrown =
+        assertThrows(IllegalStateException.class, multiListenerTelemetry::close);
+
+    assertThat(thrown).isSameInstanceAs(firstFailure);
+    assertThat(secondClosed.get()).isTrue();
+    assertThat(thrown.getSuppressed()).asList().containsExactly(thirdFailure);
+    multiListenerTelemetry.recordMetric(
+        TestMetric.of("afterClose", Metric.MetricType.COUNTER), 1L, Collections.emptyMap());
+    assertThat(secondEndNotifications.get()).isEqualTo(0);
+    assertDoesNotThrow(multiListenerTelemetry::close);
+  }
+
+  @Test
+  void close_calledConcurrentlyAndRepeatedly_closesListenersOnlyOnce() throws Exception {
+    CountDownLatch closeStarted = new CountDownLatch(1);
+    CountDownLatch releaseClose = new CountDownLatch(1);
+    AtomicInteger closeCount = new AtomicInteger(0);
+    OperationListener blockingListener =
+        new OperationListener() {
+          @Override
+          public void onOperationStart(Operation operation) {}
+
+          @Override
+          public void onOperationEnd(Operation operation, Map<MetricKey, Long> metrics) {}
+
+          @Override
+          public void close() {
+            closeCount.incrementAndGet();
+            closeStarted.countDown();
+            try {
+              assertThat(releaseClose.await(5, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError("Interrupted while waiting to finish close", e);
+            }
+          }
+        };
+    Telemetry concurrentTelemetry = new Telemetry(Collections.singletonList(blockingListener));
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> firstClose = executor.submit(concurrentTelemetry::close);
+      assertThat(closeStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+      concurrentTelemetry.close();
+      releaseClose.countDown();
+      firstClose.get(5, TimeUnit.SECONDS);
+      concurrentTelemetry.close();
+
+      assertThat(closeCount.get()).isEqualTo(1);
+    } finally {
+      releaseClose.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void close_whenEarlierListenerThrowsError_closesRemainingAndRethrowsError() {
+    AssertionError primaryError = new AssertionError("primary close error");
+    IllegalStateException secondaryFailure = new IllegalStateException("secondary close error");
+    AtomicBoolean thirdClosed = new AtomicBoolean(false);
+    OperationListener first = closeThrowingListener(primaryError);
+    OperationListener second = closeThrowingListener(secondaryFailure);
+    OperationListener third =
+        new OperationListener() {
+          @Override
+          public void onOperationStart(Operation operation) {}
+
+          @Override
+          public void onOperationEnd(Operation operation, Map<MetricKey, Long> metrics) {}
+
+          @Override
+          public void close() {
+            thirdClosed.set(true);
+          }
+        };
+    Telemetry multiListenerTelemetry = new Telemetry(Arrays.asList(first, second, third));
+
+    AssertionError thrown = assertThrows(AssertionError.class, multiListenerTelemetry::close);
+
+    assertThat(thrown).isSameInstanceAs(primaryError);
+    assertThat(thirdClosed.get()).isTrue();
+    assertThat(thrown.getSuppressed()).asList().containsExactly(secondaryFailure);
+  }
+
+  @Test
+  void close_whenMultipleListenersThrowSameThrowableInstance_avoidsSelfSuppression() {
+    IllegalStateException sharedFailure = new IllegalStateException("shared failure");
+    AtomicInteger closeCalls = new AtomicInteger();
+    Telemetry multiListenerTelemetry =
+        new Telemetry(
+            Arrays.asList(
+                closeThrowingListener(sharedFailure, closeCalls),
+                closeThrowingListener(sharedFailure, closeCalls)));
+
+    IllegalStateException thrown =
+        assertThrows(IllegalStateException.class, multiListenerTelemetry::close);
+
+    assertThat(thrown).isSameInstanceAs(sharedFailure);
+    assertThat(thrown.getSuppressed()).isEmpty();
+    assertThat(closeCalls.get()).isEqualTo(2);
+  }
+
+  private static OperationListener closeThrowingListener(RuntimeException failure) {
+    return closeThrowingListener(failure, new AtomicInteger());
+  }
+
+  private static OperationListener closeThrowingListener(
+      RuntimeException failure, AtomicInteger closeCalls) {
+    return new OperationListener() {
+      @Override
+      public void onOperationStart(Operation operation) {}
+
+      @Override
+      public void onOperationEnd(Operation operation, Map<MetricKey, Long> metrics) {}
+
+      @Override
+      public void close() {
+        closeCalls.incrementAndGet();
+        throw failure;
+      }
+    };
+  }
+
+  private static OperationListener closeThrowingListener(Error failure) {
+    return new OperationListener() {
+      @Override
+      public void onOperationStart(Operation operation) {}
+
+      @Override
+      public void onOperationEnd(Operation operation, Map<MetricKey, Long> metrics) {}
+
+      @Override
+      public void close() {
+        throw failure;
+      }
+    };
   }
 
   /** Fails on every callback, to verify that a misbehaving listener cannot break an operation. */

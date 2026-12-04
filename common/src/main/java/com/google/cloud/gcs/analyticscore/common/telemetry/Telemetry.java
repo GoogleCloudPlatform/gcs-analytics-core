@@ -15,11 +15,13 @@
  */
 package com.google.cloud.gcs.analyticscore.common.telemetry;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,6 +44,7 @@ public class Telemetry implements AutoCloseable {
       Operation.builder().setName("UNKNOWN").setOperationId("UNKNOWN").build();
 
   private final List<OperationListener> listeners = new CopyOnWriteArrayList<>();
+  private final AtomicBoolean closed = new AtomicBoolean(false);
 
   public Telemetry(List<OperationListener> listeners) {
     this.listeners.addAll(listeners);
@@ -159,9 +162,28 @@ public class Telemetry implements AutoCloseable {
 
   @Override
   public void close() {
-    for (OperationListener listener : listeners) {
-      listener.close();
+    if (!closed.compareAndSet(false, true)) {
+      return;
     }
+    List<OperationListener> listenersToClose = new ArrayList<>(listeners);
     listeners.clear();
+    Throwable primary = null;
+    for (OperationListener listener : listenersToClose) {
+      try {
+        listener.close();
+      } catch (Throwable t) {
+        if (primary == null) {
+          primary = t;
+        } else if (primary != t) {
+          primary.addSuppressed(t);
+        }
+      }
+    }
+    if (primary instanceof RuntimeException) {
+      throw (RuntimeException) primary;
+    }
+    if (primary instanceof Error) {
+      throw (Error) primary;
+    }
   }
 }
