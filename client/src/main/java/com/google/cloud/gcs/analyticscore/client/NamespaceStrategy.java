@@ -31,7 +31,6 @@ import java.util.List;
  *
  * <ul>
  *   <li>{@code boolean isDirectoryEmpty(GcsItemId id) throws IOException;}
- *   <li>{@code void renameDirectory(GcsItemId src, GcsItemId dst) throws IOException;}
  *   <li>{@code java.util.List<GcsItemInfo> listRecursive(GcsItemId id) throws IOException;}
  * </ul>
  */
@@ -128,4 +127,20 @@ interface NamespaceStrategy {
    */
   List<GcsItemInfo> completeDirectoryListing(GcsItemId id, GcsListPage<GcsItemInfo> firstPage)
       throws IOException;
+
+  /**
+   * Returns whether deleting or renaming an object or directory should repair an implicit source
+   * parent directory with a 0-byte marker.
+   */
+  boolean shouldRepairImplicitParentDirectory();
+
+  /**
+   * Renames an existing directory (and all of its contents) to a non-existent destination directory
+   * within the same bucket.
+   *
+   * @param srcDirId the existing source directory identifier
+   * @param dstDirId the target destination directory identifier
+   * @throws IOException if the directory cannot be renamed
+   */
+  void renameDirectory(GcsItemId srcDirId, GcsItemId dstDirId) throws IOException;
 }

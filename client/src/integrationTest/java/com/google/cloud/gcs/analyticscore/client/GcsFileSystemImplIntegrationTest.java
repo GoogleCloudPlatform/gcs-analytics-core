@@ -56,7 +56,6 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 // TODO: Setup buckets and test data as part of setup on place of relying on existing bucket.
-// TODO: Add integration tests for GcsClient#moveObject once GcsFileSystemImpl uses it.
 class GcsFileSystemImplIntegrationTest {
 
     private static final String GCS_INTEGRATION_TEST_BUCKET_PROPERTY = "gcs.integration.test.bucket";
@@ -1209,6 +1208,54 @@ class GcsFileSystemImplIntegrationTest {
         gcsClient.deleteBucket(bucketId);
 
         assertThat(storage.get(bucketName)).isNull();
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = GCS_INTEGRATION_TEST_BUCKET_PROPERTY, matches = ".+")
+    void moveObject_sameBucketAndPreconditions_movesAndEnforcesGenerations() throws IOException {
+        String bucket = System.getProperty(GCS_INTEGRATION_TEST_BUCKET_PROPERTY);
+        String prefix = "it-client-move-" + UUID.randomUUID() + "/";
+        String srcName = prefix + "src.txt";
+        String dstName = prefix + "dst.txt";
+        String existingDstName = prefix + "existing.txt";
+        createBlobForCleanup(bucket, srcName, TEST_FILE_CONTENT);
+        createBlobForCleanup(bucket, existingDstName, TEST_FILE_CONTENT);
+        blobsToDelete.add(BlobId.of(bucket, dstName));
+        GcsClient gcsClient = gcsFileSystem.getGcsClient();
+
+        GcsItemId srcId = GcsItemId.builder().setBucketName(bucket).setObjectName(srcName).build();
+        long srcGen = gcsClient.getGcsItemInfo(srcId).getContentGeneration().orElseThrow();
+        GcsItemId staleSrcId = itemIdWithGeneration(bucket, srcName, srcGen + 1);
+        GcsItemId dstZeroId = itemIdWithGeneration(bucket, dstName, 0L);
+        GcsItemId existingDstZeroId = itemIdWithGeneration(bucket, existingDstName, 0L);
+
+        assertThrows(
+                FileAlreadyExistsException.class,
+                () -> gcsClient.moveObject(srcId, existingDstZeroId));
+        assertThrows(IOException.class, () -> gcsClient.moveObject(staleSrcId, dstZeroId));
+        assertThat(storage.get(BlobId.of(bucket, srcName))).isNotNull();
+
+        GcsItemId srcWithGen = itemIdWithGeneration(bucket, srcName, srcGen);
+        gcsClient.moveObject(srcWithGen, dstZeroId);
+
+        assertThat(storage.get(BlobId.of(bucket, srcName))).isNull();
+        assertThat(storage.readAllBytes(BlobId.of(bucket, dstName))).isEqualTo(TEST_FILE_CONTENT);
+        assertThrows(
+                FileNotFoundException.class, () -> gcsClient.moveObject(srcWithGen, dstZeroId));
+    }
+
+    private void createBlobForCleanup(String bucket, String objectName, byte[] content) {
+        BlobId blobId = BlobId.of(bucket, objectName);
+        blobsToDelete.add(blobId);
+        storage.create(BlobInfo.newBuilder(blobId).build(), content);
+    }
+
+    private static GcsItemId itemIdWithGeneration(String bucket, String objectName, long generation) {
+        return GcsItemId.builder()
+                .setBucketName(bucket)
+                .setObjectName(objectName)
+                .setContentGeneration(generation)
+                .build();
     }
 
     private static class TestWriteContext {

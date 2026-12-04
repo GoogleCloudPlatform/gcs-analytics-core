@@ -125,11 +125,14 @@ These settings control how many times the underlying Cloud Storage client retrie
 
 ### Directory Operations
 
-These settings control how `mkdirs` creates directories.
+These settings control how `mkdirs` and `rename` manage directories.
 
 | Property | Description | Default Value |
 | :--- | :--- | :--- |
 | `analytics-core.create.items.conflict.check.enable` | Before `mkdirs` creates a directory, checks that no file exists at the target path or any of its parent paths, with one `storage.objects.get` request per path level. The check is best-effort: it isn't atomic with concurrent writes, and it skips paths that the caller can't read. | `true` |
+| `analytics-core.directory.implicit-repair.enable` | When renaming an object or directory on a flat-namespace bucket, performs a best-effort repair to create a 0-byte directory marker for the source's immediate parent directory if the parent was implicit. Ignored on HNS buckets. | `true` |
+| `analytics-core.directory.marker-file-pattern` | Regular expression matching relative filenames (for example, `_SUCCESS`) moved in a second phase after non-marker files during flat-namespace directory renames. Compiled as `^(.+/)?(?:<pattern>)$` and never matched against directory placeholders. Ignored on HNS buckets. | - |
+| `batch.threads` | Maximum number of threads that send the requests of one batch operation, such as the object moves of a flat-namespace directory `rename`. `0` sends them on the calling thread. Must be between `0` and `1024`. | `15` |
 
 ### Telemetry and Monitoring
 

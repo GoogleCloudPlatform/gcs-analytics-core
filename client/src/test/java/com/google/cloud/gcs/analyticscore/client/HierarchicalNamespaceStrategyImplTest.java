@@ -30,6 +30,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
@@ -294,6 +295,84 @@ class HierarchicalNamespaceStrategyImplTest {
 
     assertThat(children).isEmpty();
     verify(mockClient, never()).getFolderInfo(any());
+  }
+
+  @Test
+  void shouldRepairImplicitParentDirectory_returnsFalse() {
+    assertThat(strategy.shouldRepairImplicitParentDirectory()).isFalse();
+  }
+
+  @Test
+  void renameDirectory_validAndSpacePaddedFolderIds_delegatesNormalizedToRenameFolder()
+      throws IOException {
+    strategy.renameDirectory(itemIdWithGen("a/src", 5L), createGcsItemId("a/dst"));
+    strategy.renameDirectory(createGcsItemId(" dir/"), createGcsItemId("dir /"));
+
+    verify(mockClient).renameFolder(createGcsItemId("a/src/"), createGcsItemId("a/dst/"));
+    verify(mockClient).renameFolder(createGcsItemId(" dir/"), createGcsItemId("dir /"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {".", "..", "a/./b/", "a/../b/"})
+  void renameDirectory_dotSegmentInSourceOrDestination_throwsIOExceptionWithoutCallingClient(
+      String invalidPath) {
+    IOException srcEx =
+        assertThrows(
+            IOException.class,
+            () ->
+                strategy.renameDirectory(createGcsItemId(invalidPath), createGcsItemId("clean/")));
+    assertThat(srcEx).hasMessageThat().contains("source contains '.' or '..' path segment");
+
+    IOException dstEx =
+        assertThrows(
+            IOException.class,
+            () ->
+                strategy.renameDirectory(createGcsItemId("clean/"), createGcsItemId(invalidPath)));
+    assertThat(dstEx).hasMessageThat().contains("destination contains '.' or '..' path segment");
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"/", "/dst/", "a//", "a//b/"})
+  void renameDirectory_malformedDestinationSlashes_throwsIllegalArgumentException(
+      String invalidDst) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId("clean/"), createGcsItemId(invalidDst)));
+    verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  void renameDirectory_crossBucket_throwsIllegalArgumentException() {
+    GcsItemId otherBucketDst =
+        GcsItemId.builder().setBucketName("other-bucket").setObjectName("dst/").build();
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId("src/"), otherBucketDst));
+    verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  void renameDirectory_interruptedBeforeRenameFolder_throwsInterruptedIOException() {
+    Thread.currentThread().interrupt();
+    boolean stillInterrupted;
+    try {
+      assertThrows(
+          InterruptedIOException.class,
+          () -> strategy.renameDirectory(createGcsItemId("src/"), createGcsItemId("dst/")));
+    } finally {
+      stillInterrupted = Thread.interrupted();
+    }
+    assertThat(stillInterrupted).isTrue();
+    verifyNoInteractions(mockClient);
+  }
+
+  private static GcsItemId itemIdWithGen(String objectName, long gen) {
+    return GcsItemId.builder()
+        .setBucketName(TEST_BUCKET)
+        .setObjectName(objectName)
+        .setContentGeneration(gen)
+        .build();
   }
 
   private static GcsItemId createGcsItemId(String objectName) {
