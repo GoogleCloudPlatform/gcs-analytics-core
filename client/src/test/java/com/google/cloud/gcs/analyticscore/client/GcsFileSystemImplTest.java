@@ -3627,6 +3627,39 @@ class GcsFileSystemImplTest {
     }
   }
 
+  @Test
+  void constructor_whenGcsClientInitAndTelemetryCloseBothThrow_addsSuppressedException() {
+    OperationListener mockListener = mock(OperationListener.class);
+    RuntimeException closeFailure = new RuntimeException("listener close failed");
+    doThrow(closeFailure).when(mockListener).close();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder()
+            .setCustomTelemetryOptions(
+                CustomTelemetryOptions.builder()
+                    .setOperationListeners(ImmutableList.of(mockListener))
+                    .build())
+            .build();
+    GcsFileSystemOptions options =
+        testOptionsBuilder().setAnalyticsCoreTelemetryOptions(telemetryOptions).build();
+
+    try (MockedConstruction<GcsClientImpl> unused =
+        Mockito.mockConstruction(
+            GcsClientImpl.class,
+            (mock, context) -> {
+              throw new IllegalStateException("client init failed");
+            })) {
+      org.mockito.exceptions.base.MockitoException thrown =
+          assertThrows(
+              org.mockito.exceptions.base.MockitoException.class,
+              () -> new GcsFileSystemImpl(NoCredentials.getInstance(), options));
+
+      assertThat(thrown).hasCauseThat().isInstanceOf(IllegalStateException.class);
+      assertThat(thrown).hasCauseThat().hasMessageThat().contains("client init failed");
+      assertThat(thrown.getSuppressed()).asList().containsExactly(closeFailure);
+      verify(mockListener).close();
+    }
+  }
+
   @SuppressWarnings("unchecked")
   private List<OperationListener> getRegisteredTelemetryListeners(Telemetry telemetry) {
     try {

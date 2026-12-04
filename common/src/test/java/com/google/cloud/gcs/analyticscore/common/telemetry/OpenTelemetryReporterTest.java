@@ -20,7 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -48,6 +50,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 
 class OpenTelemetryReporterTest {
@@ -429,6 +432,75 @@ class OpenTelemetryReporterTest {
       assertThat(counterCaptor.getValue().get(AttributeKey.stringKey("status")))
           .isEqualTo("SUCCESS");
       assertThat(counterCaptor.getValue().size()).isEqualTo(1);
+    }
+  }
+
+  @Test
+  void constructor_whenProviderInitAndCloseBothThrow_addsSuppressedException() {
+    OpenTelemetryOptions options =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId("test-project-123")
+            .build();
+    UserCredentials credentials =
+        UserCredentials.newBuilder()
+            .setClientId("test-client-id")
+            .setClientSecret("test-client-secret")
+            .setRefreshToken("test-refresh-token")
+            .build();
+    IllegalStateException initFailure = new IllegalStateException("init failed");
+    IllegalStateException closeFailure = new IllegalStateException("close failed");
+
+    try (MockedConstruction<CloudMonitoringOpenTelemetryProvider> mockedProvider =
+        mockConstruction(
+            CloudMonitoringOpenTelemetryProvider.class,
+            (mock, context) -> {
+              when(mock.getOpenTelemetry()).thenThrow(initFailure);
+              doThrow(closeFailure).when(mock).close();
+            })) {
+      IllegalStateException thrown =
+          assertThrows(
+              IllegalStateException.class, () -> new OpenTelemetryReporter(options, credentials));
+
+      assertThat(thrown).isSameInstanceAs(initFailure);
+      assertThat(thrown.getSuppressed()).asList().containsExactly(closeFailure);
+      assertThat(mockedProvider.constructed()).hasSize(1);
+      verify(mockedProvider.constructed().get(0)).close();
+    }
+  }
+
+  @Test
+  void close_whenProviderCloseThrows_wrapsInRuntimeException() {
+    OpenTelemetryOptions options =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId("test-project-123")
+            .build();
+    UserCredentials credentials =
+        UserCredentials.newBuilder()
+            .setClientId("test-client-id")
+            .setClientSecret("test-client-secret")
+            .setRefreshToken("test-refresh-token")
+            .build();
+    IllegalStateException closeFailure = new IllegalStateException("provider close failed");
+
+    try (MockedConstruction<CloudMonitoringOpenTelemetryProvider> mockedProvider =
+        mockConstruction(
+            CloudMonitoringOpenTelemetryProvider.class,
+            (mock, context) -> {
+              when(mock.getOpenTelemetry()).thenReturn(mockOpenTelemetry);
+              doThrow(closeFailure).when(mock).close();
+            })) {
+      OpenTelemetryReporter reporter = new OpenTelemetryReporter(options, credentials);
+
+      RuntimeException thrown = assertThrows(RuntimeException.class, reporter::close);
+
+      assertThat(thrown).hasMessageThat().isEqualTo("Failed to close OpenTelemetryProvider");
+      assertThat(thrown).hasCauseThat().isSameInstanceAs(closeFailure);
+      assertThat(mockedProvider.constructed()).hasSize(1);
+      verify(mockedProvider.constructed().get(0)).close();
     }
   }
 
