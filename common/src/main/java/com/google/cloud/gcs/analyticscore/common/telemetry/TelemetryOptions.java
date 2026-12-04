@@ -15,6 +15,8 @@
  */
 package com.google.cloud.gcs.analyticscore.common.telemetry;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+
 import com.google.auto.value.AutoValue;
 import java.util.Map;
 import java.util.Optional;
@@ -33,8 +35,18 @@ public abstract class TelemetryOptions {
     return new AutoValue_TelemetryOptions.Builder();
   }
 
+  /**
+   * Creates {@link TelemetryOptions} from the given configuration options map.
+   *
+   * @param analyticsCoreOptions map of configuration properties.
+   * @param prefix key prefix used to look up telemetry properties.
+   * @return the constructed {@link TelemetryOptions}.
+   * @throws NullPointerException if {@code analyticsCoreOptions} or {@code prefix} is {@code null}.
+   */
   public static TelemetryOptions createFromOptions(
       Map<String, String> analyticsCoreOptions, String prefix) {
+    checkNotNull(analyticsCoreOptions, "analyticsCoreOptions cannot be null");
+    checkNotNull(prefix, "prefix cannot be null");
     TelemetryOptions.Builder optionsBuilder = builder();
 
     LoggingTelemetryOptions.createFromOptions(analyticsCoreOptions, prefix)
