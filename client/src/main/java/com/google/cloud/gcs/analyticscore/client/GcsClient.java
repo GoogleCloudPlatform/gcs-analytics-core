@@ -15,9 +15,6 @@
  */
 package com.google.cloud.gcs.analyticscore.client;
 
-import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.base.Preconditions.checkNotNull;
-
 import com.google.common.annotations.VisibleForTesting;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -409,49 +406,12 @@ public interface GcsClient {
    * Deletes the GCS objects in {@code itemIds} as {@link #deleteObject(GcsItemId)} does, optionally
    * in batch requests. Validates all elements up front and attempts every delete unless
    * interrupted; throws the first failure with later failures suppressed (capped).
+   *
+   * <p>The default implementation deletes the objects one at a time with {@link
+   * #deleteObject(GcsItemId)}.
    */
   default void deleteObjects(List<GcsItemId> itemIds) throws IOException {
-    checkNotNull(itemIds, "itemIds must not be null");
-    for (GcsItemId itemId : itemIds) {
-      checkNotNull(itemId, "itemId must not be null");
-      checkArgument(itemId.isGcsObject(), "Expected a GCS object itemId, but got: %s", itemId);
-      Optional<Long> generation = itemId.getContentGeneration();
-      checkArgument(
-          generation.isEmpty() || generation.get() > 0L,
-          "Expected positive contentGeneration for deleteObject, but got: %s",
-          generation.orElse(null));
-    }
-    IOException failure = null;
-    int suppressedCount = 0;
-    for (GcsItemId itemId : itemIds) {
-      if (Thread.currentThread().isInterrupted()) {
-        InterruptedIOException interrupted =
-            new InterruptedIOException("Interrupted while deleting objects");
-        if (failure != null) {
-          interrupted.addSuppressed(failure);
-        }
-        throw interrupted;
-      }
-      try {
-        deleteObject(itemId);
-      } catch (IOException e) {
-        if (e instanceof InterruptedIOException && Thread.currentThread().isInterrupted()) {
-          if (failure != null && failure != e) {
-            e.addSuppressed(failure);
-          }
-          throw e;
-        }
-        if (failure == null) {
-          failure = e;
-        } else if (e != failure && suppressedCount < BatchExecutor.MAX_SUPPRESSED) {
-          failure.addSuppressed(e);
-          suppressedCount++;
-        }
-      }
-    }
-    if (failure != null) {
-      throw failure;
-    }
+    DeleteUtil.deleteObjectsOneByOne(this, itemIds);
   }
 
   /**
