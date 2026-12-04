@@ -343,10 +343,6 @@ class GcsClientImpl implements GcsClient {
     try {
       storage.moveBlob(request);
     } catch (StorageException e) {
-      // TODO: When GcsFileSystemImpl#rename uses moveObject, detect a retried move whose earlier
-      // attempt already succeeded. It fails with 404, or with 412 if the source name was
-      // re-created; telling it apart from a real failure needs the source's checksum from before
-      // the move.
       throw GcsExceptionUtil.translateMoveObjectException(e, srcId, dstId);
     }
   }
@@ -1600,7 +1596,12 @@ class GcsClientImpl implements GcsClient {
     return createBlobInfo(blobId, writeOptions);
   }
 
-  private static BlobInfo createBlobInfo(BlobId blobId, GcsWriteOptions writeOptions) {
+  /**
+   * Builds the {@link BlobInfo} of an object written with {@code writeOptions}: its content type,
+   * content encoding and custom metadata. Package-private so that {@code FakeGcsClientImpl} creates
+   * objects with the same metadata as this class.
+   */
+  static BlobInfo createBlobInfo(BlobId blobId, GcsWriteOptions writeOptions) {
     BlobInfo.Builder blobInfoBuilder = BlobInfo.newBuilder(blobId);
 
     Optional.ofNullable(writeOptions)

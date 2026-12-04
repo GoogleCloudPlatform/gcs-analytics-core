@@ -19,8 +19,11 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Strings.isNullOrEmpty;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.Optional;
+import javax.annotation.Nullable;
 
 /**
  * Utility class for parsing and formatting GCS URIs.
@@ -220,5 +223,143 @@ final class UriUtil {
 
   static String toDirectoryPath(String path) {
     return isNullOrEmpty(path) || path.endsWith(PATH_DELIMITER) ? path : path + PATH_DELIMITER;
+  }
+
+  /** Returns the immediate parent ID of {@code itemId} with any content generation stripped. */
+  static Optional<GcsItemId> getParentId(GcsItemId itemId) {
+    checkNotNull(itemId, "itemId should not be null");
+    if (itemId.isRoot()) {
+      return Optional.empty();
+    }
+    if (itemId.isBucket()) {
+      return Optional.of(GcsItemId.ROOT);
+    }
+    checkArgument(itemId.isGcsObject(), "Invalid itemId: %s", itemId);
+    String trimmed = removeTrailingSlash(itemId.getObjectName().get());
+    int lastSlash = trimmed.lastIndexOf('/');
+    GcsItemId.Builder parent = GcsItemId.builder().setBucketName(itemId.getBucketName());
+    if (lastSlash > 0) {
+      parent.setObjectName(trimmed.substring(0, lastSlash + 1));
+    }
+    return Optional.of(parent.build());
+  }
+
+  /** Returns {@code itemId} without any {@link GcsItemId#getContentGeneration()}. */
+  static GcsItemId withoutContentGeneration(GcsItemId itemId) {
+    checkNotNull(itemId, "itemId should not be null");
+    if (itemId.getContentGeneration().isEmpty()) {
+      return itemId;
+    }
+    GcsItemId.Builder builder = GcsItemId.builder().setBucketName(itemId.getBucketName());
+    itemId.getObjectName().ifPresent(builder::setObjectName);
+    return builder.build();
+  }
+
+  /**
+   * Returns {@code true} if any {@code '/'} segment in {@code objectName} is {@code "."} or {@code
+   * ".."}.
+   */
+  static boolean hasDotSegment(String objectName) {
+    if (isNullOrEmpty(objectName)) {
+      return false;
+    }
+    for (int start = 0, len = objectName.length(); start < len; ) {
+      int end = objectName.indexOf('/', start);
+      int segEnd = end < 0 ? len : end;
+      int segLen = segEnd - start;
+      if ((segLen == 1 && objectName.charAt(start) == '.')
+          || (segLen == 2
+              && objectName.charAt(start) == '.'
+              && objectName.charAt(start + 1) == '.')) {
+        return true;
+      }
+      start = segEnd + 1;
+    }
+    return false;
+  }
+
+  /**
+   * Returns the leaf name of {@code itemId} without a trailing {@code "/"}: empty for root, the
+   * bucket name for a bucket, or the final path segment for an object or directory.
+   */
+  static Optional<String> getLeafName(GcsItemId itemId) {
+    checkNotNull(itemId, "itemId should not be null");
+    if (itemId.isRoot()) {
+      return Optional.empty();
+    }
+    if (itemId.isBucket()) {
+      return Optional.of(itemId.getBucketName());
+    }
+    checkArgument(
+        itemId.isGcsObject(), "Expected root, bucket, or GCS object itemId, but got: %s", itemId);
+    String trimmed = removeTrailingSlash(itemId.getObjectName().get());
+    if (trimmed.isEmpty()) {
+      return Optional.empty();
+    }
+    int lastSlash = trimmed.lastIndexOf('/');
+    String leaf = lastSlash < 0 ? trimmed : trimmed.substring(lastSlash + 1);
+    return leaf.isEmpty() ? Optional.empty() : Optional.of(leaf);
+  }
+
+  /**
+   * Returns {@code true} if {@code dst} is in the same bucket and strictly inside {@code srcDir}.
+   */
+  static boolean isSubdirectory(GcsItemId srcDir, GcsItemId dst) {
+    checkNotNull(srcDir, "srcDir should not be null");
+    checkNotNull(dst, "dst should not be null");
+    if (srcDir.isRoot() || dst.isRoot()) {
+      return false;
+    }
+    if (!srcDir.getBucketName().equals(dst.getBucketName())) {
+      return false;
+    }
+    if (srcDir.isBucket()) {
+      return !dst.isBucket();
+    }
+    if (dst.isBucket()) {
+      return false;
+    }
+    String srcPrefix = toDirectoryPath(srcDir.getObjectName().orElse(""));
+    String dstPrefix = toDirectoryPath(dst.getObjectName().orElse(""));
+    return !srcPrefix.equals(dstPrefix) && dstPrefix.startsWith(srcPrefix);
+  }
+
+  /**
+   * Rejects empty, leading-{@code "/"}, consecutive-{@code "//"}, or {@code "."}/{@code ".."}
+   * relative child paths when resolving a child under {@code dstDirId}.
+   */
+  static void validateRelativeChildPath(
+      @Nullable String relativePath, GcsItemId srcId, GcsItemId dstDirId) throws IOException {
+    if (isNullOrEmpty(relativePath)
+        || relativePath.startsWith(PATH_DELIMITER)
+        || relativePath.contains(PATH_DELIMITER + PATH_DELIMITER)
+        || hasDotSegment(relativePath)) {
+      throw new IOException(
+          String.format(
+              "Refusing to rename '%s': invalid relative path '%s' for destination '%s'",
+              getStringPath(srcId), relativePath, getStringPath(dstDirId)));
+    }
+  }
+
+  /**
+   * Resolves a validated relative child path under {@code dstDirId}, appending a trailing {@code
+   * "/"} when {@code isDirectory} is {@code true}.
+   */
+  static GcsItemId resolveChildId(
+      GcsItemId dstDirId, String relativePath, GcsItemId srcId, boolean isDirectory)
+      throws IOException {
+    checkNotNull(dstDirId, "dstDirId should not be null");
+    checkArgument(!dstDirId.isRoot(), "Destination directory must not be root: %s", dstDirId);
+    validateRelativeChildPath(relativePath, srcId, dstDirId);
+    String dstPrefix =
+        dstDirId.isBucket() ? "" : toDirectoryPath(dstDirId.getObjectName().orElse(""));
+    String targetObjectName = dstPrefix + relativePath;
+    if (isDirectory) {
+      targetObjectName = toDirectoryPath(targetObjectName);
+    }
+    return GcsItemId.builder()
+        .setBucketName(dstDirId.getBucketName())
+        .setObjectName(targetObjectName)
+        .build();
   }
 }
