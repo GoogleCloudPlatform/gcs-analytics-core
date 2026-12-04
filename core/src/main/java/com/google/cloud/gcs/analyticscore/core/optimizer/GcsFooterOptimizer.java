@@ -38,8 +38,8 @@ import javax.annotation.Nullable;
  * A {@link FormatOptimizer} that caches and serves GCS object footers (e.g., for Parquet).
  *
  * <p>Shared footer caching via {@link AnalyticsCacheManager} requires a positive pinned content
- * generation on {@link GcsItemId}; streams without a positive generation keep prefetched footers
- * stream-local.
+ * generation on {@link GcsItemId} at open time; streams opened without a positive generation keep
+ * prefetched footers stream-local.
  */
 public class GcsFooterOptimizer implements FormatOptimizer {
 
@@ -61,7 +61,6 @@ public class GcsFooterOptimizer implements FormatOptimizer {
   private boolean speculativeReadAttempted = false;
   private ByteBuffer pendingSpeculativeBuffer;
   private long pendingSpeculativeStartPosition = -1;
-  private boolean pendingSpeculativeShareable = false;
 
   public GcsFooterOptimizer(GcsReadOptions readOptions, Telemetry telemetry) {
     this.readOptions = checkNotNull(readOptions, "readOptions cannot be null");
@@ -100,6 +99,9 @@ public class GcsFooterOptimizer implements FormatOptimizer {
         return readWithUnknownFileSize(position, dst, source);
       }
       resolveFileSizeExplicitly(source);
+      if (fileSize < 0) {
+        return 0;
+      }
     }
     adoptPendingSpeculativeBuffer();
 
@@ -159,7 +161,6 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     // Read through the end of the object in one request: the response resolves the object size
     // and the bytes cover the footer. Attempted once per stream, so a misfire costs one over-read.
     speculativeReadAttempted = true;
-    boolean wasPinnedBeforeRead = hasPinnedGeneration(gcsItemId);
     long startPosition = Math.max(0, position - estimatedPrefetchSize);
     ByteBuffer prefetchedBuffer = readToEndOfObject(startPosition, estimatedPrefetchSize, source);
     resolveFileSizeFromItemInfo(source);
@@ -169,8 +170,6 @@ public class GcsFooterOptimizer implements FormatOptimizer {
 
     pendingSpeculativeBuffer = prefetchedBuffer;
     pendingSpeculativeStartPosition = startPosition;
-    pendingSpeculativeShareable =
-        wasPinnedBeforeRead || (fileSize >= 0 && hasPinnedGeneration(gcsItemId));
     if (fileSize < 0) {
       return copyOut(prefetchedBuffer, startPosition, position, dst);
     }
@@ -189,9 +188,7 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     if (prefetchedBuffer == null) {
       return;
     }
-    boolean shareable = pendingSpeculativeShareable;
     pendingSpeculativeBuffer = null;
-    pendingSpeculativeShareable = false;
     long startPosition = pendingSpeculativeStartPosition;
     if (prefetchSize <= 0 || startPosition + prefetchedBuffer.limit() != fileSize) {
       return;
@@ -200,12 +197,8 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     // A network fetch happened regardless of whether the shared cache already held this footer.
     telemetry.recordMetric(Metric.FOOTER_CACHE_MISS, 1L, Collections.emptyMap());
     ByteBuffer canonicalFooter = toCanonicalFooter(startPosition, prefetchedBuffer);
-    ByteBuffer footerToAdopt;
-    if (canonicalFooter == null) {
-      footerToAdopt = prefetchedBuffer;
-    } else {
-      footerToAdopt = shareable ? shareFooterIfGenerationKnown(canonicalFooter) : canonicalFooter;
-    }
+    ByteBuffer footerToAdopt =
+        canonicalFooter != null ? shareFooterIfGenerationKnown(canonicalFooter) : prefetchedBuffer;
     adoptFooterBuffer(footerToAdopt);
   }
 
@@ -336,21 +329,21 @@ public class GcsFooterOptimizer implements FormatOptimizer {
 
   private void resolveFileSizeFromItemInfo(VectoredSeekableByteChannel source) throws IOException {
     GcsItemInfo itemInfo = source.getItemInfo();
-    if (itemInfo == null || itemInfo.getSize() < 0) {
+    if (itemInfo == null) {
       return;
     }
     GcsItemId resolvedItemId = itemInfo.getItemId();
-    if (hasPinnedGeneration(this.gcsItemId)) {
-      if (hasPinnedGeneration(resolvedItemId)
-          && !this.gcsItemId.getContentGeneration().equals(resolvedItemId.getContentGeneration())) {
-        throw new IOException(
-            String.format(
-                "Resolved item generation %s does not match pinned generation %s.",
-                resolvedItemId.getContentGeneration().orElse(-1L),
-                this.gcsItemId.getContentGeneration().orElse(-1L)));
-      }
-    } else if (hasPinnedGeneration(resolvedItemId)) {
-      this.gcsItemId = resolvedItemId;
+    if (hasPinnedGeneration(this.gcsItemId)
+        && hasPinnedGeneration(resolvedItemId)
+        && !this.gcsItemId.getContentGeneration().equals(resolvedItemId.getContentGeneration())) {
+      throw new IOException(
+          String.format(
+              "Resolved item generation %s does not match pinned generation %s.",
+              resolvedItemId.getContentGeneration().orElse(-1L),
+              this.gcsItemId.getContentGeneration().orElse(-1L)));
+    }
+    if (itemInfo.getSize() < 0) {
+      return;
     }
     fileSize = itemInfo.getSize();
     prefetchSize = calculatePrefetchSize(fileSize, readOptions);
