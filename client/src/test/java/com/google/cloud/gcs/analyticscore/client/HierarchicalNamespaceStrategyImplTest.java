@@ -298,6 +298,11 @@ class HierarchicalNamespaceStrategyImplTest {
   }
 
   @Test
+  void shouldRepairImplicitParentDirectory_returnsFalse() {
+    assertThat(strategy.shouldRepairImplicitParentDirectory()).isFalse();
+  }
+
+  @Test
   void renameDirectory_validAndSpacePaddedFolderIds_delegatesNormalizedToRenameFolder()
       throws IOException {
     strategy.renameDirectory(itemIdWithGen("a/src", 5L), createGcsItemId("a/dst"));

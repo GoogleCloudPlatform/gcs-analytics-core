@@ -61,7 +61,10 @@ class FlatNamespaceStrategyImplTest {
     mockClient = mock(GcsClient.class);
     strategy =
         new FlatNamespaceStrategyImpl(
-            mockClient, GcsClientOptions.builder().build().getBatchThreads(), Optional.empty());
+            mockClient,
+            GcsClientOptions.builder().build().getBatchThreads(),
+            Optional.empty(),
+            /* repairImplicitParentDirectory= */ true);
   }
 
   @Test
@@ -372,18 +375,49 @@ class FlatNamespaceStrategyImplTest {
   void constructor_invalidArguments_throws() {
     assertThrows(
         NullPointerException.class,
-        () -> new FlatNamespaceStrategyImpl(null, /* batchThreads= */ 2, Optional.empty()));
+        () ->
+            new FlatNamespaceStrategyImpl(
+                null,
+                /* batchThreads= */ 2,
+                Optional.empty(),
+                /* repairImplicitParentDirectory= */ true));
     assertThrows(
         NullPointerException.class,
-        () -> new FlatNamespaceStrategyImpl(mockClient, /* batchThreads= */ 2, null));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> new FlatNamespaceStrategyImpl(mockClient, /* batchThreads= */ -1, Optional.empty()));
+        () ->
+            new FlatNamespaceStrategyImpl(
+                mockClient,
+                /* batchThreads= */ 2,
+                /* markerFilePattern= */ null,
+                /* repairImplicitParentDirectory= */ true));
     assertThrows(
         IllegalArgumentException.class,
         () ->
             new FlatNamespaceStrategyImpl(
-                mockClient, GcsClientOptions.MAX_BATCH_THREADS + 1, Optional.empty()));
+                mockClient,
+                /* batchThreads= */ -1,
+                Optional.empty(),
+                /* repairImplicitParentDirectory= */ true));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new FlatNamespaceStrategyImpl(
+                mockClient,
+                GcsClientOptions.MAX_BATCH_THREADS + 1,
+                Optional.empty(),
+                /* repairImplicitParentDirectory= */ true));
+  }
+
+  @Test
+  void shouldRepairImplicitParentDirectory_reflectsConstructorArgument() {
+    FlatNamespaceStrategyImpl disabled =
+        new FlatNamespaceStrategyImpl(
+            mockClient,
+            /* batchThreads= */ 2,
+            Optional.empty(),
+            /* repairImplicitParentDirectory= */ false);
+
+    assertThat(strategy.shouldRepairImplicitParentDirectory()).isTrue();
+    assertThat(disabled.shouldRepairImplicitParentDirectory()).isFalse();
   }
 
   @Test
@@ -801,7 +835,8 @@ class FlatNamespaceStrategyImplTest {
     Optional<Pattern> markerFilePattern =
         Optional.ofNullable(markerPattern)
             .map(pattern -> Pattern.compile("^(.+/)?(?:" + pattern + ")$"));
-    return new FlatNamespaceStrategyImpl(mockClient, batchThreads, markerFilePattern);
+    return new FlatNamespaceStrategyImpl(
+        mockClient, batchThreads, markerFilePattern, /* repairImplicitParentDirectory= */ true);
   }
 
   private static void assertInterruptedIOException(

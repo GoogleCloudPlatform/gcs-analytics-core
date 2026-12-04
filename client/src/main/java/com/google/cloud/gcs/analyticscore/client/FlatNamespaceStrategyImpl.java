@@ -50,6 +50,7 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
   private final GcsClient gcsClient;
   private final int batchThreads;
   private final Optional<Pattern> markerFilePattern;
+  private final boolean repairImplicitParentDirectory;
 
   /**
    * Creates a strategy for flat-namespace buckets.
@@ -63,9 +64,14 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
    *     matched with {@link java.util.regex.Matcher#matches()} against the path of each
    *     non-directory object relative to the renamed directory, so a pattern for a file name must
    *     also allow parent directories, for example {@code ^(.+/)?_SUCCESS$}
+   * @param repairImplicitParentDirectory whether a rename should create a 0-byte marker for the
+   *     parent directory of the source when that parent has no marker of its own
    */
   FlatNamespaceStrategyImpl(
-      GcsClient gcsClient, int batchThreads, Optional<Pattern> markerFilePattern) {
+      GcsClient gcsClient,
+      int batchThreads,
+      Optional<Pattern> markerFilePattern,
+      boolean repairImplicitParentDirectory) {
     this.gcsClient = checkNotNull(gcsClient, "gcsClient must not be null");
     checkArgument(
         batchThreads >= 0 && batchThreads <= GcsClientOptions.MAX_BATCH_THREADS,
@@ -74,6 +80,7 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
         batchThreads);
     this.batchThreads = batchThreads;
     this.markerFilePattern = checkNotNull(markerFilePattern, "markerFilePattern must not be null");
+    this.repairImplicitParentDirectory = repairImplicitParentDirectory;
   }
 
   @Override
@@ -152,6 +159,11 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
       throw GcsExceptionUtil.createFileNotFoundException(id);
     }
     return listing.getChildren();
+  }
+
+  @Override
+  public boolean shouldRepairImplicitParentDirectory() {
+    return repairImplicitParentDirectory;
   }
 
   @Override

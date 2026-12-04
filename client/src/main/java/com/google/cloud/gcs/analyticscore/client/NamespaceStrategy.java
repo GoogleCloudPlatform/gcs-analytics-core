@@ -129,6 +129,12 @@ interface NamespaceStrategy {
       throws IOException;
 
   /**
+   * Returns whether renaming an object or directory should repair an implicit source parent
+   * directory with a 0-byte marker.
+   */
+  boolean shouldRepairImplicitParentDirectory();
+
+  /**
    * Renames an existing directory (and all of its contents) to a destination directory within the
    * same bucket.
    *

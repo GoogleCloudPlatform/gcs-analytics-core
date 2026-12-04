@@ -27,6 +27,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -489,6 +490,35 @@ class UriUtilTest {
   }
 
   @Test
+  void getParentId_rootBucketAndInvalidInputs() {
+    GcsItemId bucketId = bucketId(TEST_BUCKET);
+    GcsItemId malformed = GcsItemId.builder().setBucketName("").setObjectName("a/b").build();
+
+    assertThat(UriUtil.getParentId(GcsItemId.ROOT)).isEmpty();
+    assertThat(UriUtil.getParentId(bucketId)).hasValue(GcsItemId.ROOT);
+    assertThrows(IllegalArgumentException.class, () -> UriUtil.getParentId(malformed));
+    assertThrows(NullPointerException.class, () -> UriUtil.getParentId(null));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"f, ''", "d/, ''", "/, ''", "/f, ''", "a/b, a/", "a/b/, a/", "a/b/c/f, a/b/c/"})
+  void getParentId_objectsAndDirectories_returnsParentWithoutGeneration(
+      String objectName, String expectedParentObject) {
+    GcsItemId itemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(objectName)
+            .setContentGeneration(42L)
+            .build();
+    GcsItemId.Builder expectedBuilder = GcsItemId.builder().setBucketName(TEST_BUCKET);
+    if (!expectedParentObject.isEmpty()) {
+      expectedBuilder.setObjectName(expectedParentObject);
+    }
+
+    assertThat(UriUtil.getParentId(itemId)).hasValue(expectedBuilder.build());
+  }
+
+  @Test
   void withoutContentGeneration_stripsOrReturnsSameInstanceAndRejectsNull() {
     GcsItemId plain = objectId(TEST_PATH);
     GcsItemId withGen =
@@ -514,6 +544,18 @@ class UriUtilTest {
   void hasDotSegment_pathsWithoutDotSegment_returnsFalse(String path) {
     assertThat(UriUtil.hasDotSegment(path)).isFalse();
     assertThat(UriUtil.hasDotSegment(null)).isFalse();
+  }
+
+  @Test
+  void getLeafName_variousItemTypes_returnsExpectedLeafWithoutTrailingSlash() {
+    assertThat(UriUtil.getLeafName(GcsItemId.ROOT)).isEmpty();
+    assertThat(UriUtil.getLeafName(bucketId(TEST_BUCKET))).hasValue(TEST_BUCKET);
+    assertThat(UriUtil.getLeafName(objectId("file.txt"))).hasValue("file.txt");
+    assertThat(UriUtil.getLeafName(objectId("a/b/file.txt"))).hasValue("file.txt");
+    assertThat(UriUtil.getLeafName(objectId("dir/"))).hasValue("dir");
+    assertThat(UriUtil.getLeafName(objectId("a/b/dir/"))).hasValue("dir");
+    assertThat(UriUtil.getLeafName(objectId("/"))).isEmpty();
+    assertThrows(NullPointerException.class, () -> UriUtil.getLeafName(null));
   }
 
   @Test

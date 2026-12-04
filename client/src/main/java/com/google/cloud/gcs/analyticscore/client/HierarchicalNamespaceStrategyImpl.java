@@ -84,6 +84,12 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
   }
 
   @Override
+  public boolean shouldRepairImplicitParentDirectory() {
+    // HNS buckets maintain native parent folders natively; 0-byte marker repair is flat-only.
+    return false;
+  }
+
+  @Override
   public void renameDirectory(GcsItemId srcDirId, GcsItemId dstDirId) throws IOException {
     RenameUtil.NormalizedDirectoryRename rename =
         RenameUtil.validateAndNormalizeDirectoryRename(srcDirId, dstDirId);

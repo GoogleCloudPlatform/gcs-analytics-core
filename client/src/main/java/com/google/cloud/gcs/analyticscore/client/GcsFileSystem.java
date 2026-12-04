@@ -299,4 +299,86 @@ public interface GcsFileSystem extends AutoCloseable {
   default void mkdirs(GcsItemId itemId) throws IOException {
     throw new UnsupportedOperationException("mkdirs is not supported by " + getClass().getName());
   }
+
+  /**
+   * Renames (moves) the file or directory at {@code src} to {@code dst} within the same bucket.
+   *
+   * <p>Semantics follow {@link #rename(GcsItemId, GcsItemId)}. {@code src} and {@code dst} are
+   * parsed as in {@link #getFileInfo(URI)}: their paths are percent-decoded, so {@code
+   * gs://bucket/a%20b.txt} names the object {@code a b.txt}.
+   *
+   * <p>The default implementation parses {@code src} and {@code dst} and calls {@link
+   * #rename(GcsItemId, GcsItemId)}.
+   *
+   * @param src the {@code gs://} URI of the existing file or directory to rename
+   * @param dst the {@code gs://} URI of the target path or existing destination directory
+   * @throws NullPointerException if {@code src} or {@code dst} is {@code null}
+   * @throws IllegalArgumentException if {@code src} or {@code dst} is not a valid {@code gs://} URI
+   *     (for example, {@code gs:///}, consecutive slashes, query, or fragment) or {@code src} is
+   *     the global root ({@code gs:/})
+   * @throws UnsupportedOperationException if this implementation does not support renaming, if
+   *     {@code src} and {@code dst} are in different buckets, if {@code src} is a bucket, or if
+   *     renaming a directory into root ({@code gs:/})
+   * @throws FileNotFoundException if {@code src} or the parent of {@code dst} does not exist, or if
+   *     renaming a file to a non-existent trailing-slash path
+   * @throws FileAlreadyExistsException if {@code dst} (or the resolved target inside an existing
+   *     destination directory) already exists
+   * @throws AccessDeniedException if the caller lacks required GCS permissions
+   * @throws InterruptedIOException if the calling thread is interrupted (interrupt status stays
+   *     set)
+   * @throws IOException if renaming a directory to itself or its subdirectory, if a path contains
+   *     {@code "."} or {@code ".."} segments, if renaming a file into root, or if another I/O error
+   *     occurs
+   */
+  default void rename(URI src, URI dst) throws IOException {
+    rename(UriUtil.getItemIdFromUri(src), UriUtil.getItemIdFromUri(dst));
+  }
+
+  /**
+   * Renames (moves) the file or directory identified by {@code src} to {@code dst} within the same
+   * bucket (no cross-bucket copy+delete):
+   *
+   * <ul>
+   *   <li><b>File</b>: moves via server-side {@code objects.move} with overwrite protection;
+   *       retried moves whose earlier attempt already succeeded recover by verifying destination
+   *       checksums (so two concurrent identical {@code src -> dst} moves of the same object may
+   *       both succeed).
+   *   <li><b>Existing destination directory</b>: resolves the target to {@code
+   *       dst/<src-leaf-name>}. Renaming a file to itself or an item into its own parent directory
+   *       is a no-op.
+   *   <li><b>Flat directory</b>: non-atomic multi-object move; non-directory objects matching
+   *       {@link GcsFileSystemOptions#getMarkerFilePattern()} move in a second phase after
+   *       non-markers. When {@link GcsFileSystemOptions#isAutoRepairImplicitDirectoriesEnabled()}
+   *       is {@code true}, performs best-effort 0-byte marker repair for an implicit source parent.
+   *   <li><b>HNS directory</b>: atomic server-side native folder rename via Storage Control when
+   *       {@link GcsFileSystemOptions#isHnsApiEnabled()} is {@code true} and bucket metadata lookup
+   *       ({@code storage.buckets.get}) succeeds; {@code 401}/{@code 403} falls back to flat, which
+   *       moves objects individually and may leave empty source HNS folders behind.
+   * </ul>
+   *
+   * <p>The default implementation throws {@link UnsupportedOperationException}; {@link
+   * GcsFileSystemImpl} overrides it.
+   *
+   * @param src the existing file or directory to rename; any input content generation is ignored
+   * @param dst the target path or existing destination directory; any input content generation is
+   *     ignored
+   * @throws NullPointerException if {@code src} or {@code dst} is {@code null}
+   * @throws IllegalArgumentException if {@code src} is {@link GcsItemId#ROOT}, either non-root ID
+   *     has an empty bucket name, or {@code dst} has a leading or consecutive {@code "/"}
+   * @throws UnsupportedOperationException if this implementation does not support renaming, if
+   *     {@code src} and {@code dst} are in different buckets, if {@code src} is a bucket, or if
+   *     renaming a directory into {@link GcsItemId#ROOT}
+   * @throws FileNotFoundException if {@code src} or the parent of {@code dst} does not exist, or if
+   *     renaming a file to a non-existent trailing-slash path
+   * @throws FileAlreadyExistsException if {@code dst} or the resolved child target already exists
+   * @throws AccessDeniedException if the caller lacks required GCS permissions
+   * @throws InterruptedIOException if the calling thread is interrupted (interrupt status stays
+   *     set)
+   * @throws IOException if renaming a directory to itself or its subdirectory, if a path contains
+   *     {@code "."} or {@code ".."} segments, if renaming a file into {@link GcsItemId#ROOT}, or if
+   *     another I/O error occurs
+   */
+  default void rename(GcsItemId src, GcsItemId dst) throws IOException {
+    throw new UnsupportedOperationException("rename is not supported by " + getClass().getName());
+  }
 }

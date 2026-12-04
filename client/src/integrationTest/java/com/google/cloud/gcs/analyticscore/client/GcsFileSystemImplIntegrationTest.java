@@ -18,6 +18,7 @@ package com.google.cloud.gcs.analyticscore.client;
 import com.google.api.gax.rpc.FailedPreconditionException;
 import com.google.api.gax.rpc.NotFoundException;
 import com.google.cloud.NoCredentials;
+import com.google.cloud.storage.Blob;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.BlobInfo;
 import com.google.cloud.storage.Storage;
@@ -1244,6 +1245,215 @@ class GcsFileSystemImplIntegrationTest {
                 FileNotFoundException.class, () -> gcsClient.moveObject(srcWithGen, dstZeroId));
     }
 
+    @Test
+    @EnabledIfSystemProperty(named = GCS_INTEGRATION_TEST_BUCKET_PROPERTY, matches = ".+")
+    void rename_flatFileIntoDirAndConflictErrors_movesAndValidates() throws IOException {
+        String bucket = System.getProperty(GCS_INTEGRATION_TEST_BUCKET_PROPERTY);
+        String prefix = "it-fs-rename-" + UUID.randomUUID() + "/";
+        // Renaming a file out of the implicit prefix directory creates its placeholder object.
+        blobsToDelete.add(BlobId.of(bucket, prefix));
+        String src = prefix + "src.txt";
+        String renamed = prefix + "renamed.txt";
+        String targetDir = prefix + "target-dir/";
+        String movedInDir = targetDir + "renamed.txt";
+        String existingDst = prefix + "existing.txt";
+        createBlobForCleanup(bucket, src, TEST_FILE_CONTENT);
+        createBlobForCleanup(bucket, targetDir, new byte[0]);
+        createBlobForCleanup(bucket, existingDst, TEST_FILE_CONTENT);
+        blobsToDelete.add(BlobId.of(bucket, renamed));
+        blobsToDelete.add(BlobId.of(bucket, movedInDir));
+
+        gcsFileSystem.rename(
+                URI.create("gs://" + bucket + "/" + src),
+                URI.create("gs://" + bucket + "/" + renamed));
+        assertThat(storage.get(BlobId.of(bucket, src))).isNull();
+        assertThat(storage.readAllBytes(BlobId.of(bucket, renamed))).isEqualTo(TEST_FILE_CONTENT);
+
+        gcsFileSystem.rename(
+                URI.create("gs://" + bucket + "/" + renamed),
+                URI.create("gs://" + bucket + "/" + targetDir));
+        assertThat(storage.get(BlobId.of(bucket, renamed))).isNull();
+        assertThat(storage.readAllBytes(BlobId.of(bucket, movedInDir)))
+                .isEqualTo(TEST_FILE_CONTENT);
+
+        assertThrows(
+                FileAlreadyExistsException.class,
+                () ->
+                        gcsFileSystem.rename(
+                                URI.create("gs://" + bucket + "/" + movedInDir),
+                                URI.create("gs://" + bucket + "/" + existingDst)));
+        assertThrows(
+                FileNotFoundException.class,
+                () ->
+                        gcsFileSystem.rename(
+                                URI.create("gs://" + bucket + "/" + prefix + "missing.txt"),
+                                URI.create("gs://" + bucket + "/" + prefix + "dst.txt")));
+        assertThrows(
+                FileNotFoundException.class,
+                () ->
+                        gcsFileSystem.rename(
+                                URI.create("gs://" + bucket + "/" + movedInDir),
+                                URI.create("gs://" + bucket + "/" + prefix + "no-parent/dst.txt")));
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = GCS_INTEGRATION_TEST_BUCKET_PROPERTY, matches = ".+")
+    void rename_flatNestedDirectoryWithMarkerAndImplicitParentRepair_movesAndRepairs()
+            throws IOException {
+        String bucket = System.getProperty(GCS_INTEGRATION_TEST_BUCKET_PROPERTY);
+        String prefix = "it-fs-rename-dir-" + UUID.randomUUID() + "/";
+        // Renaming a directory out of the implicit prefix directory creates its placeholder object.
+        blobsToDelete.add(BlobId.of(bucket, prefix));
+        String srcDir = prefix + "src-dir/";
+        String dstDir = prefix + "dst-dir/";
+        String emptySrc = prefix + "empty-src/";
+        String emptyDst = prefix + "empty-dst/";
+        createBlobForCleanup(bucket, srcDir, new byte[0]);
+        createBlobForCleanup(bucket, srcDir + "part-0.txt", TEST_FILE_CONTENT);
+        createBlobForCleanup(bucket, srcDir + "sub/part-1.txt", TEST_FILE_CONTENT);
+        createBlobForCleanup(bucket, srcDir + "_SUCCESS", new byte[0]);
+        createBlobForCleanup(bucket, emptySrc, new byte[0]);
+        for (String dstObj :
+                List.of(
+                        dstDir,
+                        dstDir + "part-0.txt",
+                        dstDir + "sub/part-1.txt",
+                        dstDir + "_SUCCESS",
+                        emptyDst)) {
+            blobsToDelete.add(BlobId.of(bucket, dstObj));
+        }
+
+        try (GcsFileSystemImpl markerFs =
+                createFileSystem(GcsFileSystemOptions.builder().setMarkerFilePattern("_SUCCESS"))) {
+            markerFs.rename(
+                    URI.create("gs://" + bucket + "/" + srcDir),
+                    URI.create("gs://" + bucket + "/" + dstDir));
+
+            assertThat(storage.get(BlobId.of(bucket, srcDir))).isNull();
+            assertThat(storage.get(BlobId.of(bucket, srcDir + "part-0.txt"))).isNull();
+            assertThat(storage.get(BlobId.of(bucket, dstDir))).isNotNull();
+            assertThat(storage.readAllBytes(BlobId.of(bucket, dstDir + "sub/part-1.txt")))
+                    .isEqualTo(TEST_FILE_CONTENT);
+            assertThat(storage.get(BlobId.of(bucket, dstDir + "_SUCCESS"))).isNotNull();
+
+            markerFs.rename(
+                    URI.create("gs://" + bucket + "/" + emptySrc),
+                    URI.create("gs://" + bucket + "/" + emptyDst));
+            assertThat(storage.get(BlobId.of(bucket, emptySrc))).isNull();
+            assertThat(storage.get(BlobId.of(bucket, emptyDst))).isNotNull();
+        }
+
+        String implicitParent = prefix + "implicit-parent/";
+        String onlyFile = implicitParent + "only.txt";
+        String movedOut = prefix + "moved-out.txt";
+        blobsToDelete.add(BlobId.of(bucket, implicitParent));
+        blobsToDelete.add(BlobId.of(bucket, movedOut));
+        createBlobForCleanup(bucket, onlyFile, TEST_FILE_CONTENT);
+
+        gcsFileSystem.rename(
+                URI.create("gs://" + bucket + "/" + onlyFile),
+                URI.create("gs://" + bucket + "/" + movedOut));
+
+        assertThat(storage.get(BlobId.of(bucket, onlyFile))).isNull();
+        assertThat(storage.readAllBytes(BlobId.of(bucket, movedOut))).isEqualTo(TEST_FILE_CONTENT);
+        Blob repairedParent = storage.get(BlobId.of(bucket, implicitParent));
+        assertThat(repairedParent).isNotNull();
+        assertThat(repairedParent.getSize()).isEqualTo(0L);
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = GCS_INTEGRATION_HNS_TEST_BUCKET_PROPERTY, matches = ".+")
+    void rename_hnsFileNativeFoldersAndErrors_renamesAtomically() throws IOException {
+        String bucket = System.getProperty(GCS_INTEGRATION_HNS_TEST_BUCKET_PROPERTY);
+        String prefix = "it-fs-rename-hns-" + UUID.randomUUID() + "/";
+        String srcFile = prefix + "file.txt";
+        String renamedFile = prefix + "file-renamed.txt";
+        String existingFile = prefix + "existing.txt";
+        String targetFolder = prefix + "target-folder/";
+        String srcFolder = prefix + "src-folder/";
+        String dstFolder = prefix + "dst-folder/";
+        String emptySrcFolder = prefix + "empty-folder/";
+        String emptyDstFolder = prefix + "empty-folder-renamed/";
+        for (String folder :
+                List.of(
+                        prefix,
+                        targetFolder,
+                        srcFolder,
+                        srcFolder + "nested/",
+                        dstFolder,
+                        dstFolder + "nested/",
+                        emptySrcFolder,
+                        emptyDstFolder)) {
+            registerFolderForCleanup(bucket, folder);
+        }
+        gcsFileSystem.mkdirs(URI.create("gs://" + bucket + "/" + targetFolder));
+        gcsFileSystem.mkdirs(URI.create("gs://" + bucket + "/" + srcFolder + "nested/"));
+        gcsFileSystem.mkdirs(URI.create("gs://" + bucket + "/" + emptySrcFolder));
+        createBlobForCleanup(bucket, srcFile, TEST_FILE_CONTENT);
+        createBlobForCleanup(bucket, existingFile, TEST_FILE_CONTENT);
+        createBlobForCleanup(bucket, srcFolder + "nested/data.txt", TEST_FILE_CONTENT);
+        blobsToDelete.add(BlobId.of(bucket, renamedFile));
+        blobsToDelete.add(BlobId.of(bucket, targetFolder + "file-renamed.txt"));
+        blobsToDelete.add(BlobId.of(bucket, dstFolder + "nested/data.txt"));
+
+        gcsFileSystem.rename(
+                URI.create("gs://" + bucket + "/" + srcFile),
+                URI.create("gs://" + bucket + "/" + renamedFile));
+        assertThat(storage.get(BlobId.of(bucket, srcFile))).isNull();
+        assertThat(storage.readAllBytes(BlobId.of(bucket, renamedFile)))
+                .isEqualTo(TEST_FILE_CONTENT);
+
+        gcsFileSystem.rename(
+                URI.create("gs://" + bucket + "/" + renamedFile),
+                URI.create("gs://" + bucket + "/" + targetFolder));
+        assertThat(storage.readAllBytes(BlobId.of(bucket, targetFolder + "file-renamed.txt")))
+                .isEqualTo(TEST_FILE_CONTENT);
+
+        gcsFileSystem.rename(
+                URI.create("gs://" + bucket + "/" + srcFolder),
+                URI.create("gs://" + bucket + "/" + dstFolder));
+        assertThrows(
+                FileNotFoundException.class,
+                () -> gcsFileSystem.getFileInfo(URI.create("gs://" + bucket + "/" + srcFolder)));
+        assertThat(
+                        gcsFileSystem
+                                .getFileInfo(URI.create("gs://" + bucket + "/" + dstFolder))
+                                .getItemInfo()
+                                .getItemType())
+                .isEqualTo(GcsItemInfo.ItemType.NATIVE_FOLDER);
+        assertThat(storage.readAllBytes(BlobId.of(bucket, dstFolder + "nested/data.txt")))
+                .isEqualTo(TEST_FILE_CONTENT);
+
+        gcsFileSystem.rename(
+                URI.create("gs://" + bucket + "/" + emptySrcFolder),
+                URI.create("gs://" + bucket + "/" + emptyDstFolder));
+        assertThrows(
+                FileNotFoundException.class,
+                () ->
+                        gcsFileSystem.getFileInfo(
+                                URI.create("gs://" + bucket + "/" + emptySrcFolder)));
+        assertThat(
+                        gcsFileSystem
+                                .getFileInfo(URI.create("gs://" + bucket + "/" + emptyDstFolder))
+                                .getItemInfo()
+                                .getItemType())
+                .isEqualTo(GcsItemInfo.ItemType.NATIVE_FOLDER);
+
+        assertThrows(
+                FileAlreadyExistsException.class,
+                () ->
+                        gcsFileSystem.rename(
+                                URI.create(
+                                        "gs://" + bucket + "/" + targetFolder + "file-renamed.txt"),
+                                URI.create("gs://" + bucket + "/" + existingFile)));
+        assertThrows(
+                FileNotFoundException.class,
+                () ->
+                        gcsFileSystem.rename(
+                                URI.create("gs://" + bucket + "/" + prefix + "missing.txt"),
+                                URI.create("gs://" + bucket + "/" + prefix + "dst.txt")));
+    }
+
     private void createBlobForCleanup(String bucket, String objectName, byte[] content) {
         BlobId blobId = BlobId.of(bucket, objectName);
         blobsToDelete.add(blobId);
@@ -1256,6 +1466,21 @@ class GcsFileSystemImplIntegrationTest {
                 .setObjectName(objectName)
                 .setContentGeneration(generation)
                 .build();
+    }
+
+    private void registerFolderForCleanup(String bucket, String folderPath) {
+        String normalized = UriUtil.removeTrailingSlash(folderPath);
+        foldersToDelete.add("projects/_/buckets/" + bucket + "/folders/" + normalized);
+    }
+
+    private GcsFileSystemImpl createFileSystem(GcsFileSystemOptions.Builder optionsBuilder) {
+        GcsClientOptions.Builder clientBuilder = GcsClientOptions.builder();
+        String projectId = System.getProperty("gcs.integration.test.project-id");
+        if (projectId != null && !projectId.isEmpty()) {
+            clientBuilder.setProjectId(projectId);
+        }
+        return new GcsFileSystemImpl(
+                optionsBuilder.setGcsClientOptions(clientBuilder.build()).build());
     }
 
     private static class TestWriteContext {
