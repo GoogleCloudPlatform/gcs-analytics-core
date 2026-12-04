@@ -15,6 +15,9 @@
  */
 package com.google.cloud.gcs.analyticscore.client;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+
 import com.google.common.annotations.VisibleForTesting;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -24,7 +27,6 @@ import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 
 @VisibleForTesting
@@ -409,17 +411,15 @@ public interface GcsClient {
    * interrupted; throws the first failure with later failures suppressed (capped).
    */
   default void deleteObjects(List<GcsItemId> itemIds) throws IOException {
-    Objects.requireNonNull(itemIds, "itemIds must not be null");
+    checkNotNull(itemIds, "itemIds must not be null");
     for (GcsItemId itemId : itemIds) {
-      Objects.requireNonNull(itemId, "itemId must not be null");
-      if (!itemId.isGcsObject()) {
-        throw new IllegalArgumentException("Expected a GCS object itemId, but got: " + itemId);
-      }
-      if (itemId.getContentGeneration().isPresent() && itemId.getContentGeneration().get() <= 0L) {
-        throw new IllegalArgumentException(
-            "Expected positive contentGeneration for deleteObject, but got: "
-                + itemId.getContentGeneration().get());
-      }
+      checkNotNull(itemId, "itemId must not be null");
+      checkArgument(itemId.isGcsObject(), "Expected a GCS object itemId, but got: %s", itemId);
+      Optional<Long> generation = itemId.getContentGeneration();
+      checkArgument(
+          generation.isEmpty() || generation.get() > 0L,
+          "Expected positive contentGeneration for deleteObject, but got: %s",
+          generation.orElse(null));
     }
     IOException failure = null;
     int suppressedCount = 0;
