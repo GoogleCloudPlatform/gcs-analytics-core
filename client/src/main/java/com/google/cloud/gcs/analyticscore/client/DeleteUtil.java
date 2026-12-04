@@ -1,0 +1,187 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.google.cloud.gcs.analyticscore.client;
+
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.NavigableMap;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
+
+/**
+ * Shared helpers for deleting objects, directories and bucket contents, used by {@link
+ * GcsFileSystemImpl} and both {@link NamespaceStrategy} implementations.
+ */
+final class DeleteUtil {
+
+  /** Minimal field projection (name + generation) for recursive delete listings. */
+  static final GcsListOptions DELETE_LIST_OPTIONS =
+      GcsListOptions.LIST_RECURSIVE.toBuilder()
+          .setFields(GcsListOptions.ListField.NAME, GcsListOptions.ListField.GENERATION)
+          .build();
+
+  private DeleteUtil() {}
+
+  /** Throws {@link InterruptedIOException} (preserving interrupt status) if interrupted. */
+  static void checkNotInterrupted(GcsItemId itemId) throws InterruptedIOException {
+    if (Thread.currentThread().isInterrupted()) {
+      throw new InterruptedIOException(
+          "Interrupted while deleting: " + UriUtil.getStringPath(itemId));
+    }
+  }
+
+  /** Returns {@code true} if no items or prefixes exist under {@code prefixId}. */
+  static boolean isPrefixEmpty(GcsClient gcsClient, GcsItemId prefixId, GcsListOptions baseOptions)
+      throws IOException {
+    GcsListOptions listOptions = baseOptions;
+    while (true) {
+      checkNotInterrupted(prefixId);
+      GcsListPage<GcsItemInfo> page = gcsClient.listObjectsPage(prefixId, listOptions);
+      if (!page.getItems().isEmpty() || !page.getPrefixes().isEmpty()) {
+        return false;
+      }
+      if (!page.hasNextPage()) {
+        return true;
+      }
+      listOptions =
+          baseOptions.toBuilder().setPageToken(page.getNextPageToken().orElseThrow()).build();
+    }
+  }
+
+  /** Deduplicates directory IDs by path and groups them from deepest to shallowest. */
+  static Collection<List<GcsItemId>> groupByDepthDescending(List<GcsItemId> dirIds) {
+    NavigableMap<Integer, List<GcsItemId>> byDepth = new TreeMap<>(Collections.reverseOrder());
+    Set<String> seenPaths = new HashSet<>();
+    for (GcsItemId dirId : dirIds) {
+      String path = dirId.getObjectName().orElse("");
+      if (!path.isEmpty() && seenPaths.add(path)) {
+        byDepth
+            .computeIfAbsent(UriUtil.directoryDepth(dirId), ignored -> new ArrayList<>())
+            .add(dirId);
+      }
+    }
+    return byDepth.values();
+  }
+
+  /**
+   * Queues deletes of {@code objectIds} on {@code batchExecutor}, grouping up to {@code
+   * maxRequestsPerBatch} over HTTP (spread across {@code batchThreads}) and 1 per call over gRPC.
+   */
+  static void queueObjectDeletes(
+      GcsClient gcsClient,
+      GcsClientOptions clientOptions,
+      BatchExecutor batchExecutor,
+      GcsItemId contextId,
+      List<GcsItemId> objectIds)
+      throws InterruptedIOException {
+    if (objectIds.isEmpty()) {
+      return;
+    }
+    int batchSize = clientOptions.isGrpcEnabled() ? 1 : clientOptions.getMaxRequestsPerBatch();
+    int batchThreads = clientOptions.getBatchThreads();
+    if (batchThreads > 0) {
+      long spreadSize = ((long) objectIds.size() + batchThreads - 1L) / batchThreads;
+      batchSize = (int) Math.max(1L, Math.min(batchSize, spreadSize));
+    }
+    for (int start = 0; start < objectIds.size(); start += batchSize) {
+      checkNotInterrupted(contextId);
+      List<GcsItemId> batch =
+          List.copyOf(objectIds.subList(start, Math.min(start + batchSize, objectIds.size())));
+      batchExecutor.queue(
+          () -> {
+            gcsClient.deleteObjects(batch);
+            return null;
+          },
+          null);
+    }
+  }
+
+  /**
+   * Deletes {@code itemIds} one at a time with {@link GcsClient#deleteObject(GcsItemId)}. Checks
+   * every ID before the first delete, attempts every delete unless interrupted, and throws the
+   * first failure with later failures suppressed (capped).
+   */
+  static void deleteObjectsOneByOne(GcsClient gcsClient, List<GcsItemId> itemIds)
+      throws IOException {
+    checkNotNull(itemIds, "itemIds must not be null");
+    for (GcsItemId itemId : itemIds) {
+      checkNotNull(itemId, "itemId must not be null");
+      checkArgument(itemId.isGcsObject(), "Expected a GCS object itemId, but got: %s", itemId);
+      Optional<Long> generation = itemId.getContentGeneration();
+      checkArgument(
+          generation.isEmpty() || generation.get() > 0L,
+          "Expected positive contentGeneration for deleteObject, but got: %s",
+          generation.orElse(null));
+    }
+    IOException failure = null;
+    int suppressedCount = 0;
+    for (GcsItemId itemId : itemIds) {
+      if (Thread.currentThread().isInterrupted()) {
+        InterruptedIOException interrupted =
+            new InterruptedIOException("Interrupted while deleting objects");
+        if (failure != null) {
+          interrupted.addSuppressed(failure);
+        }
+        throw interrupted;
+      }
+      try {
+        gcsClient.deleteObject(itemId);
+      } catch (IOException e) {
+        if (e instanceof InterruptedIOException && Thread.currentThread().isInterrupted()) {
+          if (failure != null && failure != e) {
+            e.addSuppressed(failure);
+          }
+          throw e;
+        }
+        if (failure == null) {
+          failure = e;
+        } else if (e != failure && suppressedCount < BatchExecutor.MAX_SUPPRESSED) {
+          failure.addSuppressed(e);
+          suppressedCount++;
+        }
+      }
+    }
+    if (failure != null) {
+      throw failure;
+    }
+  }
+
+  /** Returns {@code itemInfo}'s ID with a positive content generation if known, or none. */
+  static GcsItemId itemIdWithPositiveGeneration(GcsItemInfo itemInfo) {
+    GcsItemId itemId = itemInfo.getItemId();
+    if (itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent()) {
+      return itemId;
+    }
+    Optional<Long> infoGen = itemInfo.getContentGeneration().filter(gen -> gen > 0L);
+    if (infoGen.isPresent()) {
+      GcsItemId.Builder builder = GcsItemId.builder().setBucketName(itemId.getBucketName());
+      itemId.getObjectName().ifPresent(builder::setObjectName);
+      builder.setContentGeneration(infoGen.get());
+      return builder.build();
+    }
+    return UriUtil.withoutContentGeneration(itemId);
+  }
+}
