@@ -472,7 +472,7 @@ class FlatNamespaceStrategyImplTest {
     GcsItemId rootDir = createGcsItemIdWithGen("root/", 1L);
     GcsItemId childFile = createGcsItemIdWithGen("root/file.txt", 2L);
     GcsItemInfo rootInfo = createPlaceholderInfo(rootDir);
-    when(mockClient.listObjectsPage(rootDir.toDirectoryId(), NamespaceStrategy.DELETE_LIST_OPTIONS))
+    when(mockClient.listObjectsPage(rootDir.toDirectoryId(), DeleteUtil.DELETE_LIST_OPTIONS))
         .thenReturn(
             GcsListPage.<GcsItemInfo>builder()
                 .setPrefixObject(rootInfo)
@@ -509,7 +509,7 @@ class FlatNamespaceStrategyImplTest {
     GcsItemId dirA = createGcsItemIdWithGen("a/", 1L);
     GcsItemId dirAB = createGcsItemIdWithGen("a/b/", 2L);
     GcsItemId file = createGcsItemIdWithGen("a/b/file.txt", 3L);
-    when(mockClient.listObjectsPage(bucketId, NamespaceStrategy.DELETE_LIST_OPTIONS))
+    when(mockClient.listObjectsPage(bucketId, DeleteUtil.DELETE_LIST_OPTIONS))
         .thenReturn(
             GcsListPage.<GcsItemInfo>builder()
                 .setItems(
@@ -540,7 +540,7 @@ class FlatNamespaceStrategyImplTest {
     doAnswer(inv -> batches.add(inv.getArgument(0))).when(mockClient).deleteObjects(any());
 
     try (BatchExecutor batchExecutor = new BatchExecutor(batchThreads)) {
-      NamespaceStrategy.queueObjectDeletes(
+      DeleteUtil.queueObjectDeletes(
           mockClient, clientOptions, batchExecutor, createGcsItemId("dir/"), objectIds);
     }
 
@@ -573,7 +573,7 @@ class FlatNamespaceStrategyImplTest {
     assertInterruptedIOException(
         () -> {
           try (BatchExecutor batchExecutor = new BatchExecutor(0)) {
-            NamespaceStrategy.queueObjectDeletes(
+            DeleteUtil.queueObjectDeletes(
                 mockClient, clientOptions, batchExecutor, createGcsItemId("dir/"), objectIds);
           }
         });

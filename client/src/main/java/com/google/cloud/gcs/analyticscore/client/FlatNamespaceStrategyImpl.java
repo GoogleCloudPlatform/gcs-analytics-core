@@ -131,19 +131,19 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
     GcsItemId dirId = dirInfo.getItemId().toDirectoryId();
     checkArgument(dirId.isGcsObject(), "Expected a directory itemId, but got: %s", dirId);
     if (!recursive) {
-      if (!NamespaceStrategy.isPrefixEmpty(gcsClient, dirId, GcsListOptions.EMPTINESS_CHECK_FLAT)) {
+      if (!DeleteUtil.isPrefixEmpty(gcsClient, dirId, GcsListOptions.EMPTINESS_CHECK_FLAT)) {
         throw new DirectoryNotEmptyException(UriUtil.getStringPath(dirId));
       }
       if (dirInfo.getItemType() != GcsItemInfo.ItemType.INFERRED_DIRECTORY) {
-        NamespaceStrategy.checkNotInterrupted(dirId);
-        gcsClient.deleteObject(NamespaceStrategy.itemIdWithPositiveGeneration(dirInfo));
+        DeleteUtil.checkNotInterrupted(dirId);
+        gcsClient.deleteObject(DeleteUtil.itemIdWithPositiveGeneration(dirInfo));
       }
       return;
     }
 
     GcsItemId initialSelfPlaceholder =
         dirInfo.getItemType() == GcsItemInfo.ItemType.PLACEHOLDER_DIRECTORY
-            ? NamespaceStrategy.itemIdWithPositiveGeneration(dirInfo)
+            ? DeleteUtil.itemIdWithPositiveGeneration(dirInfo)
             : null;
     deleteFlatSubtree(dirId, initialSelfPlaceholder);
   }
@@ -153,8 +153,7 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
     checkNotNull(bucketId, "bucketId must not be null");
     checkArgument(bucketId.isBucket(), "Expected a bucket itemId, but got: %s", bucketId);
     if (!recursive) {
-      if (!NamespaceStrategy.isPrefixEmpty(
-          gcsClient, bucketId, GcsListOptions.EMPTINESS_CHECK_FLAT)) {
+      if (!DeleteUtil.isPrefixEmpty(gcsClient, bucketId, GcsListOptions.EMPTINESS_CHECK_FLAT)) {
         throw new DirectoryNotEmptyException(UriUtil.getStringPath(bucketId));
       }
       return;
@@ -168,42 +167,38 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
     GcsClientOptions clientOptions = fileSystemOptions.getGcsClientOptions();
     try (BatchExecutor batchExecutor = new BatchExecutor(clientOptions.getBatchThreads())) {
       List<GcsItemId> nestedDirPlaceholders = new ArrayList<>();
-      GcsListOptions listOptions = NamespaceStrategy.DELETE_LIST_OPTIONS;
+      GcsListOptions listOptions = DeleteUtil.DELETE_LIST_OPTIONS;
       while (true) {
-        NamespaceStrategy.checkNotInterrupted(prefixId);
+        DeleteUtil.checkNotInterrupted(prefixId);
         GcsListPage<GcsItemInfo> page = gcsClient.listObjectsPage(prefixId, listOptions);
         if (page.getPrefixObject().isPresent()) {
-          selfPlaceholder =
-              NamespaceStrategy.itemIdWithPositiveGeneration(page.getPrefixObject().get());
+          selfPlaceholder = DeleteUtil.itemIdWithPositiveGeneration(page.getPrefixObject().get());
         }
         List<GcsItemId> fileIds = new ArrayList<>();
         for (GcsItemInfo item : page.getItems()) {
-          GcsItemId targetId = NamespaceStrategy.itemIdWithPositiveGeneration(item);
+          GcsItemId targetId = DeleteUtil.itemIdWithPositiveGeneration(item);
           (targetId.isDirectory() ? nestedDirPlaceholders : fileIds).add(targetId);
         }
-        NamespaceStrategy.queueObjectDeletes(
-            gcsClient, clientOptions, batchExecutor, prefixId, fileIds);
+        DeleteUtil.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, prefixId, fileIds);
         if (!page.hasNextPage()) {
           break;
         }
         listOptions =
-            NamespaceStrategy.DELETE_LIST_OPTIONS.toBuilder()
+            DeleteUtil.DELETE_LIST_OPTIONS.toBuilder()
                 .setPageToken(page.getNextPageToken().orElseThrow())
                 .build();
       }
       batchExecutor.awaitRequestsCompletion();
 
-      for (List<GcsItemId> level :
-          NamespaceStrategy.groupByDepthDescending(nestedDirPlaceholders)) {
-        NamespaceStrategy.checkNotInterrupted(prefixId);
-        NamespaceStrategy.queueObjectDeletes(
-            gcsClient, clientOptions, batchExecutor, prefixId, level);
+      for (List<GcsItemId> level : DeleteUtil.groupByDepthDescending(nestedDirPlaceholders)) {
+        DeleteUtil.checkNotInterrupted(prefixId);
+        DeleteUtil.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, prefixId, level);
         batchExecutor.awaitRequestsCompletion();
       }
     }
 
     if (selfPlaceholder != null) {
-      NamespaceStrategy.checkNotInterrupted(prefixId);
+      DeleteUtil.checkNotInterrupted(prefixId);
       gcsClient.deleteObject(selfPlaceholder);
     }
   }

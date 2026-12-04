@@ -3447,7 +3447,7 @@ class GcsFileSystemImplTest {
     GcsItemId fileId = deleteItemIdWithGen(hnsBucket, "a/file.txt", 3L);
     GcsItemId folderA = deleteItemId(hnsBucket, "a/");
     when(mockClient.getBucketInfo(hnsBucketId)).thenReturn(GcsItemInfo.createBucket(hnsBucketId));
-    when(mockClient.listObjectsPage(hnsBucketId, NamespaceStrategy.DELETE_LIST_OPTIONS))
+    when(mockClient.listObjectsPage(hnsBucketId, DeleteUtil.DELETE_LIST_OPTIONS))
         .thenReturn(
             GcsListPage.<GcsItemInfo>builder().setItems(List.of(deleteObjectInfo(fileId))).build());
     when(mockClient.listFolders(hnsBucketId))
@@ -3479,7 +3479,7 @@ class GcsFileSystemImplTest {
     GcsItemId fileId = deleteItemIdWithGen(hnsBucket, "a/file.txt", 3L);
     GcsItemId folderA = deleteItemId(hnsBucket, "a/");
     when(mockClient.getBucketInfo(hnsBucketId)).thenReturn(GcsItemInfo.createBucket(hnsBucketId));
-    when(mockClient.listObjectsPage(hnsBucketId, NamespaceStrategy.DELETE_LIST_OPTIONS))
+    when(mockClient.listObjectsPage(hnsBucketId, DeleteUtil.DELETE_LIST_OPTIONS))
         .thenReturn(
             GcsListPage.<GcsItemInfo>builder().setItems(List.of(deleteObjectInfo(fileId))).build());
     when(mockClient.listFolders(hnsBucketId))

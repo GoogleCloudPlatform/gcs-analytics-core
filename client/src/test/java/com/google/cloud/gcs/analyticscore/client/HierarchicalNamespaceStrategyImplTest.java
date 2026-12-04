@@ -433,7 +433,7 @@ class HierarchicalNamespaceStrategyImplTest {
     GcsItemId deepFolder = createGcsItemId("root/sub/deep/");
     GcsItemId legacyObject = itemIdWithGen("root/", 10L);
     GcsItemId fileObject = itemIdWithGen("root/sub/deep/file.txt", 20L);
-    when(mockClient.listObjectsPage(rootFolder, NamespaceStrategy.DELETE_LIST_OPTIONS))
+    when(mockClient.listObjectsPage(rootFolder, DeleteUtil.DELETE_LIST_OPTIONS))
         .thenReturn(
             GcsListPage.<GcsItemInfo>builder()
                 .setPrefixObject(placeholderInfo(legacyObject, 0L))
@@ -494,7 +494,7 @@ class HierarchicalNamespaceStrategyImplTest {
       throws IOException {
     GcsItemId rootFolder = createGcsItemId("root/");
     GcsItemId childFile = itemIdWithGen("root/child.txt", 11L);
-    when(mockClient.listObjectsPage(rootFolder, NamespaceStrategy.DELETE_LIST_OPTIONS))
+    when(mockClient.listObjectsPage(rootFolder, DeleteUtil.DELETE_LIST_OPTIONS))
         .thenReturn(
             GcsListPage.<GcsItemInfo>builder().setItems(List.of(objectInfo(childFile))).build());
     doThrow(new IOException("object delete failed")).when(mockClient).deleteObject(childFile);
@@ -531,7 +531,7 @@ class HierarchicalNamespaceStrategyImplTest {
     GcsItemId fileId = itemIdWithGen("a/b/file.txt", 9L);
     GcsItemId folderA = createGcsItemId("a/");
     GcsItemId folderAB = createGcsItemId("a/b/");
-    when(mockClient.listObjectsPage(bucketId, NamespaceStrategy.DELETE_LIST_OPTIONS))
+    when(mockClient.listObjectsPage(bucketId, DeleteUtil.DELETE_LIST_OPTIONS))
         .thenReturn(
             GcsListPage.<GcsItemInfo>builder().setItems(List.of(objectInfo(fileId))).build());
     when(mockClient.listFolders(bucketId))
@@ -552,7 +552,7 @@ class HierarchicalNamespaceStrategyImplTest {
     GcsItemId rootFolder = createGcsItemId("root/");
     GcsItemId subA = createGcsItemId("root/a/");
     GcsItemId subB = createGcsItemId("root/b/");
-    when(mockClient.listObjectsPage(rootFolder, NamespaceStrategy.DELETE_LIST_OPTIONS))
+    when(mockClient.listObjectsPage(rootFolder, DeleteUtil.DELETE_LIST_OPTIONS))
         .thenReturn(GcsListPage.<GcsItemInfo>builder().build());
     when(mockClient.listFolders(rootFolder))
         .thenReturn(List.of(folderInfo(rootFolder), folderInfo(subA), folderInfo(subB)));

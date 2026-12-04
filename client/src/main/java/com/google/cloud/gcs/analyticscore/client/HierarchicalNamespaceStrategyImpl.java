@@ -132,8 +132,7 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
     checkNotNull(bucketId, "bucketId must not be null");
     checkArgument(bucketId.isBucket(), "Expected a bucket itemId, but got: %s", bucketId);
     if (!recursive) {
-      if (!NamespaceStrategy.isPrefixEmpty(
-          gcsClient, bucketId, GcsListOptions.EMPTINESS_CHECK_HNS)) {
+      if (!DeleteUtil.isPrefixEmpty(gcsClient, bucketId, GcsListOptions.EMPTINESS_CHECK_HNS)) {
         throw new DirectoryNotEmptyException(UriUtil.getStringPath(bucketId));
       }
       return;
@@ -146,7 +145,7 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
     GcsItemId legacySelfPlaceholder = null;
     GcsListOptions listOptions = HNS_NON_RECURSIVE_CHECK_OPTIONS;
     while (true) {
-      NamespaceStrategy.checkNotInterrupted(dirId);
+      DeleteUtil.checkNotInterrupted(dirId);
       GcsListPage<GcsItemInfo> page = gcsClient.listObjectsPage(dirId, listOptions);
       if (!page.getItems().isEmpty() || !page.getPrefixes().isEmpty()) {
         throw new DirectoryNotEmptyException(UriUtil.getStringPath(dirId));
@@ -156,7 +155,7 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
         if (prefixObject.getSize() != 0L) {
           throw new DirectoryNotEmptyException(UriUtil.getStringPath(dirId));
         }
-        legacySelfPlaceholder = NamespaceStrategy.itemIdWithPositiveGeneration(prefixObject);
+        legacySelfPlaceholder = DeleteUtil.itemIdWithPositiveGeneration(prefixObject);
       }
       if (!page.hasNextPage()) {
         break;
@@ -167,10 +166,10 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
               .build();
     }
     if (legacySelfPlaceholder != null) {
-      NamespaceStrategy.checkNotInterrupted(dirId);
+      DeleteUtil.checkNotInterrupted(dirId);
       gcsClient.deleteObject(legacySelfPlaceholder);
     }
-    NamespaceStrategy.checkNotInterrupted(dirId);
+    DeleteUtil.checkNotInterrupted(dirId);
     gcsClient.deleteFolder(dirId);
   }
 
@@ -178,31 +177,29 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
       throws IOException {
     GcsClientOptions clientOptions = fileSystemOptions.getGcsClientOptions();
     try (BatchExecutor batchExecutor = new BatchExecutor(clientOptions.getBatchThreads())) {
-      GcsListOptions listOptions = NamespaceStrategy.DELETE_LIST_OPTIONS;
+      GcsListOptions listOptions = DeleteUtil.DELETE_LIST_OPTIONS;
       while (true) {
-        NamespaceStrategy.checkNotInterrupted(prefixId);
+        DeleteUtil.checkNotInterrupted(prefixId);
         GcsListPage<GcsItemInfo> page = gcsClient.listObjectsPage(prefixId, listOptions);
         List<GcsItemId> objectIds = new ArrayList<>();
         if (page.getPrefixObject().isPresent()) {
-          objectIds.add(
-              NamespaceStrategy.itemIdWithPositiveGeneration(page.getPrefixObject().get()));
+          objectIds.add(DeleteUtil.itemIdWithPositiveGeneration(page.getPrefixObject().get()));
         }
         for (GcsItemInfo item : page.getItems()) {
-          objectIds.add(NamespaceStrategy.itemIdWithPositiveGeneration(item));
+          objectIds.add(DeleteUtil.itemIdWithPositiveGeneration(item));
         }
-        NamespaceStrategy.queueObjectDeletes(
-            gcsClient, clientOptions, batchExecutor, prefixId, objectIds);
+        DeleteUtil.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, prefixId, objectIds);
         if (!page.hasNextPage()) {
           break;
         }
         listOptions =
-            NamespaceStrategy.DELETE_LIST_OPTIONS.toBuilder()
+            DeleteUtil.DELETE_LIST_OPTIONS.toBuilder()
                 .setPageToken(page.getNextPageToken().orElseThrow())
                 .build();
       }
       batchExecutor.awaitRequestsCompletion();
 
-      NamespaceStrategy.checkNotInterrupted(prefixId);
+      DeleteUtil.checkNotInterrupted(prefixId);
       List<GcsItemId> folderIds = new ArrayList<>();
       for (GcsItemInfo folder : gcsClient.listFolders(prefixId)) {
         folderIds.add(folder.getItemId().toDirectoryId());
@@ -210,9 +207,9 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
       if (includeRootFolder) {
         folderIds.add(prefixId.toDirectoryId());
       }
-      for (List<GcsItemId> level : NamespaceStrategy.groupByDepthDescending(folderIds)) {
+      for (List<GcsItemId> level : DeleteUtil.groupByDepthDescending(folderIds)) {
         for (GcsItemId folderId : level) {
-          NamespaceStrategy.checkNotInterrupted(prefixId);
+          DeleteUtil.checkNotInterrupted(prefixId);
           batchExecutor.queue(
               () -> {
                 gcsClient.deleteFolder(folderId);

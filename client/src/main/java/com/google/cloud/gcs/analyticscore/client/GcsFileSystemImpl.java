@@ -543,7 +543,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     // Delete ignores caller-supplied content generation; strip it once so lookups and error
     // messages omit it while live lookup/listing generations still guard object deletes.
     GcsItemId targetId = UriUtil.withoutContentGeneration(itemId);
-    NamespaceStrategy.checkNotInterrupted(targetId);
+    DeleteUtil.checkNotInterrupted(targetId);
 
     GcsItemInfo itemInfo = getItemInfoInternal(targetId, /* inferImplicitDirectories= */ true);
     GcsItemId resolvedId = itemInfo.getItemId();
@@ -587,7 +587,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
       if (itemInfo.getItemType() == GcsItemInfo.ItemType.BUCKET) {
         strategy.deleteBucketContents(resolvedId, recursive);
         if (fileSystemOptions.isBucketDeleteEnabled()) {
-          NamespaceStrategy.checkNotInterrupted(resolvedId);
+          DeleteUtil.checkNotInterrupted(resolvedId);
           gcsClient.deleteBucket(resolvedId);
         } else {
           LOG.info(
@@ -595,8 +595,8 @@ public class GcsFileSystemImpl implements GcsFileSystem {
               resolvedId.getBucketName());
         }
       } else if (itemInfo.getItemType() == GcsItemInfo.ItemType.OBJECT) {
-        NamespaceStrategy.checkNotInterrupted(resolvedId);
-        gcsClient.deleteObject(NamespaceStrategy.itemIdWithPositiveGeneration(itemInfo));
+        DeleteUtil.checkNotInterrupted(resolvedId);
+        gcsClient.deleteObject(DeleteUtil.itemIdWithPositiveGeneration(itemInfo));
       } else {
         strategy.deleteDirectory(itemInfo, recursive);
       }
