@@ -55,6 +55,7 @@ import java.net.URI;
 import java.net.URL;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
@@ -62,6 +63,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
@@ -858,11 +860,11 @@ class GcsHttpTransportFactoryTest {
   void createNetHttpTransportBuilder_withShouldUseProxyPropertyAndCredentials_buildsTransport()
       throws IOException, GeneralSecurityException {
     System.setProperty(SHOULD_USE_PROXY_PROPERTY, "true");
-    System.setProperty(HTTPS_PROXY_HOST_PROPERTY, PROXY_HOST);
+    System.setProperty(HTTPS_PROXY_HOST_PROPERTY, "127.0.0.1");
     System.setProperty(HTTPS_PROXY_PORT_PROPERTY, String.valueOf(PROXY_PORT));
     GcsAuthOptions options =
         GcsAuthOptions.builder()
-            .setProxyAddress(PROXY_ADDRESS)
+            .setProxyAddress("127.0.0.1:" + PROXY_PORT)
             .setProxyUsername(RedactedString.create("user"))
             .setProxyPassword(RedactedString.create("pass"))
             .build();
@@ -950,6 +952,81 @@ class GcsHttpTransportFactoryTest {
     }
 
     assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
+  }
+
+  @Test
+  void createProxyAuthenticator_mutatingPasswordArrays_doesNotAffectCachedCredentials() {
+    Proxy proxy = createHttpProxy("defensive-clone.example.com");
+    char[] inputPassword = "secret".toCharArray();
+    PasswordAuthentication inputAuth = new PasswordAuthentication("user", inputPassword);
+    Authenticator authenticator =
+        GcsHttpTransportFactory.createProxyAuthenticator(proxy, inputAuth);
+
+    Arrays.fill(inputPassword, 'x');
+    Arrays.fill(inputAuth.getPassword(), 'x');
+    PasswordAuthentication firstLookup =
+        requestProxyCredentials(
+            authenticator, "defensive-clone.example.com", PROXY_PORT, RequestorType.PROXY);
+    assertThat(firstLookup).isNotNull();
+    char[] returnedPassword = firstLookup.getPassword();
+    assertThat(returnedPassword).isEqualTo("secret".toCharArray());
+
+    Arrays.fill(returnedPassword, 'y');
+    PasswordAuthentication secondLookup =
+        requestProxyCredentials(
+            authenticator, "defensive-clone.example.com", PROXY_PORT, RequestorType.PROXY);
+    assertThat(secondLookup).isNotNull();
+    assertThat(secondLookup.getPassword()).isEqualTo("secret".toCharArray());
+
+    Authenticator cachedLookup =
+        GcsHttpTransportFactory.createProxyAuthenticator(
+            proxy, new PasswordAuthentication("user", "secret".toCharArray()));
+    assertThat(cachedLookup).isSameInstanceAs(authenticator);
+  }
+
+  @Test
+  void createHttpTransport_perTransportProxyCredentials_takesPrecedenceOverDefaultAuthenticator()
+      throws IOException {
+    Authenticator previousDefault = Authenticator.getDefault();
+    AtomicInteger defaultAuthenticatorCalls = new AtomicInteger();
+    Authenticator defaultAuthenticator =
+        new Authenticator() {
+          @Override
+          protected PasswordAuthentication getPasswordAuthentication() {
+            defaultAuthenticatorCalls.incrementAndGet();
+            return new PasswordAuthentication("default-user", "default-pass".toCharArray());
+          }
+        };
+    Authenticator.setDefault(defaultAuthenticator);
+
+    try (RecordingProxyServer proxyServer = new RecordingProxyServer()) {
+      String proxyAddress = "127.0.0.1:" + proxyServer.getPort();
+      GcsAuthOptions options =
+          GcsAuthOptions.builder()
+              .setAuthType(AuthType.UNAUTHENTICATED)
+              .setProxyAddress(proxyAddress)
+              .setProxyUsername(RedactedString.create("per-transport-user"))
+              .setProxyPassword(RedactedString.create("per-transport-pass"))
+              .build();
+      HttpTransport transport =
+          GcsHttpTransportFactory.createHttpTransport(options, TrustStoreSource.SYSTEM_DEFAULT);
+      try {
+        executeProxyGet(transport, "http://example.com/per-transport-precedence");
+
+        List<String> authHeaders =
+            proxyServer.proxyAuthorizationHeadersForPath(
+                "http://example.com/per-transport-precedence");
+        assertThat(authHeaders)
+            .contains(basicAuthHeader("per-transport-user", "per-transport-pass"));
+        assertThat(authHeaders).doesNotContain(basicAuthHeader("default-user", "default-pass"));
+        assertThat(defaultAuthenticatorCalls.get()).isEqualTo(0);
+        assertThat(Authenticator.getDefault()).isSameInstanceAs(defaultAuthenticator);
+      } finally {
+        transport.shutdown();
+      }
+    } finally {
+      Authenticator.setDefault(previousDefault);
+    }
   }
 
   private static void restoreSystemProperty(String propertyName, @Nullable String previousValue) {

@@ -168,9 +168,10 @@ final class GcsHttpTransportFactory {
       // connectionFactory whenever builder.proxy is non-null.
       if (System.getProperty(SHOULD_USE_PROXY_PROPERTY) != null) {
         LOG.warn(
-            "System property {} is set; NetHttpTransport.Builder ignores custom connection"
-                + " factories when that property is set, so configured proxy credentials will not"
-                + " be attached.",
+            "System property {} is set; NetHttpTransport.Builder delegates to"
+                + " NetHttpTransport.defaultProxy() and ignores custom connection factories,"
+                + " overriding analytics-core.auth.proxy.address as well as per-transport proxy"
+                + " credentials.",
             SHOULD_USE_PROXY_PROPERTY);
       }
       // Do not also call builder.setProxy(proxy): NetHttpTransport.Builder.build() ignores

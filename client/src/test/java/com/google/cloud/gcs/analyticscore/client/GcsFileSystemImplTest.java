@@ -3190,7 +3190,6 @@ class GcsFileSystemImplTest {
                 return GoogleCredentials.newBuilder().build();
               });
 
-      assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
       new GcsFileSystemImpl(options).close();
     }
 

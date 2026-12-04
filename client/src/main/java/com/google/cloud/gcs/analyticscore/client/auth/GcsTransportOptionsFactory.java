@@ -55,7 +55,7 @@ public final class GcsTransportOptionsFactory {
    * Creates the transport options for GCS JSON API requests.
    *
    * <p>Call {@link GcsCredentialsFactory#enableBasicProxyTunnelingIfConfigured(GcsAuthOptions)}
-   * before opening the JVM's first HTTP connection when using an HTTPS proxy with Basic
+   * before opening the JVM's first HTTP connection when using an HTTP proxy with Basic
    * authentication. Proxy credentials configured in {@code options} are attached per transport
    * instance.
    *
