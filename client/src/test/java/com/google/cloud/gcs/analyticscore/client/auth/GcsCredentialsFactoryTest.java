@@ -44,8 +44,6 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.io.Resources;
 import java.io.IOException;
 import java.net.Authenticator;
-import java.net.Authenticator.RequestorType;
-import java.net.PasswordAuthentication;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.file.Files;
@@ -53,9 +51,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
-import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -475,13 +471,14 @@ class GcsCredentialsFactoryTest {
   }
 
   @Test
-  void createCredentials_unauthenticatedWithProxyCredentials_installsAuthenticator()
+  void createCredentials_unauthenticatedWithProxyCredentials_leavesDefaultAuthenticatorUnchanged()
       throws IOException {
-    Authenticator.setDefault(null);
+    Authenticator sentinelAuthenticator = new Authenticator() {};
+    Authenticator.setDefault(sentinelAuthenticator);
 
     GcsCredentialsFactory.createCredentials(proxyCredentialsOptions(AuthType.UNAUTHENTICATED));
 
-    assertThat(Authenticator.getDefault()).isNotNull();
+    assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
   }
 
   @Test
@@ -497,118 +494,65 @@ class GcsCredentialsFactoryTest {
   }
 
   @Test
-  void installProxyCredentialsIfConfigured_withProxyCredentials_enablesBasicTunneling() {
+  void enableBasicProxyTunnelingIfConfigured_withProxyCredentials_enablesBasicTunneling() {
     System.setProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY, "Basic");
 
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyCredentialsOptions());
+    GcsCredentialsFactory.enableBasicProxyTunnelingIfConfigured(proxyCredentialsOptions());
 
     assertThat(System.getProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY)).isEmpty();
   }
 
   @Test
-  void installProxyCredentialsIfConfigured_withProxyCredentials_installsAuthenticator() {
-    Authenticator.setDefault(null);
-
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyCredentialsOptions());
-
-    assertThat(Authenticator.getDefault()).isNotNull();
-  }
-
-  @Test
-  void installProxyCredentialsIfConfigured_withProxyCredentials_servesUsernameToProxy() {
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyCredentialsOptions());
-
-    PasswordAuthentication credentials =
-        requestProxyCredentials(PROXY_HOST, PROXY_PORT, RequestorType.PROXY);
-
-    assertThat(credentials.getUserName()).isEqualTo("user");
-  }
-
-  @Test
-  void installProxyCredentialsIfConfigured_withProxyCredentials_servesPasswordToProxy() {
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyCredentialsOptions());
-
-    PasswordAuthentication credentials =
-        requestProxyCredentials(PROXY_HOST, PROXY_PORT, RequestorType.PROXY);
-
-    assertThat(credentials.getPassword()).isEqualTo("pass".toCharArray());
-  }
-
-  @Test
-  void installProxyCredentialsIfConfigured_caseInsensitiveHost_servesCredentialsToProxy() {
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyCredentialsOptions());
-
-    PasswordAuthentication credentials =
-        requestProxyCredentials(
-            PROXY_HOST.toUpperCase(Locale.ROOT), PROXY_PORT, RequestorType.PROXY);
-
-    assertThat(credentials.getUserName()).isEqualTo("user");
-  }
-
-  @Test
-  void installProxyCredentialsIfConfigured_differentHost_returnsNull() {
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyCredentialsOptions());
-
-    PasswordAuthentication credentials =
-        requestProxyCredentials("other.example.com", PROXY_PORT, RequestorType.PROXY);
-
-    assertThat(credentials).isNull();
-  }
-
-  @Test
-  void installProxyCredentialsIfConfigured_differentPort_returnsNull() {
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyCredentialsOptions());
-
-    PasswordAuthentication credentials =
-        requestProxyCredentials(PROXY_HOST, PROXY_PORT + 1, RequestorType.PROXY);
-
-    assertThat(credentials).isNull();
-  }
-
-  @Test
-  void installProxyCredentialsIfConfigured_serverRequestor_returnsNull() {
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyCredentialsOptions());
-
-    PasswordAuthentication credentials =
-        requestProxyCredentials(PROXY_HOST, PROXY_PORT, RequestorType.SERVER);
-
-    assertThat(credentials).isNull();
-  }
-
-  @Test
-  void installProxyCredentialsIfConfigured_nullRequestingHost_returnsNull() {
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyCredentialsOptions());
-
-    PasswordAuthentication credentials =
-        requestProxyCredentials(/* host= */ null, PROXY_PORT, RequestorType.PROXY);
-
-    assertThat(credentials).isNull();
-  }
-
-  @Test
-  void installProxyCredentialsIfConfigured_withoutProxyCredentials_leavesBasicTunnelingDisabled() {
-    System.setProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY, "Basic");
-
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyWithoutCredentialsOptions());
-
-    assertThat(System.getProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY)).isEqualTo("Basic");
-  }
-
-  @Test
-  void installProxyCredentialsIfConfigured_withoutProxyCredentials_leavesAuthenticatorUnchanged() {
+  void
+      enableBasicProxyTunnelingIfConfigured_withProxyCredentials_leavesDefaultAuthenticatorUnchanged() {
     Authenticator sentinelAuthenticator = new Authenticator() {};
     Authenticator.setDefault(sentinelAuthenticator);
 
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyWithoutCredentialsOptions());
+    GcsCredentialsFactory.enableBasicProxyTunnelingIfConfigured(proxyCredentialsOptions());
 
     assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
   }
 
   @Test
-  void installProxyCredentialsIfConfigured_nullOptions_throwsNullPointerException() {
+  void
+      enableBasicProxyTunnelingIfConfigured_withoutProxyCredentials_leavesBasicTunnelingDisabled() {
+    System.setProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY, "Basic");
+
+    GcsCredentialsFactory.enableBasicProxyTunnelingIfConfigured(proxyWithoutCredentialsOptions());
+
+    assertThat(System.getProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY)).isEqualTo("Basic");
+  }
+
+  @Test
+  void
+      enableBasicProxyTunnelingIfConfigured_withoutProxyCredentials_leavesAuthenticatorUnchanged() {
+    Authenticator sentinelAuthenticator = new Authenticator() {};
+    Authenticator.setDefault(sentinelAuthenticator);
+
+    GcsCredentialsFactory.enableBasicProxyTunnelingIfConfigured(proxyWithoutCredentialsOptions());
+
+    assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
+  }
+
+  @Test
+  void enableBasicProxyTunnelingIfConfigured_nullOptions_throwsNullPointerException() {
     assertThrows(
         NullPointerException.class,
-        () -> GcsCredentialsFactory.installProxyCredentialsIfConfigured(null));
+        () -> GcsCredentialsFactory.enableBasicProxyTunnelingIfConfigured(null));
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  void
+      installProxyCredentialsIfConfigured_withProxyCredentials_enablesBasicTunnelingWithoutChangingDefaultAuthenticator() {
+    Authenticator sentinelAuthenticator = new Authenticator() {};
+    Authenticator.setDefault(sentinelAuthenticator);
+    System.setProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY, "Basic");
+
+    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyCredentialsOptions());
+
+    assertThat(System.getProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY)).isEmpty();
+    assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
   }
 
   @Test
@@ -908,20 +852,6 @@ class GcsCredentialsFactoryTest {
       throw new AssertionError("Failed to copy test resource " + resourceName, e);
     }
     return file.toString();
-  }
-
-  @Nullable
-  private static PasswordAuthentication requestProxyCredentials(
-      @Nullable String host, int port, RequestorType requestorType) {
-    return Authenticator.requestPasswordAuthentication(
-        host,
-        /* addr= */ null,
-        port,
-        /* protocol= */ "http",
-        /* prompt= */ "",
-        /* scheme= */ "basic",
-        /* url= */ null,
-        requestorType);
   }
 
   private static GcsAuthOptions proxyCredentialsOptions() {
