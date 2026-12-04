@@ -140,10 +140,10 @@ These settings enable the emission of deep internal metrics—such as cache hit 
 | `analytics-core.telemetry.logging.enabled` | Controls whether logging telemetry reporter is enabled. | `false` |
 | `analytics-core.telemetry.logging.level` | Specifies the log level for logging telemetry events. Supported: `TRACE`, `DEBUG`, `INFO`, `WARNING`, `ERROR`. | `DEBUG` |
 | `analytics-core.telemetry.opentelemetry.enabled` | Controls whether OpenTelemetry integration is enabled. | `false` |
-| `analytics-core.telemetry.opentelemetry.provider-type` | Specifies the OpenTelemetry provider type. Supported: `GLOBAL`, `LOGGING`, `CLOUD_MONITORING`. | `GLOBAL` |
+| `analytics-core.telemetry.opentelemetry.provider-type` | Specifies the OpenTelemetry provider type. Supported: `GLOBAL`, `LOGGING`, `CLOUD_MONITORING`. When `CLOUD_MONITORING` is selected, exports use the filesystem's configured credentials (requiring Cloud Monitoring metric-write permission on the target project); the reporter is skipped with a warning for unauthenticated (`NoCredentials`) and Credential Access Boundary (`DownscopedCredentials`) filesystems. | `GLOBAL` |
 | `analytics-core.telemetry.opentelemetry.export-interval-seconds` | The export interval in seconds for OpenTelemetry periodic metric readers. | `60` |
-| `analytics-core.project-id` | Google Cloud project ID for exporting OpenTelemetry metrics (specifically for `CLOUD_MONITORING`). | - |
+| `analytics-core.project-id` | Google Cloud project ID for exporting OpenTelemetry metrics (specifically for `CLOUD_MONITORING`, using the filesystem's configured credentials). | - |
 
 ## Notes
 
-* **Cloud Monitoring Flush Timeout**: When using `CLOUD_MONITORING` as the OpenTelemetry provider type, closing the last active GCS client instance triggers a telemetry flush. This operation is synchronous and can block the closing thread for up to 10 seconds to ensure all remaining metrics are successfully exported to Google Cloud Monitoring before the application shuts down.
+* **Cloud Monitoring Flush Timeout**: When using `CLOUD_MONITORING` as the OpenTelemetry provider type, OpenTelemetry SDK instances are shared per `(project-id, export interval, credential identity)` (`ExternalAccountCredentials` instances are always isolated per credential instance). Closing the last active filesystem sharing an SDK instance triggers a synchronous telemetry flush (waiting up to 10 seconds) followed by SDK shutdown (waiting up to a further 10 seconds), which can block the closing thread for up to 20 seconds to ensure remaining metrics are exported to Google Cloud Monitoring before shutdown.

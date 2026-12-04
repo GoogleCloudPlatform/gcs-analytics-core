@@ -21,11 +21,15 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.auth.oauth2.UserCredentials;
+import com.google.cloud.opentelemetry.metric.GoogleCloudMetricExporter;
+import com.google.cloud.opentelemetry.metric.MetricConfiguration;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
@@ -35,11 +39,16 @@ import io.opentelemetry.api.metrics.LongCounterBuilder;
 import io.opentelemetry.api.metrics.LongHistogram;
 import io.opentelemetry.api.metrics.LongHistogramBuilder;
 import io.opentelemetry.api.metrics.Meter;
+import io.opentelemetry.sdk.common.CompletableResultCode;
+import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
+import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 
 class OpenTelemetryReporterTest {
 
@@ -236,6 +245,116 @@ class OpenTelemetryReporterTest {
         assertThrows(IllegalStateException.class, () -> new OpenTelemetryReporter(options));
 
     assertThat(exception).hasMessageThat().contains("Missing OpenTelemetry instance");
+  }
+
+  @Test
+  void constructor_withNullCredentials_throwsNullPointerException() {
+    OpenTelemetryOptions options =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId("test-project-123")
+            .build();
+
+    NullPointerException exception =
+        assertThrows(NullPointerException.class, () -> new OpenTelemetryReporter(options, null));
+
+    assertThat(exception).hasMessageThat().contains("credentials");
+  }
+
+  @Test
+  void constructor_cloudMonitoringWithCredentials_propagatesCredentialsToProvider() {
+    OpenTelemetryOptions options =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId("test-project-123")
+            .setExportIntervalSeconds(60)
+            .build();
+    UserCredentials credentials =
+        UserCredentials.newBuilder()
+            .setClientId("test-client-id")
+            .setClientSecret("test-client-secret")
+            .setRefreshToken("test-refresh-token")
+            .build();
+    MetricExporter mockExporter = mock(MetricExporter.class);
+    when(mockExporter.getDefaultAggregation(any())).thenCallRealMethod();
+    when(mockExporter.getMemoryMode()).thenCallRealMethod();
+    when(mockExporter.getAggregationTemporality(any()))
+        .thenReturn(AggregationTemporality.CUMULATIVE);
+    when(mockExporter.flush()).thenReturn(CompletableResultCode.ofSuccess());
+    when(mockExporter.shutdown()).thenReturn(CompletableResultCode.ofSuccess());
+
+    try (MockedStatic<GoogleCloudMetricExporter> mockedExporter =
+        mockStatic(GoogleCloudMetricExporter.class)) {
+      mockedExporter
+          .when(() -> GoogleCloudMetricExporter.createWithConfiguration(any()))
+          .thenReturn(mockExporter);
+
+      try (OpenTelemetryReporter reporter = new OpenTelemetryReporter(options, credentials)) {
+        assertThat(reporter.getOpenTelemetryProvider())
+            .isInstanceOf(CloudMonitoringOpenTelemetryProvider.class);
+        CloudMonitoringOpenTelemetryProvider provider =
+            (CloudMonitoringOpenTelemetryProvider) reporter.getOpenTelemetryProvider();
+        assertThat(provider.getMetricConfiguration().getCredentials())
+            .isSameInstanceAs(credentials);
+
+        ArgumentCaptor<MetricConfiguration> configCaptor =
+            ArgumentCaptor.forClass(MetricConfiguration.class);
+        mockedExporter.verify(
+            () -> GoogleCloudMetricExporter.createWithConfiguration(configCaptor.capture()));
+        assertThat(configCaptor.getValue().getCredentials()).isSameInstanceAs(credentials);
+      }
+      verify(mockExporter).shutdown();
+    }
+  }
+
+  @Test
+  void constructor_whenCloudMonitoringProviderInitThrows_cleansUpAndAllowsRetry() {
+    OpenTelemetryOptions options =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId("test-project-123")
+            .setExportIntervalSeconds(60)
+            .build();
+    UserCredentials credentials =
+        UserCredentials.newBuilder()
+            .setClientId("test-client-id")
+            .setClientSecret("test-client-secret")
+            .setRefreshToken("test-refresh-token-retry")
+            .build();
+    MetricExporter mockExporter = mock(MetricExporter.class);
+    when(mockExporter.getDefaultAggregation(any())).thenCallRealMethod();
+    when(mockExporter.getMemoryMode()).thenCallRealMethod();
+    when(mockExporter.getAggregationTemporality(any()))
+        .thenReturn(AggregationTemporality.CUMULATIVE);
+    when(mockExporter.flush()).thenReturn(CompletableResultCode.ofSuccess());
+    when(mockExporter.shutdown()).thenReturn(CompletableResultCode.ofSuccess());
+    AtomicInteger attempts = new AtomicInteger();
+
+    try (MockedStatic<GoogleCloudMetricExporter> mockedExporter =
+        mockStatic(GoogleCloudMetricExporter.class)) {
+      mockedExporter
+          .when(() -> GoogleCloudMetricExporter.createWithConfiguration(any()))
+          .thenAnswer(
+              invocation -> {
+                if (attempts.getAndIncrement() == 0) {
+                  throw new IllegalStateException("exporter setup failed");
+                }
+                return mockExporter;
+              });
+
+      IllegalStateException thrown =
+          assertThrows(
+              IllegalStateException.class, () -> new OpenTelemetryReporter(options, credentials));
+      assertThat(thrown).hasMessageThat().contains("exporter setup failed");
+
+      try (OpenTelemetryReporter retryReporter = new OpenTelemetryReporter(options, credentials)) {
+        assertThat(retryReporter).isNotNull();
+      }
+      verify(mockExporter).shutdown();
+    }
   }
 
   @Test

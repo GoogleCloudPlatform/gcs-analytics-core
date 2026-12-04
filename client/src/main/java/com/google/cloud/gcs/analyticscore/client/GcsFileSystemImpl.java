@@ -21,6 +21,8 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Strings.isNullOrEmpty;
 
 import com.google.auth.Credentials;
+import com.google.auth.oauth2.DownscopedCredentials;
+import com.google.cloud.NoCredentials;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsCredentialsFactory;
 import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants;
 import com.google.cloud.gcs.analyticscore.common.telemetry.LoggingTelemetryOptions;
@@ -56,6 +58,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -116,7 +119,9 @@ public class GcsFileSystemImpl implements GcsFileSystem {
    * <p>First sets any proxy username and password for the whole JVM; see {@link
    * GcsCredentialsFactory#installProxyCredentialsIfConfigured}.
    *
-   * @param credentials The credentials for GCS requests.
+   * @param credentials The credentials for GCS requests and, when {@code CLOUD_MONITORING}
+   *     telemetry is enabled (except for {@link NoCredentials} and {@link DownscopedCredentials}),
+   *     Cloud Monitoring metric export.
    * @param fileSystemOptions The file system options.
    */
   public GcsFileSystemImpl(Credentials credentials, GcsFileSystemOptions fileSystemOptions) {
@@ -140,21 +145,31 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     this.fileSystemOptions = fileSystemOptions;
     this.readExecutorServiceSupplier = initializeReadExecutionServiceSupplier();
     this.statusExecutorServiceSupplier = initializeStatusExecutionServiceSupplier();
-    this.telemetry = createTelemetry(fileSystemOptions.getAnalyticsCoreTelemetryOptions());
-    this.cacheManager = new AnalyticsCacheManager(fileSystemOptions.getGcsCacheOptions());
-    this.gcsClient =
-        telemetry.measure(
-            GcsAnalyticsCoreTelemetryConstants.Operation.GCS_CLIENT_CREATE.name(),
-            GcsAnalyticsCoreTelemetryConstants.Metric.GCS_CLIENT_CREATE_DURATION,
-            Collections.emptyMap(),
-            recorder ->
-                new GcsClientImpl(
-                    credentials,
-                    fileSystemOptions.getGcsClientOptions(),
-                    readExecutorServiceSupplier,
-                    telemetry,
-                    cacheManager.getBucketPropertiesCache(),
-                    fileSystemOptions.getGcsAuthOptions()));
+    this.telemetry =
+        createTelemetry(fileSystemOptions.getAnalyticsCoreTelemetryOptions(), credentials);
+    try {
+      this.cacheManager = new AnalyticsCacheManager(fileSystemOptions.getGcsCacheOptions());
+      this.gcsClient =
+          telemetry.measure(
+              GcsAnalyticsCoreTelemetryConstants.Operation.GCS_CLIENT_CREATE.name(),
+              GcsAnalyticsCoreTelemetryConstants.Metric.GCS_CLIENT_CREATE_DURATION,
+              Collections.emptyMap(),
+              recorder ->
+                  new GcsClientImpl(
+                      credentials,
+                      fileSystemOptions.getGcsClientOptions(),
+                      readExecutorServiceSupplier,
+                      telemetry,
+                      cacheManager.getBucketPropertiesCache(),
+                      fileSystemOptions.getGcsAuthOptions()));
+    } catch (Throwable t) {
+      try {
+        this.telemetry.close();
+      } catch (Throwable closeThrowable) {
+        t.addSuppressed(closeThrowable);
+      }
+      throw t;
+    }
     this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient);
     this.hnsStrategy = new HierarchicalNamespaceStrategyImpl(this.gcsClient);
   }
@@ -604,6 +619,11 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @VisibleForTesting
   static Telemetry createTelemetry(TelemetryOptions telemetryOptions) {
+    return createTelemetry(telemetryOptions, /* credentials= */ null);
+  }
+
+  static Telemetry createTelemetry(
+      TelemetryOptions telemetryOptions, @Nullable Credentials credentials) {
     ImmutableList.Builder<OperationListener> listeners = ImmutableList.builder();
     telemetryOptions
         .getLoggingTelemetryOptions()
@@ -612,7 +632,27 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     telemetryOptions
         .getOpenTelemetryOptions()
         .filter(OpenTelemetryOptions::isEnabled)
-        .ifPresent(options -> listeners.add(new OpenTelemetryReporter(options)));
+        .ifPresent(
+            options -> {
+              if (options.getProviderType() == OpenTelemetryOptions.ProviderType.CLOUD_MONITORING) {
+                if (credentials == null || credentials instanceof NoCredentials) {
+                  LOG.warn(
+                      "Skipping Cloud Monitoring OpenTelemetryReporter registration because"
+                          + " filesystem credentials are unauthenticated or unavailable.");
+                  return;
+                }
+                if (credentials instanceof DownscopedCredentials) {
+                  LOG.warn(
+                      "Skipping Cloud Monitoring OpenTelemetryReporter registration because"
+                          + " downscoped credentials are restricted by a Credential Access"
+                          + " Boundary.");
+                  return;
+                }
+                listeners.add(new OpenTelemetryReporter(options, credentials));
+              } else {
+                listeners.add(new OpenTelemetryReporter(options));
+              }
+            });
     telemetryOptions
         .getCustomTelemetryOptions()
         .ifPresent(options -> listeners.addAll(options.getOperationListeners()));

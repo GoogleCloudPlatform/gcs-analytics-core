@@ -27,6 +27,8 @@ import static org.mockito.Mockito.*;
 
 import com.google.auth.Credentials;
 import com.google.auth.http.HttpTransportFactory;
+import com.google.auth.oauth2.CredentialAccessBoundary;
+import com.google.auth.oauth2.DownscopedCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.UserCredentials;
 import com.google.cloud.NoCredentials;
@@ -43,11 +45,16 @@ import com.google.cloud.gcs.analyticscore.common.telemetry.OperationListener;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.cloud.gcs.analyticscore.common.telemetry.TelemetryOptions;
 import com.google.cloud.http.HttpTransportOptions;
+import com.google.cloud.opentelemetry.metric.GoogleCloudMetricExporter;
+import com.google.cloud.opentelemetry.metric.MetricConfiguration;
 import com.google.cloud.storage.StorageException;
 import com.google.common.base.Supplier;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.sdk.common.CompletableResultCode;
+import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
+import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -3288,6 +3295,336 @@ class GcsFileSystemImplTest {
         assertThrows(UncheckedIOException.class, () -> new GcsFileSystemImpl(options));
 
     assertThat(exception).hasCauseThat().isInstanceOf(IOException.class);
+  }
+
+  @Test
+  void constructor_withNoCredentialsAndCloudMonitoring_skipsOpenTelemetryReporter() {
+    OpenTelemetryOptions openTelemetryOptions =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId(TEST_PROJECT)
+            .build();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder().setOpenTelemetryOptions(openTelemetryOptions).build();
+    GcsFileSystemOptions options =
+        testOptionsBuilder().setAnalyticsCoreTelemetryOptions(telemetryOptions).build();
+
+    try (GcsFileSystemImpl fileSystem =
+        new GcsFileSystemImpl(NoCredentials.getInstance(), options)) {
+      assertThat(getRegisteredTelemetryListeners(fileSystem.getTelemetry())).isEmpty();
+    }
+  }
+
+  @Test
+  void constructor_withDownscopedCredentialsAndCloudMonitoring_skipsOpenTelemetryReporter() {
+    OpenTelemetryOptions openTelemetryOptions =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId(TEST_PROJECT)
+            .build();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder().setOpenTelemetryOptions(openTelemetryOptions).build();
+    GcsFileSystemOptions options =
+        testOptionsBuilder().setAnalyticsCoreTelemetryOptions(telemetryOptions).build();
+    DownscopedCredentials downscopedCredentials =
+        DownscopedCredentials.newBuilder()
+            .setSourceCredential(
+                UserCredentials.newBuilder()
+                    .setClientId("test-client-id")
+                    .setClientSecret("test-client-secret")
+                    .setRefreshToken("test-refresh-token")
+                    .build())
+            .setCredentialAccessBoundary(
+                CredentialAccessBoundary.newBuilder()
+                    .addRule(
+                        CredentialAccessBoundary.AccessBoundaryRule.newBuilder()
+                            .setAvailableResource(
+                                "//storage.googleapis.com/projects/_/buckets/test-bucket")
+                            .addAvailablePermission("inRole:roles/storage.objectViewer")
+                            .build())
+                    .build())
+            .build();
+
+    try (MockedStatic<GoogleCloudMetricExporter> mockedExporter =
+        mockStatic(GoogleCloudMetricExporter.class)) {
+      try (GcsFileSystemImpl fileSystem = new GcsFileSystemImpl(downscopedCredentials, options)) {
+        assertThat(getRegisteredTelemetryListeners(fileSystem.getTelemetry())).isEmpty();
+      }
+      mockedExporter.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void constructor_withCredentialAccessBoundaryAndCloudMonitoring_skipsOpenTelemetryReporter() {
+    String boundaryJson =
+        "{\"accessBoundary\": {\"accessBoundaryRules\": [{"
+            + "\"availableResource\": \"//storage.googleapis.com/projects/_/buckets/test-bucket\","
+            + " \"availablePermissions\": [\"inRole:roles/storage.objectViewer\"]}]}}";
+    Map<String, String> properties =
+        ImmutableMap.of(
+            "gcs.analytics-core.auth.type", "USER_CREDENTIALS",
+            "gcs.analytics-core.auth.client-id", "test-client-id",
+            "gcs.analytics-core.auth.client-secret", "test-client-secret",
+            "gcs.analytics-core.auth.refresh-token", "test-refresh-token",
+            "gcs.analytics-core.auth.credential-access-boundary", boundaryJson,
+            "gcs.project-id", TEST_PROJECT);
+    OpenTelemetryOptions openTelemetryOptions =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId(TEST_PROJECT)
+            .build();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder().setOpenTelemetryOptions(openTelemetryOptions).build();
+    GcsFileSystemOptions options =
+        GcsFileSystemOptions.createFromOptions(properties, "gcs.").toBuilder()
+            .setAnalyticsCoreTelemetryOptions(telemetryOptions)
+            .build();
+
+    try (MockedStatic<GoogleCloudMetricExporter> mockedExporter =
+        mockStatic(GoogleCloudMetricExporter.class)) {
+      try (GcsFileSystemImpl fileSystem = new GcsFileSystemImpl(options)) {
+        GcsClientImpl gcsClientImpl = (GcsClientImpl) fileSystem.getGcsClient();
+        assertThat(gcsClientImpl.storage.getOptions().getCredentials())
+            .isInstanceOf(DownscopedCredentials.class);
+        assertThat(getRegisteredTelemetryListeners(fileSystem.getTelemetry())).isEmpty();
+      }
+      mockedExporter.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void
+      constructor_withEqualUserCredentialsOptionsAndCloudMonitoring_sharesSingleSdkUntilLastCloses() {
+    Map<String, String> properties =
+        ImmutableMap.of(
+            "gcs.analytics-core.auth.type", "USER_CREDENTIALS",
+            "gcs.analytics-core.auth.client-id", "test-client-id",
+            "gcs.analytics-core.auth.client-secret", "test-client-secret",
+            "gcs.analytics-core.auth.refresh-token", "shared-fs-refresh-token",
+            "gcs.project-id", TEST_PROJECT);
+    OpenTelemetryOptions openTelemetryOptions =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId(TEST_PROJECT)
+            .setExportIntervalSeconds(60)
+            .build();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder().setOpenTelemetryOptions(openTelemetryOptions).build();
+    GcsFileSystemOptions options =
+        GcsFileSystemOptions.createFromOptions(properties, "gcs.").toBuilder()
+            .setAnalyticsCoreTelemetryOptions(telemetryOptions)
+            .build();
+    MetricExporter mockExporter = mock(MetricExporter.class);
+    when(mockExporter.getDefaultAggregation(any())).thenCallRealMethod();
+    when(mockExporter.getMemoryMode()).thenCallRealMethod();
+    when(mockExporter.getAggregationTemporality(any()))
+        .thenReturn(AggregationTemporality.CUMULATIVE);
+    when(mockExporter.flush()).thenReturn(CompletableResultCode.ofSuccess());
+    when(mockExporter.shutdown()).thenReturn(CompletableResultCode.ofSuccess());
+
+    try (MockedStatic<GoogleCloudMetricExporter> mockedExporter =
+        mockStatic(GoogleCloudMetricExporter.class)) {
+      mockedExporter
+          .when(() -> GoogleCloudMetricExporter.createWithConfiguration(any()))
+          .thenReturn(mockExporter);
+
+      try (GcsFileSystemImpl fs1 = new GcsFileSystemImpl(options);
+          GcsFileSystemImpl fs2 = new GcsFileSystemImpl(options)) {
+        mockedExporter.verify(
+            () -> GoogleCloudMetricExporter.createWithConfiguration(any()), times(1));
+
+        fs1.close();
+        verify(mockExporter, never()).shutdown();
+      }
+      verify(mockExporter, times(1)).shutdown();
+    }
+  }
+
+  @Test
+  void constructor_withUnauthenticatedAuthAndCloudMonitoring_skipsOpenTelemetryReporter() {
+    OpenTelemetryOptions openTelemetryOptions =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId(TEST_PROJECT)
+            .build();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder().setOpenTelemetryOptions(openTelemetryOptions).build();
+    GcsFileSystemOptions options =
+        testOptionsBuilder()
+            .setGcsAuthOptions(
+                GcsAuthOptions.builder().setAuthType(AuthType.UNAUTHENTICATED).build())
+            .setAnalyticsCoreTelemetryOptions(telemetryOptions)
+            .build();
+
+    try (GcsFileSystemImpl fileSystem = new GcsFileSystemImpl(options)) {
+      assertThat(getRegisteredTelemetryListeners(fileSystem.getTelemetry())).isEmpty();
+    }
+  }
+
+  @Test
+  void constructor_withUserCredentialsAndCloudMonitoring_forwardsCredentialsToReporter() {
+    OpenTelemetryOptions openTelemetryOptions =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId(TEST_PROJECT)
+            .setExportIntervalSeconds(60)
+            .build();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder().setOpenTelemetryOptions(openTelemetryOptions).build();
+    UserCredentials userCredentials =
+        UserCredentials.newBuilder()
+            .setClientId("test-client-id")
+            .setClientSecret("test-client-secret")
+            .setRefreshToken("test-refresh-token")
+            .build();
+    GcsFileSystemOptions options =
+        testOptionsBuilder().setAnalyticsCoreTelemetryOptions(telemetryOptions).build();
+    MetricExporter mockExporter = mock(MetricExporter.class);
+    when(mockExporter.getDefaultAggregation(any())).thenCallRealMethod();
+    when(mockExporter.getMemoryMode()).thenCallRealMethod();
+    when(mockExporter.getAggregationTemporality(any()))
+        .thenReturn(AggregationTemporality.CUMULATIVE);
+    when(mockExporter.flush()).thenReturn(CompletableResultCode.ofSuccess());
+    when(mockExporter.shutdown()).thenReturn(CompletableResultCode.ofSuccess());
+
+    try (MockedStatic<GoogleCloudMetricExporter> mockedExporter =
+        mockStatic(GoogleCloudMetricExporter.class)) {
+      mockedExporter
+          .when(() -> GoogleCloudMetricExporter.createWithConfiguration(any()))
+          .thenReturn(mockExporter);
+
+      try (GcsFileSystemImpl fileSystem = new GcsFileSystemImpl(userCredentials, options)) {
+        List<OperationListener> listeners =
+            getRegisteredTelemetryListeners(fileSystem.getTelemetry());
+        assertThat(listeners).hasSize(1);
+        assertThat(listeners.get(0)).isInstanceOf(OpenTelemetryReporter.class);
+
+        org.mockito.ArgumentCaptor<MetricConfiguration> configCaptor =
+            org.mockito.ArgumentCaptor.forClass(MetricConfiguration.class);
+        mockedExporter.verify(
+            () -> GoogleCloudMetricExporter.createWithConfiguration(configCaptor.capture()));
+        assertThat(configCaptor.getValue().getCredentials()).isSameInstanceAs(userCredentials);
+      }
+      verify(mockExporter).shutdown();
+    }
+  }
+
+  @Test
+  void constructor_withResolvedUserCredentialsAndCloudMonitoring_forwardsCredentialsToReporter() {
+    Map<String, String> properties =
+        ImmutableMap.of(
+            "gcs.analytics-core.auth.type", "USER_CREDENTIALS",
+            "gcs.analytics-core.auth.client-id", "test-client-id",
+            "gcs.analytics-core.auth.client-secret", "test-client-secret",
+            "gcs.analytics-core.auth.refresh-token", "test-refresh-token",
+            "gcs.project-id", TEST_PROJECT);
+    OpenTelemetryOptions openTelemetryOptions =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId(TEST_PROJECT)
+            .setExportIntervalSeconds(60)
+            .build();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder().setOpenTelemetryOptions(openTelemetryOptions).build();
+    GcsFileSystemOptions options =
+        GcsFileSystemOptions.createFromOptions(properties, "gcs.").toBuilder()
+            .setAnalyticsCoreTelemetryOptions(telemetryOptions)
+            .build();
+    AtomicReference<Credentials> capturedReporterCredentials = new AtomicReference<>();
+
+    try (MockedConstruction<OpenTelemetryReporter> mockedReporter =
+        Mockito.mockConstruction(
+            OpenTelemetryReporter.class,
+            (mock, context) -> {
+              if (context.arguments().size() == 2) {
+                capturedReporterCredentials.set((Credentials) context.arguments().get(1));
+              }
+            })) {
+      try (GcsFileSystemImpl fileSystem = new GcsFileSystemImpl(options)) {
+        assertThat(mockedReporter.constructed()).hasSize(1);
+        assertThat(capturedReporterCredentials.get()).isInstanceOf(UserCredentials.class);
+        GcsClientImpl gcsClientImpl = (GcsClientImpl) fileSystem.getGcsClient();
+        assertThat(capturedReporterCredentials.get())
+            .isSameInstanceAs(gcsClientImpl.storage.getOptions().getCredentials());
+      }
+    }
+  }
+
+  @Test
+  void createTelemetry_withNullCredentialsAndCloudMonitoring_skipsOpenTelemetryReporter() {
+    OpenTelemetryOptions openTelemetryOptions =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+            .setProjectId(TEST_PROJECT)
+            .build();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder().setOpenTelemetryOptions(openTelemetryOptions).build();
+
+    Telemetry telemetry = GcsFileSystemImpl.createTelemetry(telemetryOptions);
+    try {
+      assertThat(getRegisteredTelemetryListeners(telemetry)).isEmpty();
+    } finally {
+      telemetry.close();
+    }
+  }
+
+  @Test
+  void constructor_withNoCredentialsAndPreConfiguredOpenTelemetry_registersReporter() {
+    OpenTelemetryOptions openTelemetryOptions =
+        OpenTelemetryOptions.builder()
+            .setEnabled(true)
+            .setProviderType(OpenTelemetryOptions.ProviderType.PRE_CONFIGURED)
+            .setPreconfiguredOpenTelemetryInstance(OpenTelemetry.noop())
+            .build();
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder().setOpenTelemetryOptions(openTelemetryOptions).build();
+    GcsFileSystemOptions options =
+        testOptionsBuilder().setAnalyticsCoreTelemetryOptions(telemetryOptions).build();
+
+    try (GcsFileSystemImpl fileSystem =
+        new GcsFileSystemImpl(NoCredentials.getInstance(), options)) {
+      List<OperationListener> listeners =
+          getRegisteredTelemetryListeners(fileSystem.getTelemetry());
+      assertThat(listeners).hasSize(1);
+      assertThat(listeners.get(0)).isInstanceOf(OpenTelemetryReporter.class);
+    }
+  }
+
+  @Test
+  void constructor_whenGcsClientInitThrowsAfterTelemetryCreated_closesTelemetry() {
+    OperationListener mockListener = mock(OperationListener.class);
+    TelemetryOptions telemetryOptions =
+        TelemetryOptions.builder()
+            .setCustomTelemetryOptions(
+                CustomTelemetryOptions.builder()
+                    .setOperationListeners(ImmutableList.of(mockListener))
+                    .build())
+            .build();
+    GcsFileSystemOptions options =
+        testOptionsBuilder().setAnalyticsCoreTelemetryOptions(telemetryOptions).build();
+
+    try (MockedConstruction<GcsClientImpl> unused =
+        Mockito.mockConstruction(
+            GcsClientImpl.class,
+            (mock, context) -> {
+              throw new IllegalStateException("client init failed");
+            })) {
+      org.mockito.exceptions.base.MockitoException thrown =
+          assertThrows(
+              org.mockito.exceptions.base.MockitoException.class,
+              () -> new GcsFileSystemImpl(NoCredentials.getInstance(), options));
+      assertThat(thrown).hasCauseThat().isInstanceOf(IllegalStateException.class);
+      assertThat(thrown).hasCauseThat().hasMessageThat().contains("client init failed");
+      verify(mockListener).close();
+    }
   }
 
   @SuppressWarnings("unchecked")

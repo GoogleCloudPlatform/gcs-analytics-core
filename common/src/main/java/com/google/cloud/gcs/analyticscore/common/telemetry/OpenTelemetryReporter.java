@@ -15,6 +15,8 @@
  */
 package com.google.cloud.gcs.analyticscore.common.telemetry;
 
+import com.google.auth.Credentials;
+import com.google.common.annotations.VisibleForTesting;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
@@ -24,6 +26,7 @@ import io.opentelemetry.api.metrics.LongCounter;
 import io.opentelemetry.api.metrics.LongHistogram;
 import io.opentelemetry.api.metrics.Meter;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** A telemetry reporter that records operations and their metrics using OpenTelemetry. */
@@ -46,29 +49,76 @@ public class OpenTelemetryReporter implements OperationListener {
 
   private final OpenTelemetryProvider openTelemetryProvider;
 
+  /**
+   * Creates an {@link OpenTelemetryReporter} configured by {@code options}. For {@link
+   * OpenTelemetryOptions.ProviderType#CLOUD_MONITORING}, this uses the environment's default
+   * credentials; callers with explicit credentials should prefer {@link
+   * #OpenTelemetryReporter(OpenTelemetryOptions, Credentials)}.
+   *
+   * @param options OpenTelemetry configuration options.
+   * @throws NullPointerException if {@code options} is null.
+   */
   public OpenTelemetryReporter(OpenTelemetryOptions options) {
+    this(createProvider(options, /* credentials= */ null));
+  }
+
+  /**
+   * Creates an {@link OpenTelemetryReporter} configured by {@code options} and explicit {@code
+   * credentials}. The supplied credentials are passed to {@link
+   * CloudMonitoringOpenTelemetryProvider} when {@link OpenTelemetryOptions#getProviderType()} is
+   * {@link OpenTelemetryOptions.ProviderType#CLOUD_MONITORING}, and are ignored for {@code GLOBAL},
+   * {@code LOGGING}, and {@code PRE_CONFIGURED}.
+   *
+   * @param options OpenTelemetry configuration options.
+   * @param credentials Explicit non-null credentials for Cloud Monitoring exports.
+   * @throws NullPointerException if {@code options} or {@code credentials} is null.
+   */
+  public OpenTelemetryReporter(OpenTelemetryOptions options, Credentials credentials) {
+    this(
+        createProvider(
+            options, Objects.requireNonNull(credentials, "credentials should not be null")));
+  }
+
+  private OpenTelemetryReporter(OpenTelemetryProvider openTelemetryProvider) {
+    this.openTelemetryProvider = openTelemetryProvider;
+    try {
+      this.meter = openTelemetryProvider.getOpenTelemetry().getMeter(INSTRUMENTATION_SCOPE_NAME);
+    } catch (Throwable t) {
+      try {
+        openTelemetryProvider.close();
+      } catch (Throwable closeThrowable) {
+        t.addSuppressed(closeThrowable);
+      }
+      throw t;
+    }
+  }
+
+  private static OpenTelemetryProvider createProvider(
+      OpenTelemetryOptions options, Credentials credentials) {
+    Objects.requireNonNull(options, "options should not be null");
     switch (options.getProviderType()) {
       case GLOBAL:
-        openTelemetryProvider = GlobalOpenTelemetry::get;
-        break;
+        return GlobalOpenTelemetry::get;
       case LOGGING:
-        openTelemetryProvider = new LoggingOpenTelemetryProvider(options);
-        break;
+        return new LoggingOpenTelemetryProvider(options);
       case CLOUD_MONITORING:
-        openTelemetryProvider = new CloudMonitoringOpenTelemetryProvider(options);
-        break;
+        return credentials != null
+            ? new CloudMonitoringOpenTelemetryProvider(options, credentials)
+            : new CloudMonitoringOpenTelemetryProvider(options);
       case PRE_CONFIGURED:
         OpenTelemetry otel =
             options
                 .getPreconfiguredOpenTelemetryInstance()
                 .orElseThrow(() -> new IllegalStateException("Missing OpenTelemetry instance"));
-        openTelemetryProvider = () -> otel;
-        break;
+        return () -> otel;
       default:
         throw new IllegalArgumentException("Unknown ProviderType: " + options.getProviderType());
     }
+  }
 
-    this.meter = openTelemetryProvider.getOpenTelemetry().getMeter(INSTRUMENTATION_SCOPE_NAME);
+  @VisibleForTesting
+  OpenTelemetryProvider getOpenTelemetryProvider() {
+    return openTelemetryProvider;
   }
 
   @Override
