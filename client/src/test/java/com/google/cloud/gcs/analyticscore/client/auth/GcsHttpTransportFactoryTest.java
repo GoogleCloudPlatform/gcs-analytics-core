@@ -82,12 +82,14 @@ class GcsHttpTransportFactoryTest {
     assertThat(proxy.address()).isEqualTo(new InetSocketAddress("127.0.0.1", 3128));
   }
 
-  @Test
-  void createProxy_httpsScheme_throwsIllegalArgumentException() {
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"https://127.0.0.1:8443", "HTTPS://127.0.0.1:8443", "socks5://127.0.0.1:1080"})
+  void createProxy_invalidScheme_throwsIllegalArgumentException(String proxyUri) {
     IllegalArgumentException exception =
         assertThrows(
             IllegalArgumentException.class,
-            () -> GcsHttpTransportFactory.createProxy(URI.create("https://127.0.0.1:8443")));
+            () -> GcsHttpTransportFactory.createProxy(URI.create(proxyUri)));
 
     assertThat(exception).hasMessageThat().contains("invalid scheme");
     assertThat(exception).hasMessageThat().contains("plain HTTP");
