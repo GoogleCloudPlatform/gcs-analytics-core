@@ -255,6 +255,40 @@ class PrefetchSchedulerTest {
   }
 
   @Test
+  void schedule_nullSourceWithUncachedRange_throwsNullPointerException() {
+    ImmutableList<Range<Long>> ranges = rangesAt(RANGE_OFFSET);
+
+    NullPointerException exception =
+        assertThrows(
+            NullPointerException.class,
+            () -> scheduler.schedule(/* source= */ null, ranges, CONTENT_LENGTH));
+
+    assertThat(exception).hasMessageThat().isEqualTo("source cannot be null");
+  }
+
+  @Test
+  void schedule_nullSourceWithNoRanges_throwsNullPointerException() {
+    ImmutableList<Range<Long>> ranges = ImmutableList.of();
+
+    NullPointerException exception =
+        assertThrows(
+            NullPointerException.class,
+            () -> scheduler.schedule(/* source= */ null, ranges, CONTENT_LENGTH));
+
+    assertThat(exception).hasMessageThat().isEqualTo("source cannot be null");
+  }
+
+  @Test
+  void schedule_nullByteRangesAndNegativeFileSize_throwsNullPointerException() {
+    NullPointerException exception =
+        assertThrows(
+            NullPointerException.class,
+            () -> scheduler.schedule(channel, /* byteRanges= */ null, /* fileSize= */ -1));
+
+    assertThat(exception).hasMessageThat().isEqualTo("byteRanges cannot be null");
+  }
+
+  @Test
   void schedule_channelThrowsIOException_failsEveryFetchAndReturnsFalse() {
     channel.failWith(new IOException("rejected"));
 
