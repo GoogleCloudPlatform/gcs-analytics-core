@@ -1,0 +1,230 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.google.cloud.gcs.analyticscore.client;
+
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.truth.Truth.assertThat;
+
+import com.google.common.collect.ImmutableList;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.IntConsumer;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+class SchemaAccessHistoryTest {
+
+  private static final long SCHEMA = 0x1234_5678_9ABC_DEF0L;
+  // Differs from SCHEMA only above the low 32 bits.
+  private static final long OTHER_SCHEMA = 0x0FED_CBA9_9ABC_DEF0L;
+
+  private SchemaAccessHistory history;
+
+  @BeforeEach
+  void createHistory() {
+    history = new SchemaAccessHistory();
+  }
+
+  @Test
+  void getDataColumns_unknownSchema_returnsEmpty() {
+    assertThat(history.getDataColumns(SCHEMA)).isEmpty();
+  }
+
+  @Test
+  void getDictionaryColumns_unknownSchema_returnsEmpty() {
+    assertThat(history.getDictionaryColumns(SCHEMA)).isEmpty();
+  }
+
+  @Test
+  void recordDataAccess_sameColumnTwice_returnsItOnceAsDataColumn() {
+    history.recordDataAccess(SCHEMA, "customer_id");
+    history.recordDataAccess(SCHEMA, "customer_id");
+
+    assertThat(history.getDataColumns(SCHEMA)).containsExactly("customer_id");
+  }
+
+  @Test
+  void recordDataAccess_doesNotMakeTheColumnADictionaryColumn() {
+    history.recordDataAccess(SCHEMA, "customer_id");
+
+    assertThat(history.getDictionaryColumns(SCHEMA)).isEmpty();
+  }
+
+  @Test
+  void recordDictionaryAccess_returnsTheColumnAsDictionaryColumn() {
+    history.recordDictionaryAccess(SCHEMA, "category");
+
+    assertThat(history.getDictionaryColumns(SCHEMA)).containsExactly("category");
+  }
+
+  @Test
+  void recordDictionaryAccess_doesNotMakeTheColumnADataColumn() {
+    history.recordDictionaryAccess(SCHEMA, "category");
+
+    assertThat(history.getDataColumns(SCHEMA)).isEmpty();
+  }
+
+  @Test
+  void recordDataAccess_afterDictionaryAccess_keepsTheColumnAsDictionaryColumn() {
+    history.recordDictionaryAccess(SCHEMA, "category");
+
+    history.recordDataAccess(SCHEMA, "category");
+
+    assertThat(history.getDictionaryColumns(SCHEMA)).containsExactly("category");
+  }
+
+  @Test
+  void recordDataAccess_otherSchema_isNotReturnedForThisSchema() {
+    history.recordDataAccess(OTHER_SCHEMA, "customer_id");
+
+    assertThat(history.getDataColumns(SCHEMA)).isEmpty();
+  }
+
+  @Test
+  void recordDataAccess_moreColumnsThanTheLimit_keepsFirstColumnsAndIgnoresRest() {
+    for (int index = 0; index < SchemaAccessHistory.MAX_COLUMNS_PER_SCHEMA + 50; index++) {
+      history.recordDataAccess(SCHEMA, "column_" + index);
+    }
+
+    ImmutableList<String> expected =
+        IntStream.range(0, SchemaAccessHistory.MAX_COLUMNS_PER_SCHEMA)
+            .mapToObj(index -> "column_" + index)
+            .collect(toImmutableList());
+    assertThat(history.getDataColumns(SCHEMA)).containsExactlyElementsIn(expected);
+  }
+
+  @Test
+  void recordDictionaryAccess_moreColumnsThanTheLimit_keepsFirstColumnsAndIgnoresRest() {
+    for (int index = 0; index < SchemaAccessHistory.MAX_COLUMNS_PER_SCHEMA + 50; index++) {
+      history.recordDictionaryAccess(SCHEMA, "column_" + index);
+    }
+
+    ImmutableList<String> expected =
+        IntStream.range(0, SchemaAccessHistory.MAX_COLUMNS_PER_SCHEMA)
+            .mapToObj(index -> "column_" + index)
+            .collect(toImmutableList());
+    assertThat(history.getDictionaryColumns(SCHEMA)).containsExactlyElementsIn(expected);
+  }
+
+  @Test
+  void recordDataAccess_moreSchemasThanTheLimit_keepsFirstSchemasAndIgnoresRest() {
+    int schemaCount = SchemaAccessHistory.MAX_TRACKED_SCHEMAS + 50;
+    for (long schema = 0; schema < schemaCount; schema++) {
+      history.recordDataAccess(schema, "customer_id");
+    }
+
+    ImmutableList<Long> trackedSchemas =
+        LongStream.range(0, schemaCount)
+            .filter(schema -> !history.getDataColumns(schema).isEmpty())
+            .boxed()
+            .collect(toImmutableList());
+    ImmutableList<Long> expected =
+        LongStream.range(0, SchemaAccessHistory.MAX_TRACKED_SCHEMAS)
+            .boxed()
+            .collect(toImmutableList());
+    assertThat(trackedSchemas).containsExactlyElementsIn(expected);
+  }
+
+  @Test
+  void recordDictionaryAccess_afterSchemaLimitReached_ignoresNewSchema() {
+    for (long schema = 0; schema < SchemaAccessHistory.MAX_TRACKED_SCHEMAS; schema++) {
+      history.recordDataAccess(schema, "customer_id");
+    }
+
+    history.recordDictionaryAccess(OTHER_SCHEMA, "category");
+
+    assertThat(history.getDictionaryColumns(OTHER_SCHEMA)).isEmpty();
+  }
+
+  @Test
+  void recordDataAccess_afterSchemaLimitReached_stillRecordsNewColumnsForTrackedSchema() {
+    for (long schema = 0; schema < SchemaAccessHistory.MAX_TRACKED_SCHEMAS; schema++) {
+      history.recordDataAccess(schema, "customer_id");
+    }
+
+    history.recordDataAccess(0L, "price");
+
+    assertThat(history.getDataColumns(0L)).containsExactly("customer_id", "price");
+  }
+
+  @Test
+  void recordDataAccess_concurrentWritesPastColumnLimit_respectsLimit() throws Exception {
+    runConcurrently(
+        8,
+        worker -> {
+          for (int index = 0; index < SchemaAccessHistory.MAX_COLUMNS_PER_SCHEMA; index++) {
+            history.recordDataAccess(SCHEMA, "w" + worker + "_col_" + index);
+          }
+        });
+
+    assertThat(history.getDataColumns(SCHEMA)).hasSize(SchemaAccessHistory.MAX_COLUMNS_PER_SCHEMA);
+  }
+
+  @Test
+  void recordDataAccess_concurrentWritesPastSchemaLimit_respectsLimit() throws Exception {
+    int threads = 8;
+    int schemasPerThread = SchemaAccessHistory.MAX_TRACKED_SCHEMAS;
+
+    runConcurrently(
+        threads,
+        worker -> {
+          long base = (long) worker * schemasPerThread;
+          for (int index = 0; index < schemasPerThread; index++) {
+            history.recordDataAccess(base + index, "customer_id");
+          }
+        });
+
+    long trackedSchemas =
+        LongStream.range(0, (long) threads * schemasPerThread)
+            .filter(schema -> !history.getDataColumns(schema).isEmpty())
+            .count();
+    assertThat(trackedSchemas).isEqualTo(SchemaAccessHistory.MAX_TRACKED_SCHEMAS);
+  }
+
+  private static void runConcurrently(int threads, IntConsumer task) throws Exception {
+    ExecutorService executor = Executors.newFixedThreadPool(threads);
+    CountDownLatch ready = new CountDownLatch(threads);
+    CountDownLatch start = new CountDownLatch(1);
+    try {
+      List<Future<?>> futures = new ArrayList<>();
+      for (int worker = 0; worker < threads; worker++) {
+        int workerId = worker;
+        futures.add(
+            executor.submit(
+                () -> {
+                  ready.countDown();
+                  start.await();
+                  task.accept(workerId);
+                  return null;
+                }));
+      }
+      ready.await();
+      start.countDown();
+      for (Future<?> future : futures) {
+        future.get();
+      }
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+}
