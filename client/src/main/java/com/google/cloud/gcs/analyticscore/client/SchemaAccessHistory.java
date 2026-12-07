@@ -20,9 +20,12 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Remembers which columns were read from files of each Parquet schema, so that the same columns can
@@ -42,6 +45,8 @@ import javax.annotation.Nullable;
  */
 public final class SchemaAccessHistory {
 
+  private static final Logger LOG = LoggerFactory.getLogger(SchemaAccessHistory.class);
+
   @VisibleForTesting static final int MAX_TRACKED_SCHEMAS = 1024;
   @VisibleForTesting static final int MAX_COLUMNS_PER_SCHEMA = 256;
 
@@ -49,16 +54,20 @@ public final class SchemaAccessHistory {
   private final Object schemaLock = new Object();
   private volatile boolean schemaLimitReached;
 
-  /** Returns the data columns recorded for the schema, or an empty set for an unknown schema. */
-  public ImmutableSet<String> getDataColumns(long schemaFingerprint) {
+  /**
+   * Returns an unmodifiable snapshot of the data columns recorded for the schema, or an empty set
+   * for an unknown schema.
+   */
+  public Set<String> getDataColumns(long schemaFingerprint) {
     SchemaColumns columns = columnsBySchema.get(schemaFingerprint);
     return columns == null ? ImmutableSet.of() : columns.dataColumns.get();
   }
 
   /**
-   * Returns the dictionary columns recorded for the schema, or an empty set for an unknown schema.
+   * Returns an unmodifiable snapshot of the dictionary columns recorded for the schema, or an empty
+   * set for an unknown schema.
    */
-  public ImmutableSet<String> getDictionaryColumns(long schemaFingerprint) {
+  public Set<String> getDictionaryColumns(long schemaFingerprint) {
     SchemaColumns columns = columnsBySchema.get(schemaFingerprint);
     return columns == null ? ImmutableSet.of() : columns.dictionaryColumns.get();
   }
@@ -99,32 +108,40 @@ public final class SchemaAccessHistory {
     }
     synchronized (schemaLock) {
       if (columnsBySchema.size() >= MAX_TRACKED_SCHEMAS) {
-        schemaLimitReached = true;
+        if (!schemaLimitReached) {
+          schemaLimitReached = true;
+          LOG.warn(
+              "Reached maximum of {} tracked schemas; ignoring additional schemas until"
+                  + " invalidated.",
+              MAX_TRACKED_SCHEMAS);
+        }
         return columnsBySchema.get(schemaFingerprint);
       }
       return columnsBySchema.computeIfAbsent(schemaFingerprint, ignored -> new SchemaColumns());
     }
   }
 
-  private static void recordColumn(
-      AtomicReference<ImmutableSet<String>> columns, String columnPath) {
-    columns.updateAndGet(current -> addColumn(current, columnPath));
-  }
-
-  private static ImmutableSet<String> addColumn(ImmutableSet<String> current, String columnPath) {
-    if (current.size() >= MAX_COLUMNS_PER_SCHEMA || current.contains(columnPath)) {
-      return current;
+  private static void recordColumn(AtomicReference<Set<String>> columns, String columnPath) {
+    while (true) {
+      Set<String> current = columns.get();
+      if (current.size() >= MAX_COLUMNS_PER_SCHEMA || current.contains(columnPath)) {
+        return;
+      }
+      Set<String> updated =
+          ImmutableSet.<String>builderWithExpectedSize(current.size() + 1)
+              .addAll(current)
+              .add(columnPath)
+              .build();
+      if (columns.compareAndSet(current, updated)) {
+        return;
+      }
     }
-    return ImmutableSet.<String>builderWithExpectedSize(current.size() + 1)
-        .addAll(current)
-        .add(columnPath)
-        .build();
   }
 
   private static final class SchemaColumns {
-    private final AtomicReference<ImmutableSet<String>> dataColumns =
+    private final AtomicReference<Set<String>> dataColumns =
         new AtomicReference<>(ImmutableSet.of());
-    private final AtomicReference<ImmutableSet<String>> dictionaryColumns =
+    private final AtomicReference<Set<String>> dictionaryColumns =
         new AtomicReference<>(ImmutableSet.of());
   }
 }

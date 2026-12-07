@@ -21,9 +21,9 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -156,11 +156,42 @@ class SchemaAccessHistoryTest {
   @Test
   void getDataColumns_returnsSnapshotUnaffectedByLaterWrites() {
     history.recordDataAccess(SCHEMA, "customer_id");
-    ImmutableSet<String> snapshot = history.getDataColumns(SCHEMA);
+    Set<String> snapshot = history.getDataColumns(SCHEMA);
 
     history.recordDataAccess(SCHEMA, "price");
 
     assertThat(snapshot).containsExactly("customer_id");
+  }
+
+  @Test
+  void getDataColumns_returnsUnmodifiableSet() {
+    history.recordDataAccess(SCHEMA, "customer_id");
+    Set<String> columns = history.getDataColumns(SCHEMA);
+
+    assertThrows(UnsupportedOperationException.class, () -> columns.add("price"));
+  }
+
+  @Test
+  void getDictionaryColumns_returnsSnapshotUnaffectedByLaterWrites() {
+    history.recordDictionaryAccess(SCHEMA, "category");
+    Set<String> snapshot = history.getDictionaryColumns(SCHEMA);
+
+    history.recordDictionaryAccess(SCHEMA, "region");
+
+    assertThat(snapshot).containsExactly("category");
+  }
+
+  @Test
+  void getDictionaryColumns_returnsUnmodifiableSet() {
+    history.recordDictionaryAccess(SCHEMA, "category");
+    Set<String> columns = history.getDictionaryColumns(SCHEMA);
+
+    assertThrows(UnsupportedOperationException.class, () -> columns.add("region"));
+  }
+
+  @Test
+  void signatures_doNotExposeGuavaTypes() {
+    ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(SchemaAccessHistory.class);
   }
 
   @Test
@@ -289,6 +320,74 @@ class SchemaAccessHistoryTest {
             .filter(schema -> !history.getDataColumns(schema).isEmpty())
             .count();
     assertThat(trackedSchemas).isEqualTo(SchemaAccessHistory.MAX_TRACKED_SCHEMAS);
+  }
+
+  @Test
+  void recordDataAccess_concurrentWritesOverlappingSchemasPastLimit_preservesAllWorkerColumns()
+      throws Exception {
+    int threads = 8;
+    int schemaCount = SchemaAccessHistory.MAX_TRACKED_SCHEMAS + 50;
+    ImmutableList<String> expectedColumns =
+        IntStream.range(0, threads).mapToObj(worker -> "w" + worker).collect(toImmutableList());
+
+    runConcurrently(
+        threads,
+        worker -> {
+          String column = "w" + worker;
+          for (long schema = 0; schema < schemaCount; schema++) {
+            history.recordDataAccess(schema, column);
+          }
+        });
+
+    ImmutableList<Long> trackedSchemas =
+        LongStream.range(0, schemaCount)
+            .filter(schema -> !history.getDataColumns(schema).isEmpty())
+            .boxed()
+            .collect(toImmutableList());
+    assertThat(trackedSchemas).hasSize(SchemaAccessHistory.MAX_TRACKED_SCHEMAS);
+    for (long schema : trackedSchemas) {
+      assertThat(history.getDataColumns(schema)).containsExactlyElementsIn(expectedColumns);
+    }
+  }
+
+  @Test
+  void invalidateAll_concurrentWithReadsAndWrites_keepsSchemasBoundedAndRecovers()
+      throws Exception {
+    int schemaCount = SchemaAccessHistory.MAX_TRACKED_SCHEMAS + 50;
+
+    runConcurrently(
+        8,
+        worker -> {
+          if (worker == 0) {
+            for (int round = 0; round < 50; round++) {
+              history.invalidateAll();
+            }
+          } else if (worker <= 2) {
+            for (long schema = 0; schema < schemaCount; schema++) {
+              history.getDataColumns(schema);
+              history.getDictionaryColumns(schema);
+            }
+          } else {
+            String column = "w" + worker;
+            for (long schema = 0; schema < schemaCount; schema++) {
+              history.recordDataAccess(schema, column);
+              history.recordDictionaryAccess(schema, column);
+            }
+          }
+        });
+
+    long trackedSchemas =
+        LongStream.range(0, schemaCount)
+            .filter(
+                schema ->
+                    !history.getDataColumns(schema).isEmpty()
+                        || !history.getDictionaryColumns(schema).isEmpty())
+            .count();
+    assertThat(trackedSchemas).isAtMost(SchemaAccessHistory.MAX_TRACKED_SCHEMAS);
+
+    history.invalidateAll();
+    history.recordDataAccess(OTHER_SCHEMA, "price");
+    assertThat(history.getDataColumns(OTHER_SCHEMA)).containsExactly("price");
   }
 
   private static void runConcurrently(int threads, IntConsumer task) throws Exception {
