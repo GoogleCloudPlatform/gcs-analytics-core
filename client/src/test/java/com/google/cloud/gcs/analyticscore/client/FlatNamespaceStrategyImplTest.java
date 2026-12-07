@@ -33,6 +33,7 @@ import com.google.cloud.storage.StorageException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -518,6 +519,43 @@ class FlatNamespaceStrategyImplTest {
   }
 
   @ParameterizedTest
+  @ValueSource(ints = {0, 4})
+  void renameDirectory_moveFails_stillAttemptsOtherMovesOfPhase(int batchThreads)
+      throws IOException {
+    GcsItemId srcDir = createGcsItemId("src/");
+    when(mockClient.listObjectsPage(eq(srcDir), any()))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(
+                    List.of(
+                        createObjectInfo(createGcsItemIdWithGen("src/a.txt", 11L)),
+                        createObjectInfo(createGcsItemIdWithGen("src/b.txt", 12L)),
+                        createObjectInfo(createGcsItemIdWithGen("src/c.txt", 13L))))
+                .build());
+    AccessDeniedException failure = new AccessDeniedException("gs://" + TEST_BUCKET + "/src/a.txt");
+    doThrow(failure)
+        .when(mockClient)
+        .moveObject(
+            createGcsItemIdWithGen("src/a.txt", 11L), createGcsItemIdWithGen("dst/a.txt", 0L));
+
+    IOException thrown =
+        assertThrows(
+            IOException.class,
+            () ->
+                createRenameStrategy(null, batchThreads)
+                    .renameDirectory(srcDir, createGcsItemId("dst/")));
+
+    // As in hadoop-connectors, the moves after the failed one are still attempted.
+    assertThat(thrown).isSameInstanceAs(failure);
+    verify(mockClient)
+        .moveObject(
+            createGcsItemIdWithGen("src/b.txt", 12L), createGcsItemIdWithGen("dst/b.txt", 0L));
+    verify(mockClient)
+        .moveObject(
+            createGcsItemIdWithGen("src/c.txt", 13L), createGcsItemIdWithGen("dst/c.txt", 0L));
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = {"src/sub/../evil.txt", "src/a//b.txt"})
   void renameDirectory_invalidChildPath_failsBeforeAnyMoveRpc(String badChild) throws IOException {
     GcsItemId srcDir = createGcsItemId("src/");
@@ -571,6 +609,17 @@ class FlatNamespaceStrategyImplTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> strategy.renameDirectory(createGcsItemId("src/"), createGcsItemId(nestedDst)));
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"top/", "top/sub"})
+  void renameDirectory_destinationIsParentOfSource_throwsIllegalArgumentException(
+      String parentDst) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            strategy.renameDirectory(createGcsItemId("top/sub/deep/"), createGcsItemId(parentDst)));
     verifyNoInteractions(mockClient);
   }
 

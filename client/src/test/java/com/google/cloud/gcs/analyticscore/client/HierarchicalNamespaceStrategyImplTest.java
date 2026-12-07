@@ -363,6 +363,17 @@ class HierarchicalNamespaceStrategyImplTest {
     verifyNoInteractions(mockClient);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"top/", "top/sub"})
+  void renameDirectory_destinationIsParentOfSource_throwsIllegalArgumentException(
+      String parentDst) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            strategy.renameDirectory(createGcsItemId("top/sub/deep/"), createGcsItemId(parentDst)));
+    verifyNoInteractions(mockClient);
+  }
+
   @Test
   void renameDirectory_crossBucket_throwsIllegalArgumentException() {
     GcsItemId otherBucketDst =

@@ -32,7 +32,12 @@ import javax.annotation.Nullable;
 
 final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
 
-  private static final GcsListOptions RENAME_LIST_OPTIONS =
+  /**
+   * The fields that a rename lists for each object: the name, the generation that the move is
+   * conditioned on, and the checksums that {@link RenameUtil#moveObjectWithRetryRecovery} compares.
+   * Package-private so that tests can list objects exactly as a rename does.
+   */
+  static final GcsListOptions RENAME_LIST_OPTIONS =
       GcsListOptions.LIST_RECURSIVE.toBuilder()
           .setFields(
               GcsListOptions.ListField.NAME,
@@ -265,6 +270,11 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
     }
   }
 
+  /**
+   * Moves the objects of one phase and waits for all of them. As in hadoop-connectors, a failed
+   * move does not stop the other moves of the phase: every move is attempted, and the first failure
+   * is then thrown with later failures suppressed.
+   */
   private void executeMovePhase(BatchExecutor batchExecutor, List<MovePair> moves)
       throws IOException {
     if (moves.isEmpty()) {

@@ -454,15 +454,26 @@ class RenameUtilTest {
   }
 
   @Test
-  void validateAndNormalizeDirectoryRename_destinationIsParentOrSibling_isAllowed()
-      throws IOException {
-    RenameUtil.NormalizedDirectoryRename toParent =
-        RenameUtil.validateAndNormalizeDirectoryRename(itemId("top/sub/"), itemId("top/"));
+  void validateAndNormalizeDirectoryRename_destinationIsSibling_isAllowed() throws IOException {
     RenameUtil.NormalizedDirectoryRename toSibling =
         RenameUtil.validateAndNormalizeDirectoryRename(itemId("a/"), itemId("ab/"));
 
-    assertThat(toParent.getDstDirId()).isEqualTo(itemId("top/"));
+    assertThat(toSibling.getSrcDirId()).isEqualTo(itemId("a/"));
     assertThat(toSibling.getDstDirId()).isEqualTo(itemId("ab/"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"top/", "top", "top/sub"})
+  void validateAndNormalizeDirectoryRename_destinationIsParentOfSource_throwsIllegalArgument(
+      String parentDst) {
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                RenameUtil.validateAndNormalizeDirectoryRename(
+                    itemId("top/sub/deep/"), itemId(parentDst)));
+
+    assertThat(e).hasMessageThat().contains("one of its parent directories");
   }
 
   @Test
