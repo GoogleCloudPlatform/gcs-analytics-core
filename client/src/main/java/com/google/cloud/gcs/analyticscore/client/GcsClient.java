@@ -411,7 +411,17 @@ public interface GcsClient {
    * #deleteObject(GcsItemId)}.
    */
   default void deleteObjects(List<GcsItemId> itemIds) throws IOException {
-    DeleteUtil.deleteObjectsOneByOne(this, itemIds);
+    DeleteUtil.validateDeleteObjectIds(itemIds);
+    DeleteUtil.DeleteFailureCollector failures = new DeleteUtil.DeleteFailureCollector();
+    for (GcsItemId itemId : itemIds) {
+      failures.checkNotInterrupted();
+      try {
+        deleteObject(itemId);
+      } catch (IOException e) {
+        failures.record(e);
+      }
+    }
+    failures.throwIfFailed();
   }
 
   /**

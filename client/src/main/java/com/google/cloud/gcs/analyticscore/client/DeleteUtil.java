@@ -30,10 +30,12 @@ import java.util.NavigableMap;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import javax.annotation.Nullable;
 
 /**
- * Shared helpers for deleting objects, directories and bucket contents, used by {@link
- * GcsFileSystemImpl} and both {@link NamespaceStrategy} implementations.
+ * Shared helpers for deleting objects, directories and bucket contents, used by {@link GcsClient},
+ * {@link GcsClientImpl}, {@link GcsFileSystemImpl} and both {@link NamespaceStrategy}
+ * implementations.
  */
 final class DeleteUtil {
 
@@ -119,53 +121,69 @@ final class DeleteUtil {
     }
   }
 
-  /**
-   * Deletes {@code itemIds} one at a time with {@link GcsClient#deleteObject(GcsItemId)}. Checks
-   * every ID before the first delete, attempts every delete unless interrupted, and throws the
-   * first failure with later failures suppressed (capped).
-   */
-  static void deleteObjectsOneByOne(GcsClient gcsClient, List<GcsItemId> itemIds)
-      throws IOException {
+  /** Validates that {@code itemId} is a GCS object ID with a positive generation if present. */
+  static void validateDeleteObjectId(GcsItemId itemId) {
+    checkNotNull(itemId, "itemId must not be null");
+    checkArgument(itemId.isGcsObject(), "Expected a GCS object itemId, but got: %s", itemId);
+    Optional<Long> generation = itemId.getContentGeneration();
+    checkArgument(
+        generation.isEmpty() || generation.get() > 0L,
+        "Expected positive contentGeneration for deleteObject, but got: %s",
+        generation.orElse(null));
+  }
+
+  /** Validates that {@code itemIds} is non-null and every element passes object delete checks. */
+  static void validateDeleteObjectIds(List<GcsItemId> itemIds) {
     checkNotNull(itemIds, "itemIds must not be null");
     for (GcsItemId itemId : itemIds) {
-      checkNotNull(itemId, "itemId must not be null");
-      checkArgument(itemId.isGcsObject(), "Expected a GCS object itemId, but got: %s", itemId);
-      Optional<Long> generation = itemId.getContentGeneration();
-      checkArgument(
-          generation.isEmpty() || generation.get() > 0L,
-          "Expected positive contentGeneration for deleteObject, but got: %s",
-          generation.orElse(null));
+      validateDeleteObjectId(itemId);
     }
-    IOException failure = null;
-    int suppressedCount = 0;
-    for (GcsItemId itemId : itemIds) {
+  }
+
+  /**
+   * Collects delete failures for a multi-object delete call, rethrowing interrupts immediately with
+   * any earlier failure suppressed and capping suppressed follow-up errors at {@link
+   * BatchExecutor#MAX_SUPPRESSED}.
+   */
+  static final class DeleteFailureCollector {
+    @Nullable private IOException firstFailure;
+    private int suppressedCount;
+
+    /**
+     * Throws {@link InterruptedIOException} (with any earlier failure suppressed) if interrupted.
+     */
+    void checkNotInterrupted() throws InterruptedIOException {
       if (Thread.currentThread().isInterrupted()) {
         InterruptedIOException interrupted =
             new InterruptedIOException("Interrupted while deleting objects");
-        if (failure != null) {
-          interrupted.addSuppressed(failure);
+        if (firstFailure != null) {
+          interrupted.addSuppressed(firstFailure);
         }
         throw interrupted;
       }
-      try {
-        gcsClient.deleteObject(itemId);
-      } catch (IOException e) {
-        if (e instanceof InterruptedIOException && Thread.currentThread().isInterrupted()) {
-          if (failure != null && failure != e) {
-            e.addSuppressed(failure);
-          }
-          throw e;
+    }
+
+    /** Records {@code e}, or rethrows it immediately if it is an active interrupt. */
+    void record(IOException e) throws IOException {
+      if (e instanceof InterruptedIOException && Thread.currentThread().isInterrupted()) {
+        if (firstFailure != null && firstFailure != e) {
+          e.addSuppressed(firstFailure);
         }
-        if (failure == null) {
-          failure = e;
-        } else if (e != failure && suppressedCount < BatchExecutor.MAX_SUPPRESSED) {
-          failure.addSuppressed(e);
-          suppressedCount++;
-        }
+        throw e;
+      }
+      if (firstFailure == null) {
+        firstFailure = e;
+      } else if (e != firstFailure && suppressedCount < BatchExecutor.MAX_SUPPRESSED) {
+        firstFailure.addSuppressed(e);
+        suppressedCount++;
       }
     }
-    if (failure != null) {
-      throw failure;
+
+    /** Throws the first recorded failure (with later failures suppressed), if any occurred. */
+    void throwIfFailed() throws IOException {
+      if (firstFailure != null) {
+        throw firstFailure;
+      }
     }
   }
 

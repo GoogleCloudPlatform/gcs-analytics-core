@@ -1458,13 +1458,10 @@ class GcsClientImpl implements GcsClient {
     for (GcsItemId itemId : itemIds) {
       sourceOptionsByItem.add(deleteObjectOptions(itemId));
     }
-    IOException failure = null;
-    int suppressedCount = 0;
-    boolean retryBudgetExhausted = false;
+    DeleteUtil.DeleteFailureCollector failures = new DeleteUtil.DeleteFailureCollector();
+    BatchDeleteFallback fallback = new BatchDeleteFallback();
     for (int start = 0; start < itemIds.size(); start += maxBatchSize) {
-      if (Thread.currentThread().isInterrupted()) {
-        throw interruptedDeleteObjects(failure);
-      }
+      failures.checkNotInterrupted();
       int end = Math.min(start + maxBatchSize, itemIds.size());
       List<StorageBatchResult<Boolean>> results = null;
       StorageException batchFailure = null;
@@ -1481,108 +1478,87 @@ class GcsClientImpl implements GcsClient {
         } catch (StorageException e) {
           // The request failed as a whole: deletes left without a result are handled below.
           batchFailure = e;
-          if (Thread.currentThread().isInterrupted()) {
-            throw interruptedDeleteObjects(failure);
-          }
+          failures.checkNotInterrupted();
         }
       }
-      boolean batchFailureRecorded = false;
+      fallback.startChunk();
       for (int i = start; i < end; i++) {
         GcsItemId itemId = itemIds.get(i);
         try {
           if (results == null) {
             deleteObject(itemId);
-            continue;
-          }
-          StorageBatchResult<Boolean> result = results.get(i - start);
-          if (!result.completed()
-              && batchFailure != null
-              && !canRetryBatchDelete(itemId, batchFailure, retryBudgetExhausted)) {
-            if (!batchFailureRecorded) {
-              batchFailureRecorded = true;
-              throw GcsExceptionUtil.translateDeleteObjectException(batchFailure, itemId);
-            }
-            continue;
-          }
-          if (needsFallbackDelete(itemId, result, batchFailure, retryBudgetExhausted)) {
-            if (Thread.currentThread().isInterrupted()) {
-              throw new InterruptedIOException("Interrupted while retrying delete: " + itemId);
-            }
-            try {
-              deleteObject(itemId);
-            } catch (IOException e) {
-              if (isRetryableStorageFailure(e)) {
-                retryBudgetExhausted = true;
-              }
-              throw e;
-            }
+          } else {
+            fallback.handleResult(itemId, results.get(i - start), batchFailure);
           }
         } catch (IOException e) {
-          if (e instanceof InterruptedIOException && Thread.currentThread().isInterrupted()) {
-            if (failure != null && failure != e) {
-              e.addSuppressed(failure);
-            }
-            throw e;
-          }
-          if (failure == null) {
-            failure = e;
-          } else if (e != failure && suppressedCount < BatchExecutor.MAX_SUPPRESSED) {
-            failure.addSuppressed(e);
-            suppressedCount++;
-          }
+          failures.record(e);
         }
       }
     }
-    if (failure != null) {
-      throw failure;
-    }
-  }
-
-  private static InterruptedIOException interruptedDeleteObjects(@Nullable IOException failure) {
-    InterruptedIOException interrupted =
-        new InterruptedIOException("Interrupted while deleting objects");
-    if (failure != null) {
-      interrupted.addSuppressed(failure);
-    }
-    return interrupted;
+    failures.throwIfFailed();
   }
 
   /**
-   * Checks one delete result of a batch request and returns {@code true} if the item should be
-   * retried via {@link #deleteObject(GcsItemId)}, or {@code false} if it already succeeded.
+   * Resolves per-item outcomes of a submitted batch delete, retrying versioned retryable failures
+   * via {@link #deleteObject(GcsItemId)} until a retryable fallback exhausts the retry budget, and
+   * reporting any unretried whole-batch failure at most once per submitted chunk.
    */
-  private boolean needsFallbackDelete(
-      GcsItemId itemId,
-      StorageBatchResult<Boolean> result,
-      @Nullable StorageException batchFailure,
-      boolean retryBudgetExhausted)
-      throws IOException {
-    StorageException error = batchFailure;
-    if (result.completed()) {
-      try {
-        if (Boolean.FALSE.equals(result.get())) {
-          LOG.debug("Object to delete was not found: {}", itemId);
-        }
-        return false;
-      } catch (StorageException e) {
-        error = e;
-      }
-    }
-    if (canRetryBatchDelete(itemId, error, retryBudgetExhausted)) {
-      return true;
-    }
-    if (error != null) {
-      throw GcsExceptionUtil.translateDeleteObjectException(error, itemId);
-    }
-    throw new IOException("Batch delete ended without a result for object: " + itemId);
-  }
+  private final class BatchDeleteFallback {
+    private boolean retryBudgetExhausted;
+    private boolean batchFailureRecorded;
 
-  private boolean canRetryBatchDelete(
-      GcsItemId itemId, @Nullable StorageException error, boolean retryBudgetExhausted) {
-    return !retryBudgetExhausted
-        && itemId.getContentGeneration().isPresent()
-        && clientOptions.getGcsRetryOptions().getMaxAttempts().map(m -> m > 1).orElse(true)
-        && (error == null || error.isRetryable());
+    void startChunk() {
+      batchFailureRecorded = false;
+    }
+
+    void handleResult(
+        GcsItemId itemId,
+        StorageBatchResult<Boolean> result,
+        @Nullable StorageException batchFailure)
+        throws IOException {
+      StorageException error = batchFailure;
+      if (result.completed()) {
+        try {
+          if (Boolean.FALSE.equals(result.get())) {
+            LOG.debug("Object to delete was not found: {}", itemId);
+          }
+          return;
+        } catch (StorageException e) {
+          error = e;
+        }
+      }
+      if (canRetry(itemId, error)) {
+        if (Thread.currentThread().isInterrupted()) {
+          throw new InterruptedIOException("Interrupted while retrying delete: " + itemId);
+        }
+        try {
+          deleteObject(itemId);
+          return;
+        } catch (IOException e) {
+          if (isRetryableStorageFailure(e)) {
+            retryBudgetExhausted = true;
+          }
+          throw e;
+        }
+      }
+      if (!result.completed() && batchFailure != null) {
+        if (batchFailureRecorded) {
+          return;
+        }
+        batchFailureRecorded = true;
+      }
+      if (error != null) {
+        throw GcsExceptionUtil.translateDeleteObjectException(error, itemId);
+      }
+      throw new IOException("Batch delete ended without a result for object: " + itemId);
+    }
+
+    private boolean canRetry(GcsItemId itemId, @Nullable StorageException error) {
+      return !retryBudgetExhausted
+          && itemId.getContentGeneration().isPresent()
+          && clientOptions.getGcsRetryOptions().getMaxAttempts().map(m -> m > 1).orElse(true)
+          && (error == null || error.isRetryable());
+    }
   }
 
   private static boolean isRetryableStorageFailure(IOException e) {
@@ -1598,17 +1574,12 @@ class GcsClientImpl implements GcsClient {
 
   /** Validates {@code itemId} and returns the source options for deleting the object. */
   private Storage.BlobSourceOption[] deleteObjectOptions(GcsItemId itemId) {
-    checkNotNull(itemId, "itemId must not be null");
-    checkArgument(itemId.isGcsObject(), "Expected a GCS object itemId, but got: %s", itemId);
+    DeleteUtil.validateDeleteObjectId(itemId);
     List<Storage.BlobSourceOption> sourceOptions = new ArrayList<>();
-    if (itemId.getContentGeneration().isPresent()) {
-      long generation = itemId.getContentGeneration().get();
-      checkArgument(
-          generation > 0L,
-          "Expected positive contentGeneration for deleteObject, but got: %s",
-          generation);
-      sourceOptions.add(Storage.BlobSourceOption.generationMatch(generation));
-    }
+    itemId
+        .getContentGeneration()
+        .map(Storage.BlobSourceOption::generationMatch)
+        .ifPresent(sourceOptions::add);
     resolveUserProject().map(Storage.BlobSourceOption::userProject).ifPresent(sourceOptions::add);
     return sourceOptions.toArray(new Storage.BlobSourceOption[0]);
   }

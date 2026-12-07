@@ -39,6 +39,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
@@ -465,6 +471,92 @@ class FlatNamespaceStrategyImplTest {
     assertThat(deleteOrder)
         .containsExactly(fileTop, fileSub, fileDeep, deepDir, subDir, rootDir)
         .inOrder();
+  }
+
+  @Test
+  void deleteDirectory_recursiveConcurrent_parentsWaitForChildren() throws Exception {
+    GcsItemId rootDir = createGcsItemIdWithGen("root/", 1L);
+    GcsItemId subDir = createGcsItemIdWithGen("root/sub/", 2L);
+    GcsItemId deepDir = createGcsItemIdWithGen("root/sub/deep/", 3L);
+    GcsItemId fileTop = createGcsItemIdWithGen("root/a.txt", 4L);
+    GcsItemId fileDeep = createGcsItemIdWithGen("root/sub/deep/c.txt", 5L);
+    GcsItemInfo rootInfo = createPlaceholderInfo(rootDir);
+    when(mockClient.listObjectsPage(rootDir.toDirectoryId(), DeleteUtil.DELETE_LIST_OPTIONS))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setPrefixObject(rootInfo)
+                .setItems(
+                    List.of(
+                        createObjectInfo(fileTop),
+                        createPlaceholderInfo(subDir),
+                        createPlaceholderInfo(deepDir),
+                        createObjectInfo(fileDeep)))
+                .build());
+
+    CountDownLatch fileDeepStarted = new CountDownLatch(1);
+    CountDownLatch releaseFileDeep = new CountDownLatch(1);
+    CountDownLatch deepDirStarted = new CountDownLatch(1);
+    CountDownLatch releaseDeepDir = new CountDownLatch(1);
+    CountDownLatch subDirStarted = new CountDownLatch(1);
+    List<GcsItemId> startedDeletes = new CopyOnWriteArrayList<>();
+    List<GcsItemId> completedDeletes = new CopyOnWriteArrayList<>();
+
+    doAnswer(
+            inv -> {
+              GcsItemId itemId = inv.getArgument(0);
+              startedDeletes.add(itemId);
+              if (itemId.equals(fileDeep)) {
+                fileDeepStarted.countDown();
+                assertThat(releaseFileDeep.await(5, TimeUnit.SECONDS)).isTrue();
+              } else if (itemId.equals(deepDir)) {
+                deepDirStarted.countDown();
+                assertThat(releaseDeepDir.await(5, TimeUnit.SECONDS)).isTrue();
+              } else if (itemId.equals(subDir)) {
+                subDirStarted.countDown();
+              }
+              completedDeletes.add(itemId);
+              return null;
+            })
+        .when(mockClient)
+        .deleteObject(any());
+
+    FlatNamespaceStrategyImpl concurrentStrategy =
+        new FlatNamespaceStrategyImpl(
+            mockClient,
+            GcsFileSystemOptions.builder()
+                .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(2).build())
+                .build());
+    ExecutorService runner = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> deleteFuture =
+          runner.submit(
+              () -> {
+                concurrentStrategy.deleteDirectory(rootInfo, true);
+                return null;
+              });
+
+      assertThat(fileDeepStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      // Phase-1 barrier: nested directory placeholders must wait for all file deletes to finish.
+      assertThat(deepDirStarted.await(150, TimeUnit.MILLISECONDS)).isFalse();
+      assertThat(startedDeletes).containsNoneOf(deepDir, subDir, rootDir);
+
+      releaseFileDeep.countDown();
+      assertThat(deepDirStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      // Per-level barrier: shallower parent placeholders must wait for deeper ones to finish.
+      assertThat(subDirStarted.await(150, TimeUnit.MILLISECONDS)).isFalse();
+      assertThat(startedDeletes).containsNoneOf(subDir, rootDir);
+
+      releaseDeepDir.countDown();
+      deleteFuture.get(5, TimeUnit.SECONDS);
+    } finally {
+      releaseFileDeep.countDown();
+      releaseDeepDir.countDown();
+      runner.shutdownNow();
+    }
+
+    assertThat(completedDeletes).hasSize(5);
+    assertThat(completedDeletes.subList(0, 2)).containsExactly(fileTop, fileDeep);
+    assertThat(completedDeletes.subList(2, 5)).containsExactly(deepDir, subDir, rootDir).inOrder();
   }
 
   @Test
