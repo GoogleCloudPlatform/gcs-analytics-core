@@ -335,12 +335,21 @@ public interface GcsFileSystem extends AutoCloseable {
    * content generation).
    *
    * <p>Objects are deleted with a live generation-match precondition. Non-recursive directory or
-   * bucket deletes throw {@link DirectoryNotEmptyException} if non-empty; recursive deletes remove
-   * all contained objects and subdirectories/folders (using {@link GcsClient#deleteFolderRecursive}
-   * on HNS when {@link GcsFileSystemOptions#isHnsRecursiveDeleteEnabled()} is {@code true}). Bucket
-   * resources themselves are deleted only when {@link GcsFileSystemOptions#isBucketDeleteEnabled()}
-   * is {@code true}. On flat buckets, implicit parent directories are repaired best-effort when
-   * {@link GcsFileSystemOptions#isAutoRepairImplicitDirectoriesEnabled()} is {@code true}.
+   * bucket deletes throw {@link DirectoryNotEmptyException} if non-empty; a directory whose own
+   * {@code dir/} object holds data (its size is not zero) also counts as non-empty. Recursive
+   * deletes remove all contained objects and subdirectories/folders (using {@link
+   * GcsClient#deleteFolderRecursive} on HNS when {@link
+   * GcsFileSystemOptions#isHnsRecursiveDeleteEnabled()} is {@code true}). Bucket resources
+   * themselves are deleted only when {@link GcsFileSystemOptions#isBucketDeleteEnabled()} is {@code
+   * true}. On flat buckets, implicit parent directories are repaired best-effort when {@link
+   * GcsFileSystemOptions#isAutoRepairImplicitDirectoriesEnabled()} is {@code true}.
+   *
+   * <p>A recursive delete that uses {@link GcsClient#deleteFolderRecursive} blocks until the
+   * long-running operation finishes or the client library stops polling it (about 5 minutes with
+   * the library defaults). When polling stops, or when the calling thread is interrupted, the call
+   * fails without cancelling the operation, which may still finish on the server. A delete that is
+   * retried after that can throw {@link FileNotFoundException} or return normally while the earlier
+   * operation is still removing the subtree.
    *
    * @throws NullPointerException if {@code itemId} is {@code null}
    * @throws IllegalArgumentException if {@code itemId} is {@link GcsItemId#ROOT} or has an empty
@@ -351,7 +360,8 @@ public interface GcsFileSystem extends AutoCloseable {
    * @throws AccessDeniedException if the caller lacks required permissions
    * @throws InterruptedIOException if interrupted (interrupt status stays set)
    * @throws UnsupportedOperationException if this implementation does not support delete
-   * @throws IOException if an I/O error occurs
+   * @throws IOException if an I/O error occurs, or if the client library stops polling a recursive
+   *     HNS folder delete before it finishes
    */
   default void delete(GcsItemId itemId, boolean recursive) throws IOException {
     throw new UnsupportedOperationException("delete is not supported by " + getClass().getName());

@@ -399,6 +399,32 @@ class FlatNamespaceStrategyImplTest {
   }
 
   @Test
+  void deleteDirectory_nonRecursiveNonEmptyDirObject_throwsDirectoryNotEmptyWithoutRequests() {
+    GcsItemId dirId = createGcsItemIdWithGen(TEST_DIR + "/", 124L);
+    GcsItemInfo nonEmptyDirObject = createPlaceholderInfo(dirId).toBuilder().setSize(7L).build();
+
+    DirectoryNotEmptyException e =
+        assertThrows(
+            DirectoryNotEmptyException.class,
+            () -> strategy.deleteDirectory(nonEmptyDirObject, false));
+
+    assertThat(e.getFile()).isEqualTo("gs://" + TEST_BUCKET + "/" + TEST_DIR + "/");
+    verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  void deleteDirectory_recursiveNonEmptyDirObject_deletesIt() throws IOException {
+    GcsItemId dirId = createGcsItemIdWithGen(TEST_DIR + "/", 125L);
+    GcsItemInfo nonEmptyDirObject = createPlaceholderInfo(dirId).toBuilder().setSize(9L).build();
+    when(mockClient.listObjectsPage(dirId.toDirectoryId(), DeleteUtil.DELETE_LIST_OPTIONS))
+        .thenReturn(GcsListPage.<GcsItemInfo>builder().build());
+
+    strategy.deleteDirectory(nonEmptyDirObject, true);
+
+    verify(mockClient).deleteObject(dirId);
+  }
+
+  @Test
   void deleteDirectory_nonRecursiveNonEmptyOnSecondPage_paginatesAndThrowsDirectoryNotEmpty()
       throws IOException {
     GcsItemId dirId = createGcsItemId(TEST_DIR + "/");

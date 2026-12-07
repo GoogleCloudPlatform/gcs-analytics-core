@@ -40,6 +40,12 @@ import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -462,6 +468,126 @@ class HierarchicalNamespaceStrategyImplTest {
             "dir:root/sub/",
             "dir:root/")
         .inOrder();
+  }
+
+  @Test
+  void deleteDirectory_recursiveClientSideConcurrent_foldersWaitForObjectsAndDeeperFolders()
+      throws Exception {
+    GcsItemId rootFolder = createGcsItemId("root/");
+    GcsItemId subFolder = createGcsItemId("root/sub/");
+    GcsItemId deepFolder = createGcsItemId("root/sub/deep/");
+    GcsItemId fileObject = itemIdWithGen("root/sub/deep/file.txt", 21L);
+    String fileOp = "obj:root/sub/deep/file.txt";
+    when(mockClient.listObjectsPage(rootFolder, DeleteUtil.DELETE_LIST_OPTIONS))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder().setItems(List.of(objectInfo(fileObject))).build());
+    when(mockClient.listFolders(rootFolder))
+        .thenReturn(List.of(folderInfo(subFolder), folderInfo(deepFolder)));
+
+    CountDownLatch fileStarted = new CountDownLatch(1);
+    CountDownLatch releaseFile = new CountDownLatch(1);
+    CountDownLatch deepFolderStarted = new CountDownLatch(1);
+    CountDownLatch releaseDeepFolder = new CountDownLatch(1);
+    CountDownLatch subFolderStarted = new CountDownLatch(1);
+    List<String> started = new CopyOnWriteArrayList<>();
+    List<String> completed = new CopyOnWriteArrayList<>();
+    doAnswer(
+            inv -> {
+              started.add(fileOp);
+              fileStarted.countDown();
+              assertThat(releaseFile.await(5, TimeUnit.SECONDS)).isTrue();
+              completed.add(fileOp);
+              return null;
+            })
+        .when(mockClient)
+        .deleteObject(fileObject);
+    doAnswer(
+            inv -> {
+              GcsItemId folderId = inv.getArgument(0);
+              String folderOp = "dir:" + folderId.getObjectName().get();
+              started.add(folderOp);
+              if (folderId.equals(deepFolder)) {
+                deepFolderStarted.countDown();
+                assertThat(releaseDeepFolder.await(5, TimeUnit.SECONDS)).isTrue();
+              } else if (folderId.equals(subFolder)) {
+                subFolderStarted.countDown();
+              }
+              completed.add(folderOp);
+              return null;
+            })
+        .when(mockClient)
+        .deleteFolder(any());
+
+    HierarchicalNamespaceStrategyImpl concurrentStrategy =
+        new HierarchicalNamespaceStrategyImpl(
+            mockClient,
+            GcsFileSystemOptions.builder()
+                .setHnsRecursiveDeleteEnabled(false)
+                .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(2).build())
+                .build());
+    ExecutorService runner = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> deleteFuture =
+          runner.submit(
+              () -> {
+                concurrentStrategy.deleteDirectory(folderInfo(rootFolder), true);
+                return null;
+              });
+
+      assertThat(fileStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      // Phase barrier: folders are neither listed nor deleted while an object delete is running.
+      assertThat(deepFolderStarted.await(150, TimeUnit.MILLISECONDS)).isFalse();
+      assertThat(started).containsExactly(fileOp);
+      verify(mockClient, never()).listFolders(any());
+
+      releaseFile.countDown();
+      assertThat(deepFolderStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      // Level barrier: a shallower folder waits until the deeper folders are deleted.
+      assertThat(subFolderStarted.await(150, TimeUnit.MILLISECONDS)).isFalse();
+      assertThat(started).containsNoneOf("dir:root/sub/", "dir:root/");
+
+      releaseDeepFolder.countDown();
+      deleteFuture.get(5, TimeUnit.SECONDS);
+    } finally {
+      releaseFile.countDown();
+      releaseDeepFolder.countDown();
+      runner.shutdownNow();
+    }
+
+    assertThat(completed)
+        .containsExactly(fileOp, "dir:root/sub/deep/", "dir:root/sub/", "dir:root/")
+        .inOrder();
+  }
+
+  @Test
+  void deleteDirectory_recursiveClientSideTwoListingPages_deletesObjectsOfEveryPage()
+      throws IOException {
+    GcsItemId rootFolder = createGcsItemId("root/");
+    GcsItemId firstPageFile = itemIdWithGen("root/a.txt", 31L);
+    GcsItemId secondPageFile = itemIdWithGen("root/b.txt", 32L);
+    GcsListOptions secondPageOptions =
+        DeleteUtil.DELETE_LIST_OPTIONS.toBuilder().setPageToken("page-2").build();
+    when(mockClient.listObjectsPage(rootFolder, DeleteUtil.DELETE_LIST_OPTIONS))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(List.of(objectInfo(firstPageFile)))
+                .setNextPageToken("page-2")
+                .build());
+    when(mockClient.listObjectsPage(rootFolder, secondPageOptions))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(List.of(objectInfo(secondPageFile)))
+                .build());
+    when(mockClient.listFolders(rootFolder)).thenReturn(List.of());
+
+    createSyncStrategy(false).deleteDirectory(folderInfo(rootFolder), true);
+
+    InOrder order = inOrder(mockClient);
+    order.verify(mockClient).listObjectsPage(rootFolder, DeleteUtil.DELETE_LIST_OPTIONS);
+    order.verify(mockClient).deleteObject(firstPageFile);
+    order.verify(mockClient).listObjectsPage(rootFolder, secondPageOptions);
+    order.verify(mockClient).deleteObject(secondPageFile);
+    order.verify(mockClient).deleteFolder(rootFolder);
   }
 
   @ParameterizedTest

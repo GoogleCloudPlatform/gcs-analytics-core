@@ -131,6 +131,11 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
     GcsItemId dirId = dirInfo.getItemId().toDirectoryId();
     checkArgument(dirId.isGcsObject(), "Expected a directory itemId, but got: %s", dirId);
     if (!recursive) {
+      // A "dir/" object that holds data is not an empty directory marker: refuse to delete it, as
+      // HierarchicalNamespaceStrategyImpl does. Checked first because it needs no request.
+      if (dirInfo.getSize() != 0L) {
+        throw new DirectoryNotEmptyException(UriUtil.getStringPath(dirId));
+      }
       if (!DeleteUtil.isPrefixEmpty(gcsClient, dirId, GcsListOptions.EMPTINESS_CHECK_FLAT)) {
         throw new DirectoryNotEmptyException(UriUtil.getStringPath(dirId));
       }

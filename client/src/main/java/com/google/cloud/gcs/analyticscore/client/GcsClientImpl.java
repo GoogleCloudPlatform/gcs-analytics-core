@@ -1439,6 +1439,11 @@ class GcsClientImpl implements GcsClient {
    * GcsClientOptions#getMaxRequestsPerBatch()} items, as hadoop-connectors does. Without batch
    * requests, with batch size 1, or for fewer than two objects, they are deleted with {@link
    * #deleteObject}.
+   *
+   * <p>A failed item of a batch is retried with {@link #deleteObject} only until one such retry has
+   * used up its retry budget on a retryable error (see {@link BatchDeleteFallback}). This cap
+   * applies to one call of this method: a caller that spreads its objects over several calls, as a
+   * recursive delete does, can spend one retry budget in each call.
    */
   // TODO(https://github.com/googleapis/google-cloud-java/issues/12629): Storage#batch() does not
   // apply StorageOptions retry settings, and HttpStorageRpc passes null to
@@ -1465,7 +1470,10 @@ class GcsClientImpl implements GcsClient {
       int end = Math.min(start + maxBatchSize, itemIds.size());
       List<StorageBatchResult<Boolean>> results = null;
       StorageException batchFailure = null;
-      if (end - start > 1) {
+      // A chunk of one object is normally deleted on its own, so that the client library can retry
+      // it. Once the retry budget is used up, it is sent as a batch of one instead: it is still
+      // attempted once, but without another round of retries.
+      if (end - start > 1 || fallback.isRetryBudgetExhausted()) {
         StorageBatch batch = storage.batch();
         results = new ArrayList<>(end - start);
         for (int i = start; i < end; i++) {
@@ -1501,11 +1509,17 @@ class GcsClientImpl implements GcsClient {
   /**
    * Resolves per-item outcomes of a submitted batch delete, retrying versioned retryable failures
    * via {@link #deleteObject(GcsItemId)} until a retryable fallback exhausts the retry budget, and
-   * reporting any unretried whole-batch failure at most once per submitted chunk.
+   * reporting any unretried whole-batch failure at most once per submitted chunk. One instance
+   * serves one {@link #deleteObjects} call, so the retry budget cap applies per call.
    */
   private final class BatchDeleteFallback {
     private boolean retryBudgetExhausted;
     private boolean batchFailureRecorded;
+
+    /** Returns whether a retried delete has used up its retry budget on a retryable error. */
+    boolean isRetryBudgetExhausted() {
+      return retryBudgetExhausted;
+    }
 
     void startChunk() {
       batchFailureRecorded = false;

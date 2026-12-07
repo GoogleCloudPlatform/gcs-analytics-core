@@ -91,6 +91,10 @@ final class DeleteUtil {
   /**
    * Queues deletes of {@code objectIds} on {@code batchExecutor}, grouping up to {@code
    * maxRequestsPerBatch} over HTTP (spread across {@code batchThreads}) and 1 per call over gRPC.
+   *
+   * <p>Each group is deleted with its own {@link GcsClient#deleteObjects} call. A limit that a
+   * client applies per call, such as the retry budget cap of {@link GcsClientImpl#deleteObjects},
+   * therefore applies to each group and not to the recursive delete as a whole.
    */
   static void queueObjectDeletes(
       GcsClient gcsClient,

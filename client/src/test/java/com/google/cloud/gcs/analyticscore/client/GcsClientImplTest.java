@@ -6652,6 +6652,37 @@ class GcsClientImplTest {
   }
 
   @Test
+  void deleteObjects_retryBudgetExhaustedBeforeSingleItemTail_sendsTailAsBatchWithoutRetries() {
+    StorageBatch batch = mock(StorageBatch.class);
+    Storage mockStorage = mockBatchStorage(batch, null, null, null);
+    doThrow(new StorageException(503, "Unavailable")).when(batch).submit();
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenThrow(new StorageException(503, "Still unavailable"));
+
+    IOException e =
+        assertThrows(
+            IOException.class,
+            () ->
+                createClientWithMockStorage(
+                        mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build())
+                    .deleteObjects(
+                        List.of(
+                            moveObjectId("a", TEST_CONTENT_GENERATION),
+                            moveObjectId("b", TEST_CONTENT_GENERATION),
+                            moveObjectId("c", TEST_CONTENT_GENERATION))));
+
+    // The retry of "a" uses up the retry budget, so the tail chunk ["c"] is sent as a batch of one
+    // instead of being deleted, and retried, on its own.
+    assertThat(e).hasMessageThat().contains("gs://" + TEST_BUCKET + "/a");
+    assertThat(e.getSuppressed()).hasLength(2);
+    verify(mockStorage, times(2)).batch();
+    verify(batch, times(2)).submit();
+    verify(mockStorage, times(1)).delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
+    verify(mockStorage, never())
+        .delete(eq(BlobId.of(TEST_BUCKET, "c")), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
   void deleteObjects_nonRetryableFirstFallback_stillRetriesSubsequentVersionedItems() {
     StorageBatch batch = mock(StorageBatch.class);
     Storage mockStorage = mockBatchStorage(batch, null, null);
