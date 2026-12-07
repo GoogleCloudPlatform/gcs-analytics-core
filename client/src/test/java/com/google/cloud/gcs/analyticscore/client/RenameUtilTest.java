@@ -442,6 +442,154 @@ class RenameUtilTest {
     verify(mockClient, never()).getGcsItemInfo(MOVE_SRC);
   }
 
+  @Test
+  void validateAndNormalizeDirectoryRename_validIds_returnsDirectoryIdsWithoutGeneration()
+      throws IOException {
+    RenameUtil.NormalizedDirectoryRename rename =
+        RenameUtil.validateAndNormalizeDirectoryRename(
+            itemIdWithGen("a/src", 5L), itemIdWithGen("b/dst/", 7L));
+
+    assertThat(rename.getSrcDirId()).isEqualTo(itemId("a/src/"));
+    assertThat(rename.getDstDirId()).isEqualTo(itemId("b/dst/"));
+  }
+
+  @Test
+  void validateAndNormalizeDirectoryRename_destinationIsParentOrSibling_isAllowed()
+      throws IOException {
+    RenameUtil.NormalizedDirectoryRename toParent =
+        RenameUtil.validateAndNormalizeDirectoryRename(itemId("top/sub/"), itemId("top/"));
+    RenameUtil.NormalizedDirectoryRename toSibling =
+        RenameUtil.validateAndNormalizeDirectoryRename(itemId("a/"), itemId("ab/"));
+
+    assertThat(toParent.getDstDirId()).isEqualTo(itemId("top/"));
+    assertThat(toSibling.getDstDirId()).isEqualTo(itemId("ab/"));
+  }
+
+  @Test
+  void validateAndNormalizeDirectoryRename_nullIds_throwsNullPointerException() {
+    assertThrows(
+        NullPointerException.class,
+        () -> RenameUtil.validateAndNormalizeDirectoryRename(null, itemId("dst/")));
+    assertThrows(
+        NullPointerException.class,
+        () -> RenameUtil.validateAndNormalizeDirectoryRename(itemId("src/"), null));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"/", "/dir/", "a//", "a//b/"})
+  void validateAndNormalizeDirectoryRename_malformedSlashes_throwsIllegalArgumentException(
+      String invalidName) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> RenameUtil.validateAndNormalizeDirectoryRename(itemId(invalidName), itemId("dst/")));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> RenameUtil.validateAndNormalizeDirectoryRename(itemId("src/"), itemId(invalidName)));
+  }
+
+  @Test
+  void validateAndNormalizeDirectoryRename_bucketOrOtherBucket_throwsIllegalArgumentException() {
+    GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    GcsItemId otherBucketDir =
+        GcsItemId.builder().setBucketName("other-bucket").setObjectName("dst/").build();
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> RenameUtil.validateAndNormalizeDirectoryRename(bucketId, itemId("dst/")));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> RenameUtil.validateAndNormalizeDirectoryRename(itemId("src/"), bucketId));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> RenameUtil.validateAndNormalizeDirectoryRename(itemId("src/"), otherBucketDir));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {".", "..", "a/./b/", "a/../b/", "dir/.."})
+  void validateAndNormalizeDirectoryRename_dotSegment_throwsIOException(String invalidName) {
+    IOException srcFailure =
+        assertThrows(
+            IOException.class,
+            () ->
+                RenameUtil.validateAndNormalizeDirectoryRename(
+                    itemId(invalidName), itemId("clean/")));
+    IOException dstFailure =
+        assertThrows(
+            IOException.class,
+            () ->
+                RenameUtil.validateAndNormalizeDirectoryRename(
+                    itemId("clean/"), itemId(invalidName)));
+
+    assertThat(srcFailure).hasMessageThat().contains("source contains '.' or '..' path segment");
+    assertThat(dstFailure)
+        .hasMessageThat()
+        .contains("destination contains '.' or '..' path segment");
+  }
+
+  @Test
+  void validateAndNormalizeDirectoryRename_dotSegmentUnderSource_throwsIOException() {
+    // The dot-segment check runs before the subdirectory check, which compares name prefixes.
+    IOException e =
+        assertThrows(
+            IOException.class,
+            () ->
+                RenameUtil.validateAndNormalizeDirectoryRename(
+                    itemId("src/"), itemId("src/../other/")));
+
+    assertThat(e).hasMessageThat().contains("destination contains '.' or '..' path segment");
+  }
+
+  @Test
+  void validateAndNormalizeDirectoryRename_sameDirectory_throwsIllegalArgumentException() {
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                RenameUtil.validateAndNormalizeDirectoryRename(
+                    itemId("dir"), itemIdWithGen("dir/", 3L)));
+
+    assertThat(e).hasMessageThat().contains("must differ");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"dir/sub/", "dir/a/b"})
+  void validateAndNormalizeDirectoryRename_destinationInsideSource_throwsIllegalArgumentException(
+      String nestedDst) {
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> RenameUtil.validateAndNormalizeDirectoryRename(itemId("dir"), itemId(nestedDst)));
+
+    assertThat(e).hasMessageThat().contains("subdirectory of itself");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", "/child", ".", "..", "sub/../escape", "sub/./file", "a//b", "a//"})
+  void validateRelativeChildPath_invalidPaths_throwsIOException(String invalidRelativePath) {
+    IOException e =
+        assertThrows(
+            IOException.class,
+            () ->
+                RenameUtil.validateRelativeChildPath(
+                    invalidRelativePath, itemId("src/file"), itemId("dst/")));
+
+    assertThat(e).hasMessageThat().contains("invalid relative path");
+  }
+
+  @Test
+  void resolveChildId_validFileAndDirectoryUnderBucketAndSubdir_resolvesCleanly()
+      throws IOException {
+    GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    GcsItemId src = itemId("src/item");
+
+    assertThat(RenameUtil.resolveChildId(bucketId, "item", src, false)).isEqualTo(itemId("item"));
+    assertThat(RenameUtil.resolveChildId(bucketId, "item", src, true)).isEqualTo(itemId("item/"));
+    assertThat(RenameUtil.resolveChildId(itemId("dst/"), "item", src, false))
+        .isEqualTo(itemId("dst/item"));
+    assertThat(RenameUtil.resolveChildId(itemId("dst/"), "item", src, true))
+        .isEqualTo(itemId("dst/item/"));
+  }
+
   private void stubLookupMissingByDefault() throws IOException {
     lenient()
         .doAnswer(

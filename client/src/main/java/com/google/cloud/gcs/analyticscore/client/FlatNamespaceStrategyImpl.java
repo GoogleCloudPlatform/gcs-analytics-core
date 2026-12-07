@@ -28,6 +28,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
+import javax.annotation.Nullable;
 
 final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
 
@@ -47,15 +48,32 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
               a.length() == b.length() ? a.compareTo(b) : Integer.compare(a.length(), b.length()));
 
   private final GcsClient gcsClient;
-  private final GcsFileSystemOptions fileSystemOptions;
+  private final int batchThreads;
+  private final Optional<Pattern> markerFilePattern;
 
-  FlatNamespaceStrategyImpl(GcsClient gcsClient) {
-    this(gcsClient, GcsFileSystemOptions.builder().build());
-  }
-
-  FlatNamespaceStrategyImpl(GcsClient gcsClient, GcsFileSystemOptions fileSystemOptions) {
+  /**
+   * Creates a strategy for flat-namespace buckets.
+   *
+   * @param gcsClient the client that sends the requests
+   * @param batchThreads the maximum number of threads that send the requests of one batch
+   *     operation, such as the object moves of {@link #renameDirectory}; {@code 0} sends them on
+   *     the calling thread
+   * @param markerFilePattern the pattern of the marker files (for example {@code _SUCCESS}) that
+   *     {@link #renameDirectory} moves last, or empty to move all objects in one phase. It is
+   *     matched with {@link java.util.regex.Matcher#matches()} against the path of each
+   *     non-directory object relative to the renamed directory, so a pattern for a file name must
+   *     also allow parent directories, for example {@code ^(.+/)?_SUCCESS$}
+   */
+  FlatNamespaceStrategyImpl(
+      GcsClient gcsClient, int batchThreads, Optional<Pattern> markerFilePattern) {
     this.gcsClient = checkNotNull(gcsClient, "gcsClient must not be null");
-    this.fileSystemOptions = checkNotNull(fileSystemOptions, "fileSystemOptions must not be null");
+    checkArgument(
+        batchThreads >= 0 && batchThreads <= GcsClientOptions.MAX_BATCH_THREADS,
+        "batchThreads must be between 0 and %s, got %s",
+        GcsClientOptions.MAX_BATCH_THREADS,
+        batchThreads);
+    this.batchThreads = batchThreads;
+    this.markerFilePattern = checkNotNull(markerFilePattern, "markerFilePattern must not be null");
   }
 
   @Override
@@ -137,38 +155,44 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
   }
 
   @Override
-  public boolean shouldRepairImplicitParentDirectory() {
-    return fileSystemOptions.isAutoRepairImplicitDirectoriesEnabled();
-  }
-
-  @Override
   public void renameDirectory(GcsItemId srcDirId, GcsItemId dstDirId) throws IOException {
-    checkNotNull(srcDirId, "srcDirId must not be null");
-    checkNotNull(dstDirId, "dstDirId must not be null");
-    checkArgument(srcDirId.isGcsObject(), "Expected GCS object srcDirId, got: %s", srcDirId);
-    UriUtil.validateDirectoryItemId(dstDirId);
-    checkArgument(
-        srcDirId.getBucketName().equals(dstDirId.getBucketName()),
-        "Source and destination directories must be in the same bucket: %s, %s",
-        srcDirId,
-        dstDirId);
+    RenameUtil.NormalizedDirectoryRename rename =
+        RenameUtil.validateAndNormalizeDirectoryRename(srcDirId, dstDirId);
+    GcsItemId normalizedSrcDir = rename.getSrcDirId();
+    GcsItemId normalizedDstDir = rename.getDstDirId();
 
-    GcsItemId normalizedSrcDir = UriUtil.withoutContentGeneration(srcDirId).toDirectoryId();
-    GcsItemId normalizedDstDir = UriUtil.withoutContentGeneration(dstDirId).toDirectoryId();
-    checkArgument(
-        !normalizedSrcDir.equals(normalizedDstDir),
-        "Source and destination directories must differ: %s",
-        normalizedSrcDir);
-    String dstPrefix = normalizedDstDir.getObjectName().get();
-    if (UriUtil.hasDotSegment(dstPrefix)) {
-      throw new IOException(
-          String.format(
-              "Refusing to rename '%s' to '%s': destination contains '.' or '..' path segment",
-              UriUtil.getStringPath(normalizedSrcDir), UriUtil.getStringPath(normalizedDstDir)));
+    ListedSubtree subtree = listSubtreeForRename(normalizedSrcDir);
+
+    List<MovePair> nonMarkerMoves = new ArrayList<>();
+    List<MovePair> markerMoves = new ArrayList<>();
+    partitionAndValidateMoves(
+        normalizedSrcDir,
+        normalizedDstDir,
+        subtree.selfPlaceholder,
+        subtree.children,
+        nonMarkerMoves,
+        markerMoves);
+
+    if (nonMarkerMoves.isEmpty() && markerMoves.isEmpty()) {
+      throw GcsExceptionUtil.createFileNotFoundException(normalizedSrcDir);
     }
 
+    nonMarkerMoves.sort(MOVE_PAIR_COMPARATOR);
+    markerMoves.sort(MOVE_PAIR_COMPARATOR);
+
+    try (BatchExecutor batchExecutor = new BatchExecutor(batchThreads)) {
+      executeMovePhase(batchExecutor, nonMarkerMoves);
+      executeMovePhase(batchExecutor, markerMoves);
+    }
+  }
+
+  /**
+   * Lists every object under {@code normalizedSrcDir}, page by page, and the directory's own
+   * placeholder object if it has one.
+   */
+  private ListedSubtree listSubtreeForRename(GcsItemId normalizedSrcDir) throws IOException {
     GcsItemInfo selfPlaceholder = null;
-    List<GcsItemInfo> listedChildren = new ArrayList<>();
+    List<GcsItemInfo> children = new ArrayList<>();
     GcsListOptions listOptions = RENAME_LIST_OPTIONS;
     while (true) {
       if (Thread.currentThread().isInterrupted()) {
@@ -181,7 +205,7 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
       if (selfPlaceholder == null && page.getPrefixObject().isPresent()) {
         selfPlaceholder = page.getPrefixObject().get();
       }
-      listedChildren.addAll(page.getItems());
+      children.addAll(page.getItems());
       if (!page.hasNextPage()) {
         break;
       }
@@ -190,29 +214,7 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
               .setPageToken(page.getNextPageToken().orElseThrow())
               .build();
     }
-
-    List<MovePair> nonMarkerMoves = new ArrayList<>();
-    List<MovePair> markerMoves = new ArrayList<>();
-    partitionAndValidateMoves(
-        normalizedSrcDir,
-        normalizedDstDir,
-        selfPlaceholder,
-        listedChildren,
-        nonMarkerMoves,
-        markerMoves);
-
-    if (nonMarkerMoves.isEmpty() && markerMoves.isEmpty()) {
-      throw GcsExceptionUtil.createFileNotFoundException(normalizedSrcDir);
-    }
-
-    nonMarkerMoves.sort(MOVE_PAIR_COMPARATOR);
-    markerMoves.sort(MOVE_PAIR_COMPARATOR);
-
-    try (BatchExecutor batchExecutor =
-        new BatchExecutor(fileSystemOptions.getGcsClientOptions().getBatchThreads())) {
-      executeMovePhase(batchExecutor, nonMarkerMoves);
-      executeMovePhase(batchExecutor, markerMoves);
-    }
+    return new ListedSubtree(selfPlaceholder, children);
   }
 
   private void partitionAndValidateMoves(
@@ -223,10 +225,7 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
       List<MovePair> nonMarkerMoves,
       List<MovePair> markerMoves)
       throws IOException {
-    String bucketName = normalizedSrcDir.getBucketName();
     String srcPrefix = normalizedSrcDir.getObjectName().get();
-    String dstPrefix = normalizedDstDir.getObjectName().get();
-    Optional<Pattern> markerFilePattern = fileSystemOptions.getMarkerFilePattern();
 
     boolean selfPlaceholderAdded = false;
     if (selfPlaceholder != null) {
@@ -252,12 +251,9 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
         continue;
       }
       String relativePath = srcObjectName.substring(srcPrefix.length());
-      UriUtil.validateRelativeChildPath(relativePath, child.getItemId(), normalizedDstDir);
       GcsItemId dstChildId =
-          GcsItemId.builder()
-              .setBucketName(bucketName)
-              .setObjectName(dstPrefix + relativePath)
-              .build();
+          RenameUtil.resolveChildId(
+              normalizedDstDir, relativePath, child.getItemId(), child.getItemId().isDirectory());
       MovePair movePair = new MovePair(child, dstChildId);
       if (markerFilePattern.isPresent()
           && !child.getItemId().isDirectory()
@@ -288,6 +284,17 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
           null);
     }
     batchExecutor.awaitRequestsCompletion();
+  }
+
+  /** The objects listed under a directory, and the directory's own placeholder object if any. */
+  private static final class ListedSubtree {
+    @Nullable private final GcsItemInfo selfPlaceholder;
+    private final List<GcsItemInfo> children;
+
+    private ListedSubtree(@Nullable GcsItemInfo selfPlaceholder, List<GcsItemInfo> children) {
+      this.selfPlaceholder = selfPlaceholder;
+      this.children = children;
+    }
   }
 
   private static final class MovePair {

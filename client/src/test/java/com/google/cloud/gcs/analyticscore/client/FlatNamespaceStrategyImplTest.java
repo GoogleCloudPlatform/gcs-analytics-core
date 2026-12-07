@@ -42,6 +42,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -58,7 +59,9 @@ class FlatNamespaceStrategyImplTest {
   @BeforeEach
   void setUp() {
     mockClient = mock(GcsClient.class);
-    strategy = new FlatNamespaceStrategyImpl(mockClient);
+    strategy =
+        new FlatNamespaceStrategyImpl(
+            mockClient, GcsClientOptions.builder().build().getBatchThreads(), Optional.empty());
   }
 
   @Test
@@ -366,13 +369,21 @@ class FlatNamespaceStrategyImplTest {
   }
 
   @Test
-  void shouldRepairImplicitParentDirectory_reflectsOptions() {
-    assertThat(strategy.shouldRepairImplicitParentDirectory()).isTrue();
-    FlatNamespaceStrategyImpl disabled =
-        new FlatNamespaceStrategyImpl(
-            mockClient,
-            GcsFileSystemOptions.builder().setAutoRepairImplicitDirectoriesEnabled(false).build());
-    assertThat(disabled.shouldRepairImplicitParentDirectory()).isFalse();
+  void constructor_invalidArguments_throws() {
+    assertThrows(
+        NullPointerException.class,
+        () -> new FlatNamespaceStrategyImpl(null, /* batchThreads= */ 2, Optional.empty()));
+    assertThrows(
+        NullPointerException.class,
+        () -> new FlatNamespaceStrategyImpl(mockClient, /* batchThreads= */ 2, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new FlatNamespaceStrategyImpl(mockClient, /* batchThreads= */ -1, Optional.empty()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new FlatNamespaceStrategyImpl(
+                mockClient, GcsClientOptions.MAX_BATCH_THREADS + 1, Optional.empty()));
   }
 
   @Test
@@ -537,11 +548,41 @@ class FlatNamespaceStrategyImplTest {
     verifyNoInteractions(mockClient);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"/", "/src/", "a//", "a//b/"})
+  void renameDirectory_malformedSourceSlashes_throwsIllegalArgumentException(String invalidSrc) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId(invalidSrc), createGcsItemId("dst/")));
+    verifyNoInteractions(mockClient);
+  }
+
   @Test
   void renameDirectory_sameDirectory_throwsIllegalArgumentException() {
     assertThrows(
         IllegalArgumentException.class,
         () -> strategy.renameDirectory(createGcsItemId("src"), createGcsItemId("src/")));
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"src/sub/", "src/a/b"})
+  void renameDirectory_destinationInsideSource_throwsIllegalArgumentException(String nestedDst) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId("src/"), createGcsItemId(nestedDst)));
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"../src/", "a/./src/", "a/../src/", "src/.."})
+  void renameDirectory_dotSegmentInSource_throwsIOExceptionBeforeListing(String invalidSrc) {
+    IOException e =
+        assertThrows(
+            IOException.class,
+            () -> strategy.renameDirectory(createGcsItemId(invalidSrc), createGcsItemId("dst/")));
+
+    assertThat(e).hasMessageThat().contains("source contains '.' or '..' path segment");
     verifyNoInteractions(mockClient);
   }
 
@@ -755,12 +796,12 @@ class FlatNamespaceStrategyImplTest {
           .build();
 
   private FlatNamespaceStrategyImpl createRenameStrategy(String markerPattern, int batchThreads) {
-    return new FlatNamespaceStrategyImpl(
-        mockClient,
-        GcsFileSystemOptions.builder()
-            .setMarkerFilePattern(markerPattern)
-            .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(batchThreads).build())
-            .build());
+    // The strategy matches the pattern against the whole relative path, so anchor it as callers
+    // must.
+    Optional<Pattern> markerFilePattern =
+        Optional.ofNullable(markerPattern)
+            .map(pattern -> Pattern.compile("^(.+/)?(?:" + pattern + ")$"));
+    return new FlatNamespaceStrategyImpl(mockClient, batchThreads, markerFilePattern);
   }
 
   private static void assertInterruptedIOException(

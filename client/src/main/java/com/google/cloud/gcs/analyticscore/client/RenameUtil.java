@@ -16,7 +16,10 @@
 
 package com.google.cloud.gcs.analyticscore.client;
 
+import static com.google.cloud.gcs.analyticscore.client.UriUtil.PATH_DELIMITER;
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Strings.isNullOrEmpty;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -27,12 +30,126 @@ import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Shared helpers for moving objects with lost-response retry recovery during rename operations. */
+/**
+ * Shared helpers for rename operations: validating the arguments of a directory rename, resolving
+ * destination paths, and moving objects with lost-response retry recovery.
+ */
 final class RenameUtil {
 
   private static final Logger LOG = LoggerFactory.getLogger(RenameUtil.class);
 
   private RenameUtil() {}
+
+  /** The source and destination of a directory rename, after validation and normalization. */
+  static final class NormalizedDirectoryRename {
+    private final GcsItemId srcDirId;
+    private final GcsItemId dstDirId;
+
+    private NormalizedDirectoryRename(GcsItemId srcDirId, GcsItemId dstDirId) {
+      this.srcDirId = srcDirId;
+      this.dstDirId = dstDirId;
+    }
+
+    /** Returns the source directory ID, without a content generation and ending with a slash. */
+    GcsItemId getSrcDirId() {
+      return srcDirId;
+    }
+
+    /** Returns the destination directory ID, without a content generation, ending with a slash. */
+    GcsItemId getDstDirId() {
+      return dstDirId;
+    }
+  }
+
+  /**
+   * Validates the arguments of {@link NamespaceStrategy#renameDirectory} and returns both IDs as
+   * directory IDs without a content generation. Both namespace strategies call this method, so that
+   * flat and hierarchical namespace buckets reject the same arguments.
+   *
+   * @param srcDirId the directory to rename, with or without a trailing slash
+   * @param dstDirId the new name of the directory, with or without a trailing slash
+   * @throws NullPointerException if either ID is {@code null}
+   * @throws IllegalArgumentException if either ID is not a valid directory ID (see {@link
+   *     UriUtil#validateDirectoryItemId}), if the IDs are in different buckets, if both name the
+   *     same directory, or if the destination is inside the source
+   * @throws IOException if either path has a {@code "."} or {@code ".."} segment
+   */
+  static NormalizedDirectoryRename validateAndNormalizeDirectoryRename(
+      GcsItemId srcDirId, GcsItemId dstDirId) throws IOException {
+    checkNotNull(srcDirId, "srcDirId must not be null");
+    checkNotNull(dstDirId, "dstDirId must not be null");
+    UriUtil.validateDirectoryItemId(srcDirId);
+    UriUtil.validateDirectoryItemId(dstDirId);
+    checkArgument(
+        srcDirId.getBucketName().equals(dstDirId.getBucketName()),
+        "Source and destination directories must be in the same bucket: %s, %s",
+        srcDirId,
+        dstDirId);
+
+    GcsItemId normalizedSrcDir = UriUtil.withoutContentGeneration(srcDirId).toDirectoryId();
+    GcsItemId normalizedDstDir = UriUtil.withoutContentGeneration(dstDirId).toDirectoryId();
+    if (UriUtil.hasDotSegment(normalizedSrcDir.getObjectName().get())) {
+      throw new IOException(
+          String.format(
+              "Refusing to rename '%s' to '%s': source contains '.' or '..' path segment",
+              UriUtil.getStringPath(normalizedSrcDir), UriUtil.getStringPath(normalizedDstDir)));
+    }
+    if (UriUtil.hasDotSegment(normalizedDstDir.getObjectName().get())) {
+      throw new IOException(
+          String.format(
+              "Refusing to rename '%s' to '%s': destination contains '.' or '..' path segment",
+              UriUtil.getStringPath(normalizedSrcDir), UriUtil.getStringPath(normalizedDstDir)));
+    }
+    checkArgument(
+        !normalizedSrcDir.equals(normalizedDstDir),
+        "Source and destination directories must differ: %s",
+        normalizedSrcDir);
+    checkArgument(
+        !UriUtil.isSubdirectory(normalizedSrcDir, normalizedDstDir),
+        "Cannot rename a directory to a subdirectory of itself: %s -> %s",
+        normalizedSrcDir,
+        normalizedDstDir);
+    return new NormalizedDirectoryRename(normalizedSrcDir, normalizedDstDir);
+  }
+
+  /**
+   * Rejects empty, leading-{@code "/"}, consecutive-{@code "//"}, or {@code "."}/{@code ".."}
+   * relative child paths when resolving a child under {@code dstDirId}.
+   */
+  static void validateRelativeChildPath(
+      @Nullable String relativePath, GcsItemId srcId, GcsItemId dstDirId) throws IOException {
+    if (isNullOrEmpty(relativePath)
+        || relativePath.startsWith(PATH_DELIMITER)
+        || relativePath.contains(PATH_DELIMITER + PATH_DELIMITER)
+        || UriUtil.hasDotSegment(relativePath)) {
+      throw new IOException(
+          String.format(
+              "Refusing to rename '%s': invalid relative path '%s' for destination '%s'",
+              UriUtil.getStringPath(srcId), relativePath, UriUtil.getStringPath(dstDirId)));
+    }
+  }
+
+  /**
+   * Resolves a validated relative child path under {@code dstDirId}, appending a trailing {@code
+   * "/"} when {@code isDirectory} is {@code true}.
+   */
+  static GcsItemId resolveChildId(
+      GcsItemId dstDirId, String relativePath, GcsItemId srcId, boolean isDirectory)
+      throws IOException {
+    checkNotNull(dstDirId, "dstDirId should not be null");
+    checkArgument(!dstDirId.isRoot(), "Destination directory must not be root: %s", dstDirId);
+    validateRelativeChildPath(relativePath, srcId, dstDirId);
+    String dstPrefix =
+        dstDirId.isBucket() ? "" : UriUtil.toDirectoryPath(dstDirId.getObjectName().orElse(""));
+    String targetObjectName = dstPrefix + relativePath;
+    if (isDirectory) {
+      targetObjectName = UriUtil.toDirectoryPath(targetObjectName);
+    }
+    return GcsItemId.builder()
+        .setBucketName(dstDirId.getBucketName())
+        .setObjectName(targetObjectName)
+        .build();
+  }
 
   /**
    * Moves {@code srcItemInfo} to {@code dstId} with {@code dstGen=0L} (enabling GCS SDK retries and
@@ -46,16 +163,11 @@ final class RenameUtil {
     checkNotNull(dstId, "dstId should not be null");
 
     GcsItemId srcIdWithoutGen = UriUtil.withoutContentGeneration(srcItemInfo.getItemId());
-    Optional<Long> srcGeneration =
-        srcItemInfo
-            .getContentGeneration()
-            .or(() -> srcItemInfo.getItemId().getContentGeneration())
-            .filter(gen -> gen > 0L);
     GcsItemId.Builder srcIdBuilder =
         GcsItemId.builder()
             .setBucketName(srcIdWithoutGen.getBucketName())
             .setObjectName(srcIdWithoutGen.getObjectName().get());
-    srcGeneration.ifPresent(srcIdBuilder::setContentGeneration);
+    positiveGeneration(srcItemInfo).ifPresent(srcIdBuilder::setContentGeneration);
     GcsItemId srcIdWithGen = srcIdBuilder.build();
 
     GcsItemId dstIdWithoutGen = UriUtil.withoutContentGeneration(dstId);
@@ -74,83 +186,124 @@ final class RenameUtil {
     try {
       gcsClient.moveObject(srcIdWithGen, dstIdWithGen0);
     } catch (FileNotFoundException e) {
-      if (!hasChecksum(srcItemInfo) || Thread.currentThread().isInterrupted()) {
-        throw e;
-      }
-      GcsItemInfo dstInfo = probeForMoveRecovery(gcsClient, dstIdWithoutGen, e);
-      if (checksumsMatch(srcItemInfo, dstInfo)) {
-        LOG.debug(
-            "Recovered from 404 on retried move {} -> {}: destination matches source checksum.",
-            srcIdWithoutGen,
-            dstIdWithoutGen);
-        return;
-      }
-      throw e;
+      recoverFromNotFound(gcsClient, srcItemInfo, srcIdWithoutGen, dstIdWithoutGen, e);
     } catch (IOException e) {
-      if (!isPreconditionFailed(e) || Thread.currentThread().isInterrupted()) {
+      if (!isPreconditionFailed(e)) {
         throw e;
       }
-      // Probe destination and live source even when srcItemInfo lacks checksums (for example CSEK
-      // objects): if dst exists while src is unchanged, the 412 came from dst's ifGenerationMatch=0
-      // precondition and must be reported as FileAlreadyExistsException. Recovery still requires a
-      // verified checksum match when src vanished or changed generation.
-      GcsItemInfo dstInfo = probeForMoveRecovery(gcsClient, dstIdWithoutGen, e);
-      if (Thread.currentThread().isInterrupted()) {
-        throw e;
-      }
-      Optional<GcsItemInfo> liveSrcInfoOpt;
-      try {
-        liveSrcInfoOpt = Optional.of(gcsClient.getGcsItemInfo(srcIdWithoutGen));
-      } catch (FileNotFoundException ignored) {
-        liveSrcInfoOpt = Optional.empty();
-      } catch (IOException probeFailure) {
-        if (probeFailure instanceof InterruptedIOException
-            && Thread.currentThread().isInterrupted()) {
-          probeFailure.addSuppressed(e);
-          throw probeFailure;
-        }
-        e.addSuppressed(probeFailure);
-        throw e;
-      }
+      recoverFromPreconditionFailed(gcsClient, srcItemInfo, srcIdWithoutGen, dstIdWithoutGen, e);
+    }
+  }
 
-      if (liveSrcInfoOpt.isEmpty()) {
-        if (hasChecksum(srcItemInfo) && checksumsMatch(srcItemInfo, dstInfo)) {
-          LOG.debug(
-              "Recovered from 412 on retried move {} -> {}: destination matches source checksum and"
-                  + " source no longer exists.",
-              srcIdWithoutGen,
-              dstIdWithoutGen);
-          return;
-        }
-        throw e;
-      }
+  /**
+   * Returns the positive content generation of {@code itemInfo}, taken from the item or else from
+   * its ID.
+   */
+  private static Optional<Long> positiveGeneration(GcsItemInfo itemInfo) {
+    return itemInfo
+        .getContentGeneration()
+        .or(() -> itemInfo.getItemId().getContentGeneration())
+        .filter(gen -> gen > 0L);
+  }
 
-      GcsItemInfo liveSrcInfo = liveSrcInfoOpt.get();
-      Optional<Long> liveSrcGen =
-          liveSrcInfo
-              .getContentGeneration()
-              .or(() -> liveSrcInfo.getItemId().getContentGeneration())
-              .filter(gen -> gen > 0L);
-      if (srcGeneration.isPresent() && liveSrcGen.equals(srcGeneration)) {
-        throw GcsExceptionUtil.createFileAlreadyExistsException(
-            dstIdWithoutGen, "Move destination already exists", e);
+  /**
+   * Handles a 404 from a move. Returns normally if the destination has the checksum of the source,
+   * which shows that an earlier attempt of a retried move already moved the object; otherwise
+   * rethrows {@code notFound}.
+   */
+  private static void recoverFromNotFound(
+      GcsClient gcsClient,
+      GcsItemInfo srcItemInfo,
+      GcsItemId srcId,
+      GcsItemId dstId,
+      FileNotFoundException notFound)
+      throws IOException {
+    if (!hasChecksum(srcItemInfo) || Thread.currentThread().isInterrupted()) {
+      throw notFound;
+    }
+    GcsItemInfo dstInfo = probeForMoveRecovery(gcsClient, dstId, notFound);
+    if (!checksumsMatch(srcItemInfo, dstInfo)) {
+      throw notFound;
+    }
+    LOG.debug(
+        "Recovered from 404 on retried move {} -> {}: destination matches source checksum.",
+        srcId,
+        dstId);
+  }
+
+  /**
+   * Handles a 412 from a move. Returns normally if the destination has the checksum of the source
+   * and the source is gone or has a new generation, which shows that an earlier attempt of a
+   * retried move already moved the object. Throws {@link java.nio.file.FileAlreadyExistsException}
+   * if the source is unchanged, because the destination then already existed. Otherwise rethrows
+   * {@code preconditionFailed}.
+   */
+  private static void recoverFromPreconditionFailed(
+      GcsClient gcsClient,
+      GcsItemInfo srcItemInfo,
+      GcsItemId srcId,
+      GcsItemId dstId,
+      IOException preconditionFailed)
+      throws IOException {
+    if (Thread.currentThread().isInterrupted()) {
+      throw preconditionFailed;
+    }
+    // Probe destination and live source even when srcItemInfo lacks checksums (for example CSEK
+    // objects): if dst exists while src is unchanged, the 412 came from dst's ifGenerationMatch=0
+    // precondition and must be reported as FileAlreadyExistsException. Recovery still requires a
+    // verified checksum match when src vanished or changed generation.
+    GcsItemInfo dstInfo = probeForMoveRecovery(gcsClient, dstId, preconditionFailed);
+    if (Thread.currentThread().isInterrupted()) {
+      throw preconditionFailed;
+    }
+    Optional<GcsItemInfo> liveSrcInfoOpt;
+    try {
+      liveSrcInfoOpt = Optional.of(gcsClient.getGcsItemInfo(srcId));
+    } catch (FileNotFoundException ignored) {
+      liveSrcInfoOpt = Optional.empty();
+    } catch (IOException probeFailure) {
+      if (probeFailure instanceof InterruptedIOException
+          && Thread.currentThread().isInterrupted()) {
+        probeFailure.addSuppressed(preconditionFailed);
+        throw probeFailure;
       }
-      if (srcGeneration.isPresent()
-          && liveSrcGen.isPresent()
-          && !srcGeneration.get().equals(liveSrcGen.get())
-          && hasChecksum(srcItemInfo)
-          && checksumsMatch(srcItemInfo, dstInfo)) {
+      preconditionFailed.addSuppressed(probeFailure);
+      throw preconditionFailed;
+    }
+
+    if (liveSrcInfoOpt.isEmpty()) {
+      if (hasChecksum(srcItemInfo) && checksumsMatch(srcItemInfo, dstInfo)) {
         LOG.debug(
-            "Recovered from 412 on retried move {} -> {}: destination matches source checksum"
-                + " and source generation changed ({} -> {}).",
-            srcIdWithoutGen,
-            dstIdWithoutGen,
-            srcGeneration.get(),
-            liveSrcGen.get());
+            "Recovered from 412 on retried move {} -> {}: destination matches source checksum and"
+                + " source no longer exists.",
+            srcId,
+            dstId);
         return;
       }
-      throw e;
+      throw preconditionFailed;
     }
+
+    Optional<Long> srcGeneration = positiveGeneration(srcItemInfo);
+    Optional<Long> liveSrcGen = positiveGeneration(liveSrcInfoOpt.get());
+    if (srcGeneration.isPresent() && liveSrcGen.equals(srcGeneration)) {
+      throw GcsExceptionUtil.createFileAlreadyExistsException(
+          dstId, "Move destination already exists", preconditionFailed);
+    }
+    if (srcGeneration.isPresent()
+        && liveSrcGen.isPresent()
+        && !srcGeneration.get().equals(liveSrcGen.get())
+        && hasChecksum(srcItemInfo)
+        && checksumsMatch(srcItemInfo, dstInfo)) {
+      LOG.debug(
+          "Recovered from 412 on retried move {} -> {}: destination matches source checksum"
+              + " and source generation changed ({} -> {}).",
+          srcId,
+          dstId,
+          srcGeneration.get(),
+          liveSrcGen.get());
+      return;
+    }
+    throw preconditionFailed;
   }
 
   private static GcsItemInfo probeForMoveRecovery(

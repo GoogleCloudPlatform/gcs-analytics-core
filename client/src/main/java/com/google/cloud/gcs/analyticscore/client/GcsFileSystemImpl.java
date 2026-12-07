@@ -49,6 +49,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -155,7 +156,11 @@ public class GcsFileSystemImpl implements GcsFileSystem {
                     telemetry,
                     cacheManager.getBucketPropertiesCache(),
                     fileSystemOptions.getGcsAuthOptions()));
-    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient);
+    this.flatStrategy =
+        new FlatNamespaceStrategyImpl(
+            this.gcsClient,
+            fileSystemOptions.getGcsClientOptions().getBatchThreads(),
+            /* markerFilePattern= */ Optional.empty());
     this.hnsStrategy = new HierarchicalNamespaceStrategyImpl(this.gcsClient);
   }
 
@@ -188,7 +193,11 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     this.statusExecutorServiceSupplier = initializeStatusExecutionServiceSupplier();
     this.telemetry = telemetry;
     this.cacheManager = cacheManager;
-    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient);
+    this.flatStrategy =
+        new FlatNamespaceStrategyImpl(
+            this.gcsClient,
+            fileSystemOptions.getGcsClientOptions().getBatchThreads(),
+            /* markerFilePattern= */ Optional.empty());
     this.hnsStrategy = new HierarchicalNamespaceStrategyImpl(this.gcsClient);
   }
 

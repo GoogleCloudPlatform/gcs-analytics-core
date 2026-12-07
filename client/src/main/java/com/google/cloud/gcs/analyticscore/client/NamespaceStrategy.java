@@ -129,18 +129,24 @@ interface NamespaceStrategy {
       throws IOException;
 
   /**
-   * Returns whether deleting or renaming an object or directory should repair an implicit source
-   * parent directory with a 0-byte marker.
-   */
-  boolean shouldRepairImplicitParentDirectory();
-
-  /**
-   * Renames an existing directory (and all of its contents) to a non-existent destination directory
-   * within the same bucket.
+   * Renames an existing directory (and all of its contents) to a destination directory within the
+   * same bucket.
    *
-   * @param srcDirId the existing source directory identifier
-   * @param dstDirId the target destination directory identifier
-   * @throws IOException if the directory cannot be renamed
+   * <p>This method does not check whether the destination exists: callers must verify that no
+   * directory exists at {@code dstDirId} before calling it. On flat-namespace buckets, if the
+   * destination exists only implicitly (objects under the prefix but no placeholder object), each
+   * object is moved with a precondition that its destination object does not exist, so only
+   * clashing object names fail and the two directories end up partly merged.
+   *
+   * @param srcDirId the existing source directory identifier (with or without a trailing {@code
+   *     "/"})
+   * @param dstDirId the target destination directory identifier (with or without a trailing {@code
+   *     "/"})
+   * @throws IllegalArgumentException if either identifier is not a valid directory identifier, if
+   *     they are in different buckets, if both name the same directory, or if the destination is
+   *     inside the source
+   * @throws IOException if either path has a {@code "."} or {@code ".."} segment, or if the
+   *     directory cannot be renamed
    */
   void renameDirectory(GcsItemId srcDirId, GcsItemId dstDirId) throws IOException;
 }

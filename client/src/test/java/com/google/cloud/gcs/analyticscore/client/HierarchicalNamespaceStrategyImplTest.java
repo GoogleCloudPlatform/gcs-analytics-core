@@ -298,11 +298,6 @@ class HierarchicalNamespaceStrategyImplTest {
   }
 
   @Test
-  void shouldRepairImplicitParentDirectory_returnsFalse() {
-    assertThat(strategy.shouldRepairImplicitParentDirectory()).isFalse();
-  }
-
-  @Test
   void renameDirectory_validAndSpacePaddedFolderIds_delegatesNormalizedToRenameFolder()
       throws IOException {
     strategy.renameDirectory(itemIdWithGen("a/src", 5L), createGcsItemId("a/dst"));
@@ -339,6 +334,32 @@ class HierarchicalNamespaceStrategyImplTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> strategy.renameDirectory(createGcsItemId("clean/"), createGcsItemId(invalidDst)));
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"/", "/src/", "a//", "a//b/"})
+  void renameDirectory_malformedSourceSlashes_throwsIllegalArgumentException(String invalidSrc) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId(invalidSrc), createGcsItemId("clean/")));
+    verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  void renameDirectory_sameDirectory_throwsIllegalArgumentException() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId("src"), itemIdWithGen("src/", 5L)));
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"src/sub/", "src/a/b"})
+  void renameDirectory_destinationInsideSource_throwsIllegalArgumentException(String nestedDst) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId("src/"), createGcsItemId(nestedDst)));
     verifyNoInteractions(mockClient);
   }
 
