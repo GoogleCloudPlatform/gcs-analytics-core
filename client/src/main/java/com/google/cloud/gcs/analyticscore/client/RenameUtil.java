@@ -209,15 +209,13 @@ final class RenameUtil {
   }
 
   /**
-   * Returns the positive content generation of {@code itemInfo}, taken from the item or else from
-   * its ID. A generation that is not positive counts as absent on either side, so that it never
-   * hides a positive generation on the other side.
+   * Returns the positive content generation of {@code itemInfo}, taken from its ID or else from the
+   * item, as {@link DeleteUtil#itemIdWithPositiveGeneration} does. A generation that is not
+   * positive counts as absent on either side, so that it never hides a positive generation on the
+   * other side.
    */
   private static Optional<Long> positiveGeneration(GcsItemInfo itemInfo) {
-    return itemInfo
-        .getContentGeneration()
-        .filter(gen -> gen > 0L)
-        .or(() -> itemInfo.getItemId().getContentGeneration().filter(gen -> gen > 0L));
+    return DeleteUtil.itemIdWithPositiveGeneration(itemInfo).getContentGeneration();
   }
 
   /**
