@@ -69,6 +69,7 @@ import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -3658,6 +3659,47 @@ class GcsFileSystemImplTest {
       }
     }
     assertThat(stillInterrupted).isTrue();
+  }
+
+  @Test
+  void delete_flatParentRepair_interruptedAfterProbeFinished_skipsRepairAndStaysInterrupted()
+      throws IOException {
+    GcsItemId fileLookup = deleteItemId(TEST_BUCKET, "a/file.txt");
+    GcsItemId fileResolved = deleteItemIdWithGen(TEST_BUCKET, "a/file.txt", 7L);
+    GcsItemId parentDir = deleteItemId(TEST_BUCKET, "a/");
+    when(mockClient.getGcsItemInfo(fileLookup)).thenReturn(deleteObjectInfo(fileResolved));
+    when(mockClient.getGcsItemInfo(parentDir))
+        .thenThrow(GcsExceptionUtil.createFileNotFoundException(parentDir));
+    ExecutorService statusExecutor = Executors.newSingleThreadExecutor();
+    doAnswer(
+            inv -> {
+              // The single status thread runs tasks in order, so the parent probe has finished
+              // once this later task has.
+              statusExecutor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+              Thread.currentThread().interrupt();
+              return null;
+            })
+        .when(mockClient)
+        .deleteObject(fileResolved);
+
+    boolean stillInterrupted;
+    try (GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(mockClient, syncDeleteOptions().build()) {
+          @Override
+          Supplier<ExecutorService> initializeStatusExecutionServiceSupplier() {
+            return () -> statusExecutor;
+          }
+        }) {
+      try {
+        fs.delete(fileLookup, false);
+      } finally {
+        stillInterrupted = Thread.interrupted();
+      }
+    }
+
+    assertThat(stillInterrupted).isTrue();
+    verify(mockClient).getGcsItemInfo(parentDir);
+    verify(mockClient, never()).createEmptyObject(any());
   }
 
   @Test

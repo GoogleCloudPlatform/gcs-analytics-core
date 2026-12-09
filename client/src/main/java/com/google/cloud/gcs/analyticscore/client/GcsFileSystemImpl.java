@@ -550,40 +550,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     GcsItemId resolvedId = itemInfo.getItemId();
     NamespaceStrategy strategy = resolveStrategy(resolvedId.getBucketName());
 
-    GcsItemId parentToRepair = null;
-    Future<Optional<GcsItemInfo>> parentProbeFuture = null;
-    if (!resolvedId.isBucket() && strategy.shouldAutoRepairImplicitDirectories()) {
-      Optional<GcsItemId> parentOpt = UriUtil.getParentId(resolvedId);
-      if (parentOpt.isPresent() && parentOpt.get().isGcsObject()) {
-        String parentName = parentOpt.get().getObjectName().orElse("");
-        if (!parentName.startsWith(PATH_DELIMITER)
-            && !parentName.contains(PATH_DELIMITER + PATH_DELIMITER)
-            && !UriUtil.hasDotSegment(parentName)) {
-          parentToRepair = parentOpt.get();
-          GcsItemId parentId = parentToRepair;
-          try {
-            parentProbeFuture =
-                statusExecutorServiceSupplier
-                    .get()
-                    .submit(
-                        () ->
-                            lookupDirectoryInfoOptional(
-                                strategy, parentId, /* inferImplicitDirectories= */ false));
-          } catch (RejectedExecutionException e) {
-            LOG.warn(
-                "Skipping implicit parent directory repair in bucket {} because executor is shut"
-                    + " down",
-                parentId.getBucketName());
-            LOG.debug(
-                "Skipped implicit parent directory repair for {}",
-                UriUtil.getStringPath(parentId),
-                e);
-          }
-        }
-      }
-    }
-
-    boolean deleted = false;
+    Optional<ImplicitParentProbe> parentProbe = startImplicitParentProbe(strategy, resolvedId);
     try {
       if (itemInfo.getItemType() == GcsItemInfo.ItemType.BUCKET) {
         strategy.deleteBucketContents(resolvedId, recursive);
@@ -601,20 +568,60 @@ public class GcsFileSystemImpl implements GcsFileSystem {
       } else {
         strategy.deleteDirectory(itemInfo, recursive);
       }
-      deleted = true;
-    } finally {
-      if (!deleted && parentProbeFuture != null) {
-        parentProbeFuture.cancel(true);
-      }
+    } catch (Throwable t) {
+      // Also for an Error: the parent is not repaired, so the probe must not keep running.
+      parentProbe.ifPresent(probe -> probe.placeholderLookup.cancel(true));
+      throw t;
     }
-
-    if (parentProbeFuture != null) {
-      repairImplicitDirectory(parentToRepair, parentProbeFuture);
-    }
+    parentProbe.ifPresent(this::repairImplicitDirectory);
   }
 
   @Override
   public void rename(GcsItemId src, GcsItemId dst) throws IOException {
+    validateRenameArguments(src, dst);
+
+    GcsItemId srcLookupId = UriUtil.withoutContentGeneration(src);
+    GcsItemId dstLookupId = UriUtil.withoutContentGeneration(dst);
+    if (Thread.currentThread().isInterrupted()) {
+      throw new InterruptedIOException(
+          "Interrupted before renaming " + UriUtil.getStringPath(srcLookupId));
+    }
+
+    NamespaceStrategy strategy = resolveStrategy(srcLookupId.getBucketName());
+    RenameMetadata metadata = lookupRenameTargets(strategy, srcLookupId, dstLookupId);
+
+    GcsItemId srcId = UriUtil.withoutContentGeneration(metadata.srcInfo.getItemInfo().getItemId());
+    boolean srcIsDir = isDirectory(metadata.srcInfo.getItemInfo());
+    GcsItemId resolvedDst = resolveRenameDestination(srcId, srcIsDir, metadata);
+
+    if (srcId.equals(resolvedDst)) {
+      return;
+    }
+    if (metadata.dstExists) {
+      checkResolvedDestinationDoesNotExist(strategy, resolvedDst);
+    }
+
+    Optional<ImplicitParentProbe> srcParentProbe = startImplicitParentProbe(strategy, srcId);
+    try {
+      if (srcIsDir) {
+        strategy.renameDirectory(srcId, resolvedDst);
+      } else {
+        RenameUtil.moveObjectWithRetryRecovery(
+            gcsClient, metadata.srcInfo.getItemInfo(), resolvedDst);
+      }
+    } catch (Throwable t) {
+      // Also for an Error: the parent is not repaired, so the probe must not keep running.
+      srcParentProbe.ifPresent(probe -> probe.placeholderLookup.cancel(true));
+      throw t;
+    }
+    srcParentProbe.ifPresent(this::repairImplicitDirectory);
+  }
+
+  /**
+   * Checks the arguments of {@link #rename(GcsItemId, GcsItemId)} that can be checked without a
+   * request.
+   */
+  private static void validateRenameArguments(GcsItemId src, GcsItemId dst) throws IOException {
     checkNotNull(src, "src should not be null");
     checkNotNull(dst, "dst should not be null");
     checkArgument(!src.isRoot(), "Root path cannot be renamed.");
@@ -650,79 +657,6 @@ public class GcsFileSystemImpl implements GcsFileSystem {
           String.format(
               "Cross-bucket rename is not supported: '%s' to '%s'",
               UriUtil.getStringPath(src), UriUtil.getStringPath(dst)));
-    }
-
-    GcsItemId srcLookupId = UriUtil.withoutContentGeneration(src);
-    GcsItemId dstLookupId = UriUtil.withoutContentGeneration(dst);
-    if (Thread.currentThread().isInterrupted()) {
-      throw new InterruptedIOException(
-          "Interrupted before renaming " + UriUtil.getStringPath(srcLookupId));
-    }
-
-    NamespaceStrategy strategy = resolveStrategy(srcLookupId.getBucketName());
-    RenameMetadata metadata = lookupRenameTargets(strategy, srcLookupId, dstLookupId);
-
-    GcsItemId srcId = UriUtil.withoutContentGeneration(metadata.srcInfo.getItemInfo().getItemId());
-    boolean srcIsDir = isDirectory(metadata.srcInfo.getItemInfo());
-    GcsItemId resolvedDst = resolveRenameDestination(srcId, srcIsDir, metadata);
-
-    if (srcId.equals(resolvedDst)) {
-      return;
-    }
-    if (metadata.dstExists) {
-      checkResolvedDestinationDoesNotExist(strategy, resolvedDst);
-    }
-
-    GcsItemId srcParentToRepair = null;
-    Future<Optional<GcsItemInfo>> srcParentProbeFuture = null;
-    if (strategy.shouldAutoRepairImplicitDirectories()) {
-      Optional<GcsItemId> srcParentOpt = UriUtil.getParentId(srcId);
-      if (srcParentOpt.isPresent() && srcParentOpt.get().isGcsObject()) {
-        GcsItemId parentId = srcParentOpt.get();
-        String parentName = parentId.getObjectName().orElse("");
-        if (!parentName.startsWith(PATH_DELIMITER)
-            && !parentName.contains(PATH_DELIMITER + PATH_DELIMITER)
-            && !UriUtil.hasDotSegment(parentName)) {
-          srcParentToRepair = parentId;
-          try {
-            srcParentProbeFuture =
-                statusExecutorServiceSupplier
-                    .get()
-                    .submit(
-                        () ->
-                            lookupDirectoryInfoOptional(
-                                strategy, parentId, /* inferImplicitDirectories= */ false));
-          } catch (RejectedExecutionException e) {
-            LOG.warn(
-                "Skipping implicit parent directory repair in bucket {} because executor is shut"
-                    + " down",
-                parentId.getBucketName());
-            LOG.debug(
-                "Skipped implicit parent directory repair for {}",
-                UriUtil.getStringPath(parentId),
-                e);
-          }
-        }
-      }
-    }
-
-    boolean renamed = false;
-    try {
-      if (srcIsDir) {
-        strategy.renameDirectory(srcId, resolvedDst);
-      } else {
-        RenameUtil.moveObjectWithRetryRecovery(
-            gcsClient, metadata.srcInfo.getItemInfo(), resolvedDst);
-      }
-      renamed = true;
-    } finally {
-      if (!renamed && srcParentProbeFuture != null) {
-        srcParentProbeFuture.cancel(true);
-      }
-    }
-
-    if (srcParentProbeFuture != null) {
-      repairImplicitDirectory(srcParentToRepair, srcParentProbeFuture);
     }
   }
 
@@ -984,21 +918,75 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     }
   }
 
-  private void repairImplicitDirectory(
-      GcsItemId parentId, Future<Optional<GcsItemInfo>> parentProbeFuture) {
+  /**
+   * Starts looking up the placeholder object of the parent directory of {@code itemId}, so that
+   * {@link #repairImplicitDirectory} can create a missing placeholder once {@code itemId} has been
+   * deleted or renamed.
+   *
+   * @return the started probe, or empty if the parent must not be repaired: the strategy does not
+   *     repair implicit directories, {@code itemId} is a bucket or at the top level of its bucket,
+   *     the name of the parent is malformed, or the status executor is shut down
+   */
+  private Optional<ImplicitParentProbe> startImplicitParentProbe(
+      NamespaceStrategy strategy, GcsItemId itemId) {
+    if (itemId.isBucket() || !strategy.shouldAutoRepairImplicitDirectories()) {
+      return Optional.empty();
+    }
+    Optional<GcsItemId> parentOpt = UriUtil.getParentId(itemId);
+    if (parentOpt.isEmpty() || !parentOpt.get().isGcsObject()) {
+      return Optional.empty();
+    }
+    GcsItemId parentId = parentOpt.get();
+    String parentName = parentId.getObjectName().orElse("");
+    if (parentName.startsWith(PATH_DELIMITER)
+        || parentName.contains(PATH_DELIMITER + PATH_DELIMITER)
+        || UriUtil.hasDotSegment(parentName)) {
+      return Optional.empty();
+    }
     try {
-      Optional<GcsItemInfo> existingParent = getFromFuture(parentProbeFuture);
-      if (existingParent.isEmpty()) {
-        gcsClient.createEmptyObject(parentId);
+      Future<Optional<GcsItemInfo>> placeholderLookup =
+          statusExecutorServiceSupplier
+              .get()
+              .submit(
+                  () ->
+                      lookupDirectoryInfoOptional(
+                          strategy, parentId, /* inferImplicitDirectories= */ false));
+      return Optional.of(new ImplicitParentProbe(parentId, placeholderLookup));
+    } catch (RejectedExecutionException e) {
+      LOG.warn(
+          "Skipping implicit parent directory repair in bucket {} because executor is shut down",
+          parentId.getBucketName());
+      LOG.debug(
+          "Skipped implicit parent directory repair for {}", UriUtil.getStringPath(parentId), e);
+      return Optional.empty();
+    }
+  }
+
+  /**
+   * Creates the placeholder object of the parent directory of a deleted or renamed item if the
+   * probe found none. Best effort: a failure is logged and not thrown, and nothing is created on an
+   * interrupted thread, whose interrupt status stays set.
+   */
+  private void repairImplicitDirectory(ImplicitParentProbe probe) {
+    GcsItemId parentId = probe.parentId;
+    try {
+      if (getFromFuture(probe.placeholderLookup).isPresent()) {
+        return;
       }
+      if (Thread.currentThread().isInterrupted()) {
+        throw new InterruptedIOException(
+            "Interrupted before creating directory placeholder " + UriUtil.getStringPath(parentId));
+      }
+      gcsClient.createEmptyObject(parentId);
     } catch (IOException | RuntimeException e) {
       // Log only the bucket at WARN (paths may be sensitive); getFromFuture already restores the
       // interrupt flag on InterruptedException, so never re-set it on SocketTimeoutException.
-      String action = Thread.currentThread().isInterrupted() ? "Interrupted while" : "Failed to";
-      LOG.warn(
-          "{} repairing implicit parent directory in bucket {}", action, parentId.getBucketName());
-      LOG.debug(
-          "{} repairing implicit parent directory {}", action, UriUtil.getStringPath(parentId), e);
+      String action =
+          Thread.currentThread().isInterrupted()
+              ? "Interrupted while repairing"
+              : "Failed to repair";
+      LOG.warn("{} implicit parent directory in bucket {}", action, parentId.getBucketName());
+      LOG.debug("{} implicit parent directory {}", action, UriUtil.getStringPath(parentId), e);
     }
   }
 
@@ -1054,6 +1042,18 @@ public class GcsFileSystemImpl implements GcsFileSystem {
       this.dstConflictingFileId = dstConflictingFileId;
       this.dstParentOpt = dstParentOpt;
       this.dstParentExists = dstParentExists;
+    }
+  }
+
+  /** A parent directory that may lack its placeholder object, and the lookup that tells. */
+  private static final class ImplicitParentProbe {
+    private final GcsItemId parentId;
+    private final Future<Optional<GcsItemInfo>> placeholderLookup;
+
+    private ImplicitParentProbe(
+        GcsItemId parentId, Future<Optional<GcsItemInfo>> placeholderLookup) {
+      this.parentId = parentId;
+      this.placeholderLookup = placeholderLookup;
     }
   }
 

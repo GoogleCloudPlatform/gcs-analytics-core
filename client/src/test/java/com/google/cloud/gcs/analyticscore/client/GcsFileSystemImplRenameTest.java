@@ -880,6 +880,36 @@ class GcsFileSystemImplRenameTest {
     verify(mockClient, never()).createEmptyObject(any());
   }
 
+  @Test
+  void rename_interruptedAfterParentProbeFinished_skipsRepairAndStaysInterrupted()
+      throws IOException {
+    stubRenameDefaults();
+    stubRenameFile("parent/src.txt", 10L);
+    ExecutorService statusExecutor = Executors.newSingleThreadExecutor();
+    doAnswer(
+            inv -> {
+              // The single status thread runs tasks in order, so the parent probe has finished
+              // once this later task has.
+              statusExecutor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+              Thread.currentThread().interrupt();
+              return null;
+            })
+        .when(mockClient)
+        .moveObject(any(), any());
+    boolean stillInterrupted;
+
+    try (GcsFileSystemImpl fs = newRenameFsWithStatusExecutor(statusExecutor)) {
+      fs.rename(renameItemId("parent/src.txt"), renameItemId("dst.txt"));
+    } finally {
+      // Read and clear the flag so that it does not leak into other tests.
+      stillInterrupted = Thread.interrupted();
+    }
+
+    assertThat(stillInterrupted).isTrue();
+    verify(mockClient).getGcsItemInfo(renameItemId("parent/"));
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
   @ParameterizedTest
   @ValueSource(
       strings = {"/file.txt", "/a/file.txt", "a//file.txt", "staging/../file.txt", "a/./file.txt"})
