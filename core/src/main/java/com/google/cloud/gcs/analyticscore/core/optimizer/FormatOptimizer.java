@@ -52,6 +52,16 @@ public interface FormatOptimizer {
   int read(long position, ByteBuffer dst, VectoredSeekableByteChannel delegate) throws IOException;
 
   /**
+   * Observes a read of {@code bytesRead} bytes at {@code position} that another optimizer or the
+   * delegate channel served. Invoked only when {@code bytesRead} is positive, after the channel
+   * position has moved past the bytes read.
+   *
+   * <p>The read has already completed, so an implementation must not move the position of {@code
+   * delegate}. An exception thrown from here is logged and does not fail the read.
+   */
+  default void afterRead(long position, int bytesRead, VectoredSeekableByteChannel delegate) {}
+
+  /**
    * Intercepts vectored read operations.
    *
    * @param ranges The list of ranges requested.
@@ -61,6 +71,18 @@ public interface FormatOptimizer {
   default List<GcsObjectRange> readVectored(
       List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate) throws IOException {
     return ranges;
+  }
+
+  /**
+   * Intercepts vectored read operations with access to the delegate channel. Defaults to {@link
+   * #readVectored(List, IntFunction)}.
+   */
+  default List<GcsObjectRange> readVectored(
+      List<GcsObjectRange> ranges,
+      IntFunction<ByteBuffer> allocate,
+      VectoredSeekableByteChannel delegate)
+      throws IOException {
+    return readVectored(ranges, allocate);
   }
 
   /** Invoked when the channel is closed. */

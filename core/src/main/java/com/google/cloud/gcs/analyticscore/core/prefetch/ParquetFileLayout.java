@@ -46,13 +46,20 @@ abstract class ParquetFileLayout {
   abstract ImmutableList<ParquetRowGroup> getRowGroups();
 
   /**
+   * Returns the offset of the first byte of the footer. Bytes between the last row group and the
+   * footer hold other structures, such as page indexes and bloom filters.
+   */
+  abstract long getFooterStartOffset();
+
+  /**
    * Creates a layout from the row groups described by the file footer.
    *
    * @throws IllegalArgumentException if the index of a row group differs from its position in
-   *     {@code rowGroups}, or a row group starts before the previous one ends
+   *     {@code rowGroups}, a row group starts before the previous one ends, or the last row group
+   *     ends after the footer starts
    */
   static ParquetFileLayout create(
-      long schemaFingerprint, ImmutableList<ParquetRowGroup> rowGroups) {
+      long schemaFingerprint, ImmutableList<ParquetRowGroup> rowGroups, long footerStartOffset) {
     long endOffset = 0;
     for (int position = 0; position < rowGroups.size(); position++) {
       ParquetRowGroup rowGroup = rowGroups.get(position);
@@ -68,7 +75,12 @@ abstract class ParquetFileLayout {
           endOffset);
       endOffset = rowGroup.getEndOffset();
     }
-    return new AutoValue_ParquetFileLayout(schemaFingerprint, rowGroups);
+    checkArgument(
+        endOffset <= footerStartOffset,
+        "Row groups end at %s, after the footer starts at %s",
+        endOffset,
+        footerStartOffset);
+    return new AutoValue_ParquetFileLayout(schemaFingerprint, rowGroups, footerStartOffset);
   }
 
   /** Returns the row group at the given index, if it exists. */
@@ -90,5 +102,19 @@ abstract class ParquetFileLayout {
       }
     }
     return Optional.empty();
+  }
+
+  /** Returns the row groups that share a byte with {@code [startOffset, endOffset)}. */
+  final ImmutableList<ParquetRowGroup> findRowGroupsInRange(long startOffset, long endOffset) {
+    ImmutableList.Builder<ParquetRowGroup> overlappedRowGroups = ImmutableList.builder();
+    for (ParquetRowGroup rowGroup : getRowGroups()) {
+      if (rowGroup.getStartOffset() >= endOffset) {
+        break; // Row groups are in byte order, so no later row group overlaps the range.
+      }
+      if (startOffset < endOffset && rowGroup.getEndOffset() > startOffset) {
+        overlappedRowGroups.add(rowGroup);
+      }
+    }
+    return overlappedRowGroups.build();
   }
 }
