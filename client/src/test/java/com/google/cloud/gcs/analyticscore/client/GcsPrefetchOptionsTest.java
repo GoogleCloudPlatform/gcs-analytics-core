@@ -111,4 +111,10 @@ class GcsPrefetchOptionsTest {
     assertThrows(
         NumberFormatException.class, () -> GcsPrefetchOptions.createFromOptions(map, "gcs."));
   }
+
+  @Test
+  void signatures_doNotExposeGuavaTypes() {
+    ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(
+        GcsPrefetchOptions.class, GcsPrefetchOptions.Builder.class);
+  }
 }
