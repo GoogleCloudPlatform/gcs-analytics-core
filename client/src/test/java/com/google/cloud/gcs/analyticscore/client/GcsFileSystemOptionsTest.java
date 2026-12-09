@@ -94,6 +94,48 @@ class GcsFileSystemOptionsTest {
     assertThat(cacheOptions.getFooterCacheMaxSizeBytes()).isEqualTo(100 * MB);
     assertThat(cacheOptions.isSmallObjectCacheEnabled()).isFalse();
     assertThat(cacheOptions.getSmallObjectCacheMaxSizeBytes()).isEqualTo(200 * MB);
+    assertThat(options.getGcsPrefetchOptions()).isEqualTo(GcsPrefetchOptions.builder().build());
+  }
+
+  @Test
+  void createFromOptions_prefetchProperties_createsCorrectOptions() {
+    ImmutableMap<String, String> properties =
+        ImmutableMap.of(
+            "fs.gs.analytics-core.prefetch.enabled",
+            "true",
+            "fs.gs.analytics-core.prefetch.buffer.cache.max-size-bytes",
+            String.valueOf(64 * MB),
+            "fs.gs.analytics-core.prefetch.buffer.cache.ttl-seconds",
+            "30");
+
+    GcsFileSystemOptions options = GcsFileSystemOptions.createFromOptions(properties, "fs.gs.");
+
+    assertThat(options.getGcsPrefetchOptions())
+        .isEqualTo(
+            GcsPrefetchOptions.builder()
+                .setEnabled(true)
+                .setBufferCacheMaxSizeBytes(64 * MB)
+                .setBufferCacheTtlSeconds(30)
+                .build());
+  }
+
+  @Test
+  void build_prefetchEnabledWithZeroFooterCacheSize_throwsIllegalArgumentException() {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder()
+            .setGcsCacheOptions(
+                GcsCacheOptions.builder()
+                    .setFooterCacheEnabled(false)
+                    .setFooterCacheMaxSizeBytes(0)
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build());
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerCacheMaxSizeBytes must be positive when prefetch is enabled");
   }
 
   @Test
