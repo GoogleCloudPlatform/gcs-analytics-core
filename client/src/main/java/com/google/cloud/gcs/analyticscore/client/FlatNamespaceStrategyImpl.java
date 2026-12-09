@@ -71,7 +71,7 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
    */
   FlatNamespaceStrategyImpl(GcsClient gcsClient, GcsFileSystemOptions fileSystemOptions) {
     this.gcsClient = checkNotNull(gcsClient, "gcsClient must not be null");
-    this.fileSystemOptions = checkNotNull(fileSystemOptions, "fileSystemOptions must not be null");
+    this.fileSystemOptions = fileSystemOptions;
     this.markerFilePattern = fileSystemOptions.getMarkerFilePattern();
   }
 

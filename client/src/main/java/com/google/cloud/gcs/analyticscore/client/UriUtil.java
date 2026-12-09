@@ -296,7 +296,6 @@ final class UriUtil {
    * bucket name for a bucket, or the final path segment for an object or directory.
    */
   static Optional<String> getLeafName(GcsItemId itemId) {
-    checkNotNull(itemId, "itemId should not be null");
     if (itemId.isRoot()) {
       return Optional.empty();
     }

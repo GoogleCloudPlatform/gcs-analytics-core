@@ -578,6 +578,8 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @Override
   public void rename(GcsItemId src, GcsItemId dst) throws IOException {
+    checkNotNull(src, "src should not be null");
+    checkNotNull(dst, "dst should not be null");
     validateRenameArguments(src, dst);
 
     GcsItemId srcLookupId = UriUtil.withoutContentGeneration(src);
@@ -622,8 +624,6 @@ public class GcsFileSystemImpl implements GcsFileSystem {
    * request.
    */
   private static void validateRenameArguments(GcsItemId src, GcsItemId dst) throws IOException {
-    checkNotNull(src, "src should not be null");
-    checkNotNull(dst, "dst should not be null");
     checkArgument(!src.isRoot(), "Root path cannot be renamed.");
     checkArgument(
         src.isBucket() || src.isGcsObject(),

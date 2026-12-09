@@ -21,7 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.common.collect.ImmutableMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import org.junit.jupiter.api.Test;
@@ -398,6 +400,9 @@ class GcsFileSystemOptionsTest {
 
     assertThat(fromMap).isEqualTo(fromBuilder);
     assertThat(fromMap.hashCode()).isEqualTo(fromBuilder.hashCode());
+    Set<GcsFileSystemOptions> set = new HashSet<>();
+    set.add(fromMap);
+    assertThat(set).contains(fromBuilder);
   }
 
   @Test
