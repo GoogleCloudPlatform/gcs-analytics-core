@@ -861,6 +861,55 @@ class GcsFileSystemImplRenameTest {
     verify(mockClient, never()).createEmptyObject(any());
   }
 
+  @ParameterizedTest
+  @MethodSource("moveFailures")
+  void rename_moveThrows_cancelsParentProbe(Throwable moveFailure) throws Exception {
+    stubRenameDefaults();
+    GcsItemId parent = renameItemId("parent/");
+    stubRenameFile("parent/src.txt", 10L);
+    CountDownLatch probeStarted = new CountDownLatch(1);
+    CountDownLatch probeInterrupted = new CountDownLatch(1);
+    CountDownLatch releaseProbe = new CountDownLatch(1);
+    doAnswer(
+            inv -> {
+              probeStarted.countDown();
+              try {
+                releaseProbe.await(5, TimeUnit.SECONDS);
+              } catch (InterruptedException e) {
+                probeInterrupted.countDown();
+                Thread.currentThread().interrupt();
+              }
+              throw GcsExceptionUtil.createFileNotFoundException(parent);
+            })
+        .when(mockClient)
+        .getGcsItemInfo(parent);
+    doAnswer(
+            inv -> {
+              assertThat(probeStarted.await(5, TimeUnit.SECONDS)).isTrue();
+              throw moveFailure;
+            })
+        .when(mockClient)
+        .moveObject(any(), any());
+
+    try (GcsFileSystemImpl fs =
+        newRenameFs(renameOptions().setMetadataLookupParallelEnabled(true).build())) {
+      Throwable thrown =
+          assertThrows(
+              moveFailure.getClass(),
+              () -> fs.rename(renameItemId("parent/src.txt"), renameItemId("dst.txt")));
+      assertThat(thrown).isSameInstanceAs(moveFailure);
+      // Assert before fs.close() shuts down the status executor.
+      assertThat(probeInterrupted.await(5, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      releaseProbe.countDown();
+    }
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  private static Stream<Throwable> moveFailures() {
+    return Stream.of(new IOException("move failed"), new AssertionError("fatal move"));
+  }
+
   @Test
   void rename_interruptedWhileWaitingForParentProbe_succeedsAndStaysInterrupted() throws Exception {
     stubRenameDefaults();
@@ -889,11 +938,13 @@ class GcsFileSystemImplRenameTest {
 
     try (GcsFileSystemImpl fs =
         newRenameFs(renameOptions().setMetadataLookupParallelEnabled(true).build())) {
-      fs.rename(renameItemId("parent/src.txt"), renameItemId("dst.txt"));
-    } finally {
-      releaseProbe.countDown();
-      // Read and clear the flag so that it does not leak into other tests.
-      stillInterrupted = Thread.interrupted();
+      try {
+        fs.rename(renameItemId("parent/src.txt"), renameItemId("dst.txt"));
+      } finally {
+        // Read and clear the flag so that it does not leak into close() or other tests.
+        stillInterrupted = Thread.interrupted();
+        releaseProbe.countDown();
+      }
     }
 
     assertThat(stillInterrupted).isTrue();
@@ -919,10 +970,12 @@ class GcsFileSystemImplRenameTest {
     boolean stillInterrupted;
 
     try (GcsFileSystemImpl fs = newRenameFsWithStatusExecutor(statusExecutor)) {
-      fs.rename(renameItemId("parent/src.txt"), renameItemId("dst.txt"));
-    } finally {
-      // Read and clear the flag so that it does not leak into other tests.
-      stillInterrupted = Thread.interrupted();
+      try {
+        fs.rename(renameItemId("parent/src.txt"), renameItemId("dst.txt"));
+      } finally {
+        // Read and clear the flag so that it does not leak into close() or other tests.
+        stillInterrupted = Thread.interrupted();
+      }
     }
 
     assertThat(stillInterrupted).isTrue();

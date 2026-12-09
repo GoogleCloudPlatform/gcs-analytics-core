@@ -3702,6 +3702,60 @@ class GcsFileSystemImplTest {
     verify(mockClient, never()).createEmptyObject(any());
   }
 
+  @ParameterizedTest
+  @MethodSource("deleteOperationFailures")
+  void delete_flatParentRepair_operationThrows_cancelsParentProbe(Throwable deleteFailure)
+      throws Exception {
+    GcsItemId fileLookup = deleteItemId(TEST_BUCKET, "a/file.txt");
+    GcsItemId fileResolved = deleteItemIdWithGen(TEST_BUCKET, "a/file.txt", 7L);
+    GcsItemId parentDir = deleteItemId(TEST_BUCKET, "a/");
+    when(mockClient.getGcsItemInfo(fileLookup)).thenReturn(deleteObjectInfo(fileResolved));
+    CountDownLatch probeStarted = new CountDownLatch(1);
+    CountDownLatch probeInterrupted = new CountDownLatch(1);
+    CountDownLatch releaseProbe = new CountDownLatch(1);
+    doAnswer(
+            inv -> {
+              probeStarted.countDown();
+              try {
+                releaseProbe.await(5, TimeUnit.SECONDS);
+              } catch (InterruptedException e) {
+                probeInterrupted.countDown();
+                Thread.currentThread().interrupt();
+              }
+              throw GcsExceptionUtil.createFileNotFoundException(parentDir);
+            })
+        .when(mockClient)
+        .getGcsItemInfo(parentDir);
+    doAnswer(
+            inv -> {
+              assertThat(probeStarted.await(5, TimeUnit.SECONDS)).isTrue();
+              throw deleteFailure;
+            })
+        .when(mockClient)
+        .deleteObject(fileResolved);
+
+    try (GcsFileSystemImpl parallelFs =
+        new GcsFileSystemImpl(
+            mockClient,
+            testOptionsBuilder()
+                .setMetadataLookupParallelEnabled(true)
+                .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(2).build())
+                .build())) {
+      Throwable thrown =
+          assertThrows(deleteFailure.getClass(), () -> parallelFs.delete(fileLookup, false));
+      assertThat(thrown).isSameInstanceAs(deleteFailure);
+      // Assert before parallelFs.close() shuts down the status executor.
+      assertThat(probeInterrupted.await(5, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      releaseProbe.countDown();
+    }
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  private static Stream<Throwable> deleteOperationFailures() {
+    return Stream.of(new IOException("delete failed"), new AssertionError("fatal delete"));
+  }
+
   @Test
   void delete_interruptedBeforeLookup_throwsWithoutCallingClient() throws IOException {
     GcsItemId fileLookup = deleteItemId(TEST_BUCKET, "file.txt");
