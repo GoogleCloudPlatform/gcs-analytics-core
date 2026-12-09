@@ -1464,36 +1464,36 @@ class GcsClientImpl implements GcsClient {
     for (int start = 0; start < itemIds.size(); start += maxBatchSize) {
       failures.checkNotInterrupted();
       int end = Math.min(start + maxBatchSize, itemIds.size());
-      List<StorageBatchResult<Boolean>> results = null;
-      StorageException batchFailure = null;
       // A chunk of one object is normally deleted on its own, so that the client library can retry
       // it. Once the retry budget is used up, it is sent as a batch of one instead: it is still
       // attempted once, but without another round of retries.
-      if (end - start > 1 || fallback.isRetryBudgetExhausted()) {
-        StorageBatch batch = storage.batch();
-        results = new ArrayList<>(end - start);
-        for (int i = start; i < end; i++) {
-          GcsItemId itemId = itemIds.get(i);
-          BlobId blobId = BlobId.of(itemId.getBucketName(), itemId.getObjectName().get());
-          results.add(batch.delete(blobId, sourceOptionsByItem.get(i)));
-        }
+      if (end - start == 1 && !fallback.isRetryBudgetExhausted()) {
         try {
-          batch.submit();
-        } catch (StorageException e) {
-          // The request failed as a whole: deletes left without a result are handled below.
-          batchFailure = e;
-          failures.checkNotInterrupted();
+          deleteObject(itemIds.get(start));
+        } catch (IOException e) {
+          failures.record(e);
         }
+        continue;
+      }
+      StorageBatch batch = storage.batch();
+      List<StorageBatchResult<Boolean>> results = new ArrayList<>(end - start);
+      for (int i = start; i < end; i++) {
+        GcsItemId itemId = itemIds.get(i);
+        BlobId blobId = BlobId.of(itemId.getBucketName(), itemId.getObjectName().get());
+        results.add(batch.delete(blobId, sourceOptionsByItem.get(i)));
+      }
+      StorageException batchFailure = null;
+      try {
+        batch.submit();
+      } catch (StorageException e) {
+        // The request failed as a whole: deletes left without a result are handled below.
+        batchFailure = e;
+        failures.checkNotInterrupted();
       }
       fallback.startChunk();
       for (int i = start; i < end; i++) {
-        GcsItemId itemId = itemIds.get(i);
         try {
-          if (results == null) {
-            deleteObject(itemId);
-          } else {
-            fallback.handleResult(itemId, results.get(i - start), batchFailure);
-          }
+          fallback.handleResult(itemIds.get(i), results.get(i - start), batchFailure);
         } catch (IOException e) {
           failures.record(e);
         }

@@ -1433,6 +1433,20 @@ class GcsFileSystemImplIntegrationTest {
         assertThat(storage.get(BlobId.of(bucket, dir))).isNull();
     }
 
+    @Test
+    @EnabledIfSystemProperty(named = GCS_INTEGRATION_TEST_BUCKET_PROPERTY, matches = ".+")
+    void delete_flatNonRecursiveNonEmptyDirectoryObject_throwsAndKeepsObject() throws IOException {
+        String bucket = System.getProperty(GCS_INTEGRATION_TEST_BUCKET_PROPERTY);
+        // An object named like a directory that holds data and has no children.
+        String nonEmptyObj = "it-delete-flat-nonempty-" + UUID.randomUUID() + "/";
+        createBlobForCleanup(bucket, nonEmptyObj, TEST_FILE_CONTENT);
+
+        assertThrows(
+                DirectoryNotEmptyException.class,
+                () -> gcsFileSystem.delete(gcsUri(bucket, nonEmptyObj), false));
+        assertThat(storage.get(BlobId.of(bucket, nonEmptyObj))).isNotNull();
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {1, 15})
     @EnabledIfSystemProperty(named = GCS_INTEGRATION_TEST_BUCKET_PROPERTY, matches = ".+")
