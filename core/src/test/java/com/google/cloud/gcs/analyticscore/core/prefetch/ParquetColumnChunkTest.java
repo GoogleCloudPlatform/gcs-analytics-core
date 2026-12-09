@@ -86,6 +86,41 @@ class ParquetColumnChunkTest {
   }
 
   @Test
+  void dictionaryPageEncloses_rangeInsideDictionaryPage_returnsTrue() {
+    ParquetColumnChunk chunk = dictionaryEncodedColumnChunk("price", 100, 50, 120);
+
+    assertThat(chunk.dictionaryPageEncloses(100, 120)).isTrue();
+  }
+
+  @Test
+  void dictionaryPageEncloses_rangeRunningIntoDataPages_returnsFalse() {
+    ParquetColumnChunk chunk = dictionaryEncodedColumnChunk("price", 100, 50, 120);
+
+    assertThat(chunk.dictionaryPageEncloses(110, 121)).isFalse();
+  }
+
+  @Test
+  void dictionaryPageEncloses_rangeStartingBeforeChunk_returnsFalse() {
+    ParquetColumnChunk chunk = dictionaryEncodedColumnChunk("price", 100, 50, 120);
+
+    assertThat(chunk.dictionaryPageEncloses(99, 110)).isFalse();
+  }
+
+  @Test
+  void dictionaryPageEncloses_emptyRangeInsideDictionaryPage_returnsFalse() {
+    ParquetColumnChunk chunk = dictionaryEncodedColumnChunk("price", 100, 50, 120);
+
+    assertThat(chunk.dictionaryPageEncloses(110, 110)).isFalse();
+  }
+
+  @Test
+  void dictionaryPageEncloses_chunkWithoutDictionary_returnsFalse() {
+    ParquetColumnChunk chunk = columnChunk("price", 100, 50);
+
+    assertThat(chunk.dictionaryPageEncloses(100, 110)).isFalse();
+  }
+
+  @Test
   void hasDictionaryPage_chunkWithoutDictionary_returnsFalse() {
     ParquetColumnChunk chunk = columnChunk("price", 100, 50);
 
