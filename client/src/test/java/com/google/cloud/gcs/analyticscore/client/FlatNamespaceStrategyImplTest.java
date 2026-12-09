@@ -65,7 +65,7 @@ class FlatNamespaceStrategyImplTest {
   void setUp() throws IOException {
     mockClient = mock(GcsClient.class);
     doCallRealMethod().when(mockClient).deleteObjects(any());
-    strategy = new FlatNamespaceStrategyImpl(mockClient);
+    strategy = new FlatNamespaceStrategyImpl(mockClient, GcsFileSystemOptions.builder().build());
   }
 
   @Test
@@ -373,13 +373,13 @@ class FlatNamespaceStrategyImplTest {
   }
 
   @Test
-  void shouldRepairImplicitParentDirectory_respectsAutoRepairOption() {
-    assertThat(strategy.shouldRepairImplicitParentDirectory()).isTrue();
+  void shouldAutoRepairImplicitDirectories_respectsAutoRepairOption() {
+    assertThat(strategy.shouldAutoRepairImplicitDirectories()).isTrue();
     FlatNamespaceStrategyImpl disabled =
         new FlatNamespaceStrategyImpl(
             mockClient,
             GcsFileSystemOptions.builder().setAutoRepairImplicitDirectoriesEnabled(false).build());
-    assertThat(disabled.shouldRepairImplicitParentDirectory()).isFalse();
+    assertThat(disabled.shouldAutoRepairImplicitDirectories()).isFalse();
   }
 
   @Test

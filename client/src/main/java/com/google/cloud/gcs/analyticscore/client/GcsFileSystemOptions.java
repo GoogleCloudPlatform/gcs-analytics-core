@@ -34,7 +34,7 @@ public abstract class GcsFileSystemOptions {
   private static final String CREATE_ITEMS_CONFLICT_CHECK_ENABLE_KEY =
       "analytics-core.create.items.conflict.check.enable";
   private static final String AUTO_REPAIR_IMPLICIT_DIRECTORIES_ENABLE_KEY =
-      "analytics-core.directory.implicit-repair.enable";
+      "analytics-core.implicit.dir.repair.enable";
   private static final String BUCKET_DELETE_ENABLE_KEY = "analytics-core.bucket.delete.enable";
   private static final String HNS_RECURSIVE_DELETE_ENABLE_KEY =
       "analytics-core.hierarchical.namespace.recursive-delete.enable";
@@ -84,8 +84,12 @@ public abstract class GcsFileSystemOptions {
 
   /**
    * Returns whether deleting an item on a flat-namespace bucket performs a best-effort repair of an
-   * implicit parent directory by creating a 0-byte placeholder marker (default {@code true}).
-   * Ignored on HNS buckets.
+   * implicit parent directory by creating a 0-byte placeholder marker (default {@code true}). Only
+   * the immediate parent directory is repaired. Ignored on HNS buckets.
+   *
+   * <p>This option and its key, {@code analytics-core.implicit.dir.repair.enable}, are named after
+   * {@code isAutoRepairImplicitDirectoriesEnabled} and {@code fs.gs.implicit.dir.repair.enable} in
+   * hadoop-connectors.
    */
   public abstract boolean isAutoRepairImplicitDirectoriesEnabled();
 

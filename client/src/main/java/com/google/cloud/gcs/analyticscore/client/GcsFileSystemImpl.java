@@ -551,7 +551,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
     GcsItemId parentToRepair = null;
     Future<Optional<GcsItemInfo>> parentProbeFuture = null;
-    if (!resolvedId.isBucket() && strategy.shouldRepairImplicitParentDirectory()) {
+    if (!resolvedId.isBucket() && strategy.shouldAutoRepairImplicitDirectories()) {
       Optional<GcsItemId> parentOpt = UriUtil.getParentId(resolvedId);
       if (parentOpt.isPresent() && parentOpt.get().isGcsObject()) {
         String parentName = parentOpt.get().getObjectName().orElse("");
@@ -608,7 +608,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     }
 
     if (parentProbeFuture != null) {
-      repairImplicitParentDirectory(parentToRepair, parentProbeFuture);
+      repairImplicitDirectory(parentToRepair, parentProbeFuture);
     }
   }
 
@@ -622,7 +622,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     }
   }
 
-  private void repairImplicitParentDirectory(
+  private void repairImplicitDirectory(
       GcsItemId parentId, Future<Optional<GcsItemInfo>> parentProbeFuture) {
     try {
       Optional<GcsItemInfo> existingParent = getFromFuture(parentProbeFuture);

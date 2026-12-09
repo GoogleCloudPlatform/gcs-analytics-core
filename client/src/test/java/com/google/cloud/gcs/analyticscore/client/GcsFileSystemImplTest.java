@@ -3628,14 +3628,14 @@ class GcsFileSystemImplTest {
     doAnswer(
             inv -> {
               probeStarted.countDown();
-              releaseProbe.await();
+              assertThat(releaseProbe.await(5, TimeUnit.SECONDS)).isTrue();
               return deletePlaceholderInfo(parentDir);
             })
         .when(mockClient)
         .getGcsItemInfo(parentDir);
     doAnswer(
             inv -> {
-              probeStarted.await();
+              assertThat(probeStarted.await(5, TimeUnit.SECONDS)).isTrue();
               Thread.currentThread().interrupt();
               return null;
             })

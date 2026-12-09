@@ -48,10 +48,6 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
   private final GcsClient gcsClient;
   private final GcsFileSystemOptions fileSystemOptions;
 
-  HierarchicalNamespaceStrategyImpl(GcsClient gcsClient) {
-    this(gcsClient, GcsFileSystemOptions.builder().build());
-  }
-
   HierarchicalNamespaceStrategyImpl(GcsClient gcsClient, GcsFileSystemOptions fileSystemOptions) {
     this.gcsClient = checkNotNull(gcsClient, "gcsClient must not be null");
     this.fileSystemOptions = checkNotNull(fileSystemOptions, "fileSystemOptions must not be null");
@@ -106,7 +102,7 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
   }
 
   @Override
-  public boolean shouldRepairImplicitParentDirectory() {
+  public boolean shouldAutoRepairImplicitDirectories() {
     return false;
   }
 
@@ -121,6 +117,8 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
     }
 
     if (fileSystemOptions.isHnsRecursiveDeleteEnabled()) {
+      // Checked right before the request: once the server accepts it, it cannot be cancelled.
+      DeleteUtil.checkNotInterrupted(dirId);
       gcsClient.deleteFolderRecursive(dirId);
       return;
     }

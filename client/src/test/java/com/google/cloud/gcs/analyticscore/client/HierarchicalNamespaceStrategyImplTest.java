@@ -66,7 +66,8 @@ class HierarchicalNamespaceStrategyImplTest {
   void setUp() throws IOException {
     mockClient = mock(GcsClient.class);
     doCallRealMethod().when(mockClient).deleteObjects(any());
-    strategy = new HierarchicalNamespaceStrategyImpl(mockClient);
+    strategy =
+        new HierarchicalNamespaceStrategyImpl(mockClient, GcsFileSystemOptions.builder().build());
   }
 
   @Test
@@ -315,8 +316,8 @@ class HierarchicalNamespaceStrategyImplTest {
   }
 
   @Test
-  void shouldRepairImplicitParentDirectory_returnsFalse() {
-    assertThat(strategy.shouldRepairImplicitParentDirectory()).isFalse();
+  void shouldAutoRepairImplicitDirectories_returnsFalse() {
+    assertThat(strategy.shouldAutoRepairImplicitDirectories()).isFalse();
   }
 
   @Test
@@ -429,6 +430,17 @@ class HierarchicalNamespaceStrategyImplTest {
     verify(mockClient).deleteFolderRecursive(folderId);
     verify(mockClient, never()).listObjectsPage(any(), any());
     verify(mockClient, never()).listFolders(any());
+  }
+
+  @Test
+  void deleteDirectory_recursiveEnabledInterrupted_throwsWithoutCallingDeleteFolderRecursive()
+      throws IOException {
+    GcsItemId folderId = createGcsItemId(TEST_FOLDER + "/");
+    Thread.currentThread().interrupt();
+
+    assertInterruptedIOException(() -> strategy.deleteDirectory(folderInfo(folderId), true));
+
+    verify(mockClient, never()).deleteFolderRecursive(any());
   }
 
   @Test

@@ -33,10 +33,6 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
   private final GcsClient gcsClient;
   private final GcsFileSystemOptions fileSystemOptions;
 
-  FlatNamespaceStrategyImpl(GcsClient gcsClient) {
-    this(gcsClient, GcsFileSystemOptions.builder().build());
-  }
-
   FlatNamespaceStrategyImpl(GcsClient gcsClient, GcsFileSystemOptions fileSystemOptions) {
     this.gcsClient = checkNotNull(gcsClient, "gcsClient must not be null");
     this.fileSystemOptions = checkNotNull(fileSystemOptions, "fileSystemOptions must not be null");
@@ -121,7 +117,7 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
   }
 
   @Override
-  public boolean shouldRepairImplicitParentDirectory() {
+  public boolean shouldAutoRepairImplicitDirectories() {
     return fileSystemOptions.isAutoRepairImplicitDirectoriesEnabled();
   }
 

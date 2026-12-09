@@ -165,7 +165,7 @@ class GcsFileSystemOptionsTest {
     properties.put("fs.gs.analytics-core.hierarchical.namespace.enable", null);
     properties.put("fs.gs.analytics-core.metadata.lookup.parallel.enable", "  ");
     properties.put("fs.gs.analytics-core.create.items.conflict.check.enable", "");
-    properties.put("fs.gs.analytics-core.directory.implicit-repair.enable", "  ");
+    properties.put("fs.gs.analytics-core.implicit.dir.repair.enable", "  ");
     properties.put("fs.gs.analytics-core.bucket.delete.enable", null);
     properties.put("fs.gs.analytics-core.hierarchical.namespace.recursive-delete.enable", "");
 
@@ -187,7 +187,7 @@ class GcsFileSystemOptionsTest {
   void createFromOptions_withDeleteOptionsSet_parsesExplicitValues() {
     ImmutableMap<String, String> properties =
         ImmutableMap.of(
-            "fs.gs.analytics-core.directory.implicit-repair.enable", " false ",
+            "fs.gs.analytics-core.implicit.dir.repair.enable", " false ",
             "fs.gs.analytics-core.bucket.delete.enable", " TRUE ",
             "fs.gs.analytics-core.hierarchical.namespace.recursive-delete.enable", " false ");
 
