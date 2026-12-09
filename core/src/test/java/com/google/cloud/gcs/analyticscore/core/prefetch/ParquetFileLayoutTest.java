@@ -34,7 +34,9 @@ class ParquetFileLayoutTest {
 
     assertThrows(
         IllegalArgumentException.class,
-        () -> ParquetFileLayout.create(/* schemaFingerprint= */ 7L, rowGroups));
+        () ->
+            ParquetFileLayout.create(
+                /* schemaFingerprint= */ 7L, rowGroups, /* footerStartOffset= */ 1000));
   }
 
   @Test
@@ -45,7 +47,9 @@ class ParquetFileLayoutTest {
 
     assertThrows(
         IllegalArgumentException.class,
-        () -> ParquetFileLayout.create(/* schemaFingerprint= */ 7L, rowGroups));
+        () ->
+            ParquetFileLayout.create(
+                /* schemaFingerprint= */ 7L, rowGroups, /* footerStartOffset= */ 1000));
   }
 
   @Test
@@ -56,7 +60,9 @@ class ParquetFileLayoutTest {
 
     assertThrows(
         IllegalArgumentException.class,
-        () -> ParquetFileLayout.create(/* schemaFingerprint= */ 7L, rowGroups));
+        () ->
+            ParquetFileLayout.create(
+                /* schemaFingerprint= */ 7L, rowGroups, /* footerStartOffset= */ 1000));
   }
 
   @Test
@@ -110,6 +116,75 @@ class ParquetFileLayoutTest {
     ParquetFileLayout fileLayout = layout(rowGroup(0, columnChunk("price", 100, 50)));
 
     assertThat(fileLayout.findRowGroupAt(4)).isEmpty();
+  }
+
+  @Test
+  void create_lastRowGroupEndsAfterFooterStart_throwsIllegalArgumentException() {
+    ImmutableList<ParquetRowGroup> rowGroups =
+        ImmutableList.of(rowGroup(0, columnChunk("price", 100, 50)));
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            ParquetFileLayout.create(
+                /* schemaFingerprint= */ 7L, rowGroups, /* footerStartOffset= */ 149));
+  }
+
+  @Test
+  void getFooterStartOffset_returnsTheOffsetGivenAtCreation() {
+    ParquetFileLayout fileLayout =
+        ParquetFileLayout.create(
+            /* schemaFingerprint= */ 7L,
+            ImmutableList.of(rowGroup(0, columnChunk("price", 100, 50))),
+            /* footerStartOffset= */ 180);
+
+    assertThat(fileLayout.getFooterStartOffset()).isEqualTo(180);
+  }
+
+  @Test
+  void findRowGroupsInRange_rangeInsideOneRowGroup_returnsThatRowGroup() {
+    ParquetRowGroup second = rowGroup(1, columnChunk("price", 200, 50));
+    ParquetFileLayout fileLayout = layout(rowGroup(0, columnChunk("price", 100, 50)), second);
+
+    assertThat(fileLayout.findRowGroupsInRange(210, 220)).containsExactly(second);
+  }
+
+  @Test
+  void findRowGroupsInRange_rangeSpanningTwoRowGroups_returnsBothInByteOrder() {
+    ParquetRowGroup first = rowGroup(0, columnChunk("price", 100, 50));
+    ParquetRowGroup second = rowGroup(1, columnChunk("price", 200, 50));
+    ParquetFileLayout fileLayout = layout(first, second);
+
+    assertThat(fileLayout.findRowGroupsInRange(140, 210)).containsExactly(first, second).inOrder();
+  }
+
+  @Test
+  void findRowGroupsInRange_rangeStartingBeforeRowGroup_returnsThatRowGroup() {
+    ParquetRowGroup first = rowGroup(0, columnChunk("price", 100, 50));
+    ParquetFileLayout fileLayout = layout(first);
+
+    assertThat(fileLayout.findRowGroupsInRange(0, 101)).containsExactly(first);
+  }
+
+  @Test
+  void findRowGroupsInRange_rangeEndingWhereRowGroupStarts_returnsEmpty() {
+    ParquetFileLayout fileLayout = layout(rowGroup(0, columnChunk("price", 100, 50)));
+
+    assertThat(fileLayout.findRowGroupsInRange(0, 100)).isEmpty();
+  }
+
+  @Test
+  void findRowGroupsInRange_rangeStartingWhereRowGroupEnds_returnsEmpty() {
+    ParquetFileLayout fileLayout = layout(rowGroup(0, columnChunk("price", 100, 50)));
+
+    assertThat(fileLayout.findRowGroupsInRange(150, 160)).isEmpty();
+  }
+
+  @Test
+  void findRowGroupsInRange_emptyRangeInsideRowGroup_returnsEmpty() {
+    ParquetFileLayout fileLayout = layout(rowGroup(0, columnChunk("price", 100, 50)));
+
+    assertThat(fileLayout.findRowGroupsInRange(120, 120)).isEmpty();
   }
 
   @Test

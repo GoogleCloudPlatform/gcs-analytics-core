@@ -1,0 +1,311 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.google.cloud.gcs.analyticscore.core.prefetch;
+
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+
+import com.google.cloud.gcs.analyticscore.client.AnalyticsCacheManager;
+import com.google.cloud.gcs.analyticscore.client.GcsFileInfo;
+import com.google.cloud.gcs.analyticscore.client.GcsItemId;
+import com.google.cloud.gcs.analyticscore.client.GcsItemInfo;
+import com.google.cloud.gcs.analyticscore.client.GcsObjectRange;
+import com.google.cloud.gcs.analyticscore.client.PrefetchBufferCache;
+import com.google.cloud.gcs.analyticscore.client.SchemaAccessHistory;
+import com.google.cloud.gcs.analyticscore.client.VectoredSeekableByteChannel;
+import com.google.cloud.gcs.analyticscore.core.optimizer.FormatOptimizer;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableRangeSet;
+import com.google.common.collect.Range;
+import com.google.common.collect.RangeSet;
+import com.google.common.collect.TreeRangeSet;
+import com.google.common.math.LongMath;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.List;
+import java.util.Optional;
+import java.util.function.IntFunction;
+import javax.annotation.Nullable;
+
+/**
+ * A {@link FormatOptimizer} that learns read columns per Parquet schema and prefetches them on the
+ * footer read of subsequent unfiltered single-row-group files.
+ *
+ * <p>Footer I/O is owned by {@code GcsFooterOptimizer}; this optimizer reads the cached footer from
+ * {@link AnalyticsCacheManager}.
+ *
+ * <p>This class is for internal use by the library and can change without notice. Instances are
+ * bound to a single stream and are not thread-safe.
+ */
+public final class PredictivePrefetchOptimizer implements FormatOptimizer {
+
+  private static final String PARQUET_EXTENSION = ".parquet";
+  // The footer length and the closing magic, which end every Parquet file.
+  private static final int PARQUET_TRAILER_BYTES = 8;
+
+  private final PrefetchBufferCache bufferCache;
+  private final SchemaAccessHistory accessHistory;
+  private final long maxMergeBytes;
+
+  private GcsItemId itemId;
+  private AnalyticsCacheManager cacheManager;
+  private long fileSize = -1;
+  @Nullable private PrefetchBufferCache.RegisteredStream cacheStream;
+  @Nullable private PrefetchScheduler scheduler;
+  private boolean footerLookupDone;
+  // The bytes this stream scheduled a prefetch for and has not read yet. A read of them that the
+  // cache cannot serve is a miss.
+  private final RangeSet<Long> expectedCachedRanges = TreeRangeSet.create();
+  @Nullable private RowGroupPrefetchTracker tracker;
+
+  /**
+   * Creates an optimizer backed by {@code bufferCache} and {@code accessHistory}, merging touching
+   * prefetched column chunks up to {@code maxMergeBytes}.
+   */
+  public PredictivePrefetchOptimizer(
+      PrefetchBufferCache bufferCache, SchemaAccessHistory accessHistory, long maxMergeBytes) {
+    this.bufferCache = checkNotNull(bufferCache, "bufferCache cannot be null");
+    this.accessHistory = checkNotNull(accessHistory, "accessHistory cannot be null");
+    checkArgument(maxMergeBytes > 0, "maxMergeBytes %s must be positive", maxMergeBytes);
+    this.maxMergeBytes = maxMergeBytes;
+  }
+
+  @Override
+  public boolean isApplicable(GcsItemId itemId) {
+    checkNotNull(itemId, "itemId cannot be null");
+    return itemId
+        .getObjectName()
+        .map(
+            name ->
+                name.regionMatches(
+                    /* ignoreCase= */ true,
+                    name.length() - PARQUET_EXTENSION.length(),
+                    PARQUET_EXTENSION,
+                    /* ooffset= */ 0,
+                    PARQUET_EXTENSION.length()))
+        .orElse(false);
+  }
+
+  @Override
+  public void onOpen(GcsItemId itemId, AnalyticsCacheManager cacheManager) {
+    this.itemId = checkNotNull(itemId, "itemId cannot be null");
+    this.cacheManager = checkNotNull(cacheManager, "cacheManager cannot be null");
+  }
+
+  @Override
+  public void onOpen(GcsFileInfo fileInfo, AnalyticsCacheManager cacheManager) {
+    checkNotNull(fileInfo, "fileInfo cannot be null");
+    this.fileSize = fileInfo.getItemInfo().getSize();
+    onOpen(fileInfo.getItemInfo().getItemId(), cacheManager);
+  }
+
+  @Override
+  public int read(long position, ByteBuffer dst, VectoredSeekableByteChannel source) {
+    if (!registerWithCache(source)) {
+      return 0;
+    }
+    int servedBytes = cacheStream.serveFromCache(position, dst);
+    if (servedBytes > 0) {
+      ensureTrackerLoaded(source, readsFileTrailer(position, servedBytes));
+      observeSingleRead(position, servedBytes, source);
+    } else if (dst.hasRemaining() && expectsCachedByteAt(position)) {
+      bufferCache.recordCacheMiss();
+    }
+    return servedBytes;
+  }
+
+  @Override
+  public void afterRead(long position, int bytesRead, VectoredSeekableByteChannel source) {
+    if (!registerWithCache(source)) {
+      return;
+    }
+    ensureTrackerLoaded(source, readsFileTrailer(position, bytesRead));
+    observeSingleRead(position, bytesRead, source);
+  }
+
+  @Override
+  public List<GcsObjectRange> readVectored(
+      List<GcsObjectRange> ranges,
+      IntFunction<ByteBuffer> allocate,
+      VectoredSeekableByteChannel source) {
+    if (!registerWithCache(source)) {
+      return ranges;
+    }
+    ensureTrackerLoaded(source, /* readsFileTrailer= */ false);
+    // A download that fails later runs the fallback on another thread, so it gets its own copy.
+    ImmutableRangeSet<Long> expectedRanges = ImmutableRangeSet.copyOf(expectedCachedRanges);
+    List<GcsObjectRange> unservedRanges =
+        cacheStream.serveVectoredFromCache(
+            ranges,
+            allocate,
+            failedRange -> fallbackRead(source, failedRange, allocate, expectedRanges));
+    if (!expectedRanges.isEmpty()) {
+      recordCacheMisses(unservedRanges, expectedRanges);
+      stopExpecting(ranges);
+    }
+    if (tracker != null) {
+      tracker.onVectoredRead(ranges);
+    }
+    return unservedRanges;
+  }
+
+  @Override
+  public void onClose() {
+    // The cache stream is released first, so a failure in the tracker cannot leak it.
+    if (scheduler != null) {
+      scheduler.close();
+    }
+    if (tracker != null) {
+      tracker.onClose();
+    }
+  }
+
+  /**
+   * Loads the layout from the cached footer, if one is cached by now. The lookup runs after each
+   * single-buffer read and on each vectored read. It stops when the footer is found, or after the
+   * first single-buffer read of the file trailer, whether or not a footer was cached by then: every
+   * Parquet reader reads the trailer, and the footer optimizer caches the footer no later than on
+   * that read. A vectored read does not go through the footer optimizer, so it never stops the
+   * lookup.
+   */
+  private void ensureTrackerLoaded(VectoredSeekableByteChannel source, boolean readsFileTrailer) {
+    if (footerLookupDone) {
+      return;
+    }
+    Optional<ByteBuffer> footer = cacheManager.getFooter(resolveItemId(source));
+    if (!footer.isPresent()) {
+      footerLookupDone = readsFileTrailer;
+      return;
+    }
+    footerLookupDone = true;
+    ByteBuffer cachedFooter = footer.get();
+    if (fileSize < cachedFooter.remaining()) {
+      return;
+    }
+    Optional<ParquetFileLayout> layout = ParquetFooterParser.parse(cachedFooter, fileSize);
+    if (layout.isPresent()) {
+      tracker = new RowGroupPrefetchTracker(layout.get(), accessHistory);
+    }
+  }
+
+  /**
+   * Registers this stream with the buffer cache once the object size is known. A stream that knows
+   * which generation it reads shares ranges with the other streams on that generation. Any other
+   * stream keeps its ranges to itself, so it never reads bytes of another generation. A channel
+   * learns the generation together with the size or not at all, so the choice holds for the rest of
+   * the stream.
+   */
+  private boolean registerWithCache(VectoredSeekableByteChannel source) {
+    if (cacheStream != null) {
+      return true;
+    }
+    if (resolveFileSize(source) < 0) {
+      return false;
+    }
+    GcsItemId resolvedItemId = resolveItemId(source);
+    cacheStream =
+        resolvedItemId.getContentGeneration().isPresent()
+            ? bufferCache.registerStream(resolvedItemId)
+            : bufferCache.registerPrivateStream();
+    scheduler = new PrefetchScheduler(cacheStream, bufferCache.getMaxSizeBytes(), maxMergeBytes);
+    return true;
+  }
+
+  /** Returns the id that names the generation this stream reads, or the opened id if unknown. */
+  private GcsItemId resolveItemId(VectoredSeekableByteChannel source) {
+    GcsItemInfo itemInfo = source.getItemInfo();
+    if (itemInfo != null && itemInfo.getItemId().getContentGeneration().isPresent()) {
+      return itemInfo.getItemId();
+    }
+    return itemId;
+  }
+
+  private long resolveFileSize(VectoredSeekableByteChannel source) {
+    if (fileSize < 0) {
+      GcsItemInfo itemInfo = source.getItemInfo();
+      if (itemInfo != null && itemInfo.getSize() >= 0) {
+        fileSize = itemInfo.getSize();
+      }
+    }
+    return fileSize;
+  }
+
+  private boolean readsFileTrailer(long position, int length) {
+    return LongMath.saturatedAdd(position, length) > fileSize - PARQUET_TRAILER_BYTES;
+  }
+
+  private void observeSingleRead(long position, int length, VectoredSeekableByteChannel source) {
+    if (!expectedCachedRanges.isEmpty()) {
+      expectedCachedRanges.remove(
+          Range.closedOpen(position, LongMath.saturatedAdd(position, length)));
+    }
+    if (tracker == null) {
+      return;
+    }
+    ImmutableList<Range<Long>> prefetchRanges = tracker.onSingleRead(position, length);
+    if (!prefetchRanges.isEmpty()) {
+      expectedCachedRanges.addAll(scheduler.schedule(source, prefetchRanges, fileSize));
+    }
+  }
+
+  private boolean expectsCachedByteAt(long position) {
+    return !expectedCachedRanges.isEmpty() && expectedCachedRanges.contains(position);
+  }
+
+  private void recordCacheMisses(
+      List<GcsObjectRange> unservedRanges, RangeSet<Long> expectedRanges) {
+    for (int i = 0; i < unservedRanges.size(); i++) {
+      if (isExpectedInCache(unservedRanges.get(i), expectedRanges)) {
+        bufferCache.recordCacheMiss();
+      }
+    }
+  }
+
+  /** The cache serves a vectored range only when it holds all of it. */
+  private static boolean isExpectedInCache(GcsObjectRange range, RangeSet<Long> expectedRanges) {
+    return range.getLength() > 0 && expectedRanges.encloses(byteRangeOf(range));
+  }
+
+  /** A range that was read once is not expected again: the cache drops bytes once they are read. */
+  private void stopExpecting(List<GcsObjectRange> readRanges) {
+    for (int i = 0; i < readRanges.size(); i++) {
+      if (readRanges.get(i).getLength() > 0) {
+        expectedCachedRanges.remove(byteRangeOf(readRanges.get(i)));
+      }
+    }
+  }
+
+  private static Range<Long> byteRangeOf(GcsObjectRange range) {
+    return Range.closedOpen(
+        range.getOffset(), LongMath.saturatedAdd(range.getOffset(), range.getLength()));
+  }
+
+  private void fallbackRead(
+      VectoredSeekableByteChannel source,
+      GcsObjectRange failedRange,
+      IntFunction<ByteBuffer> allocate,
+      RangeSet<Long> expectedRanges) {
+    if (isExpectedInCache(failedRange, expectedRanges)) {
+      bufferCache.recordCacheMiss();
+    }
+    try {
+      source.readVectored(ImmutableList.of(failedRange), allocate);
+    } catch (IOException e) {
+      failedRange.getByteBufferFuture().completeExceptionally(e);
+    }
+  }
+}
