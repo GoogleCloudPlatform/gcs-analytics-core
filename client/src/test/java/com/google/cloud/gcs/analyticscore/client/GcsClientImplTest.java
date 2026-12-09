@@ -6683,6 +6683,181 @@ class GcsClientImplTest {
   }
 
   @Test
+  void deleteObjects_sharedRetryBudget_exhaustedInFirstCallSkipsRetriesInSecondCall()
+      throws Exception {
+    StorageBatch batch = mock(StorageBatch.class);
+    Storage mockStorage = mockBatchStorage(batch, null, null, null, null);
+    doThrow(new StorageException(503, "Unavailable")).when(batch).submit();
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenThrow(new StorageException(503, "Still unavailable"));
+    GcsClientImpl client =
+        createClientWithMockStorage(
+            mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
+    DeleteUtil.DeleteRetryBudget sharedBudget = new DeleteUtil.DeleteRetryBudget();
+
+    IOException firstFailure =
+        assertThrows(
+            IOException.class,
+            () ->
+                client.deleteObjects(
+                    List.of(moveObjectId("a", 11L), moveObjectId("b", 12L)), sharedBudget));
+    assertThat(firstFailure).hasMessageThat().contains("gs://" + TEST_BUCKET + "/a");
+    assertThat(sharedBudget.isExhausted()).isTrue();
+
+    // Run the second slice on another thread to verify cross-thread visibility of the shared flag.
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    IOException secondFailure;
+    try {
+      secondFailure =
+          worker
+              .submit(
+                  () ->
+                      assertThrows(
+                          IOException.class,
+                          () ->
+                              client.deleteObjects(
+                                  List.of(moveObjectId("c", 13L), moveObjectId("d", 14L)),
+                                  sharedBudget)))
+              .get(5, TimeUnit.SECONDS);
+    } finally {
+      worker.shutdownNow();
+    }
+
+    assertThat(secondFailure).hasMessageThat().contains("gs://" + TEST_BUCKET + "/c");
+    assertThat(secondFailure.getSuppressed()).isEmpty();
+    verify(mockStorage, times(2)).batch();
+    verify(batch, times(2)).submit();
+    verify(mockStorage, times(1)).delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void deleteObjects_sharedRetryBudget_singleObjectSliceUpdatesAndHonorsBudget() {
+    StorageBatch batch = mock(StorageBatch.class);
+    Storage mockStorage = mockBatchStorage(batch, (Object) null);
+    doThrow(new StorageException(503, "Unavailable")).when(batch).submit();
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenThrow(new StorageException(503, "Still unavailable"));
+    GcsClientImpl client =
+        createClientWithMockStorage(
+            mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
+    DeleteUtil.DeleteRetryBudget sharedBudget = new DeleteUtil.DeleteRetryBudget();
+
+    assertThrows(
+        IOException.class,
+        () -> client.deleteObjects(List.of(moveObjectId("a", 21L)), sharedBudget));
+    assertThat(sharedBudget.isExhausted()).isTrue();
+    verify(mockStorage, never()).batch();
+
+    IOException secondFailure =
+        assertThrows(
+            IOException.class,
+            () -> client.deleteObjects(List.of(moveObjectId("b", 22L)), sharedBudget));
+
+    assertThat(secondFailure).hasMessageThat().contains("gs://" + TEST_BUCKET + "/b");
+    verify(mockStorage, times(1)).batch();
+    verify(batch, times(1)).submit();
+    verify(mockStorage, times(1)).delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
+    verify(mockStorage, never())
+        .delete(eq(BlobId.of(TEST_BUCKET, "b")), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void deleteObjects_sharedRetryBudget_nonRetryableOrMaxAttemptsOneDoesNotExhaustBudget() {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.delete(eq(BlobId.of(TEST_BUCKET, "a")), any(Storage.BlobSourceOption[].class)))
+        .thenThrow(new StorageException(403, "Forbidden"));
+    when(mockStorage.delete(eq(BlobId.of(TEST_BUCKET, "b")), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(true);
+    GcsClientImpl client =
+        createClientWithMockStorage(
+            mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
+    DeleteUtil.DeleteRetryBudget nonRetryableBudget = new DeleteUtil.DeleteRetryBudget();
+
+    assertThrows(
+        AccessDeniedException.class,
+        () -> client.deleteObjects(List.of(moveObjectId("a", 31L)), nonRetryableBudget));
+    assertThat(nonRetryableBudget.isExhausted()).isFalse();
+    assertDoesNotThrow(
+        () -> client.deleteObjects(List.of(moveObjectId("b", 32L)), nonRetryableBudget));
+    verify(mockStorage, never()).batch();
+
+    Storage maxOneStorage = mock(Storage.class);
+    when(maxOneStorage.delete(
+            eq(BlobId.of(TEST_BUCKET, "c")), any(Storage.BlobSourceOption[].class)))
+        .thenThrow(new StorageException(503, "Unavailable"));
+    when(maxOneStorage.delete(
+            eq(BlobId.of(TEST_BUCKET, "d")), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(true);
+    GcsClientImpl maxOneClient =
+        createClientWithMockStorage(
+            maxOneStorage,
+            GcsClientOptions.builder()
+                .setMaxRequestsPerBatch(2)
+                .setGcsRetryOptions(GcsRetryOptions.builder().setMaxAttempts(1).build())
+                .build());
+    DeleteUtil.DeleteRetryBudget maxOneBudget = new DeleteUtil.DeleteRetryBudget();
+
+    assertThrows(
+        IOException.class,
+        () -> maxOneClient.deleteObjects(List.of(moveObjectId("c", 33L)), maxOneBudget));
+    assertThat(maxOneBudget.isExhausted()).isFalse();
+    assertDoesNotThrow(
+        () -> maxOneClient.deleteObjects(List.of(moveObjectId("d", 34L)), maxOneBudget));
+    verify(maxOneStorage, never()).batch();
+  }
+
+  @Test
+  void deleteObjects_sharedRetryBudget_interruptedRetryDoesNotExhaustBudget() {
+    Storage singleStorage = mock(Storage.class);
+    when(singleStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenAnswer(
+            inv -> {
+              Thread.currentThread().interrupt();
+              throw new StorageException(503, "Interrupted");
+            });
+    GcsClientImpl singleClient =
+        createClientWithMockStorage(
+            singleStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
+    DeleteUtil.DeleteRetryBudget singleBudget = new DeleteUtil.DeleteRetryBudget();
+    boolean singleInterrupted;
+    try {
+      assertThrows(
+          IOException.class,
+          () -> singleClient.deleteObjects(List.of(moveObjectId("a", 41L)), singleBudget));
+    } finally {
+      singleInterrupted = Thread.interrupted();
+    }
+    assertThat(singleInterrupted).isTrue();
+    assertThat(singleBudget.isExhausted()).isFalse();
+
+    StorageBatch batch = mock(StorageBatch.class);
+    Storage batchStorage = mockBatchStorage(batch, null, null);
+    doThrow(new StorageException(503, "Unavailable")).when(batch).submit();
+    when(batchStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenAnswer(
+            inv -> {
+              Thread.currentThread().interrupt();
+              throw new StorageException(503, "Interrupted");
+            });
+    GcsClientImpl batchClient =
+        createClientWithMockStorage(
+            batchStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
+    DeleteUtil.DeleteRetryBudget batchBudget = new DeleteUtil.DeleteRetryBudget();
+    boolean batchInterrupted;
+    try {
+      assertThrows(
+          IOException.class,
+          () ->
+              batchClient.deleteObjects(
+                  List.of(moveObjectId("b", 42L), moveObjectId("c", 43L)), batchBudget));
+    } finally {
+      batchInterrupted = Thread.interrupted();
+    }
+    assertThat(batchInterrupted).isTrue();
+    assertThat(batchBudget.isExhausted()).isFalse();
+  }
+
+  @Test
   void deleteObjects_nonRetryableFirstFallback_stillRetriesSubsequentVersionedItems() {
     StorageBatch batch = mock(StorageBatch.class);
     Storage mockStorage = mockBatchStorage(batch, null, null);

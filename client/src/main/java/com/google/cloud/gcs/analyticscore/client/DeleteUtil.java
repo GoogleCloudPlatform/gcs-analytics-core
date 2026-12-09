@@ -30,6 +30,7 @@ import java.util.NavigableMap;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 
 /**
@@ -92,17 +93,20 @@ final class DeleteUtil {
    * Queues deletes of {@code objectIds} on {@code batchExecutor}, grouping up to {@code
    * maxRequestsPerBatch} over HTTP (spread across {@code batchThreads}) and 1 per call over gRPC.
    *
-   * <p>Each group is deleted with its own {@link GcsClient#deleteObjects} call. A limit that a
-   * client applies per call, such as the retry budget cap of {@link GcsClientImpl#deleteObjects},
-   * therefore applies to each group and not to the recursive delete as a whole.
+   * <p>When {@code gcsClient} is a {@link GcsClientImpl}, each group passes the shared {@code
+   * retryBudget} to {@link GcsClientImpl#deleteObjects(List, DeleteRetryBudget)} so that once any
+   * slice uses up its HTTP fallback retry budget on a retryable error, remaining slices skip
+   * per-object retries while still attempting every delete once in a batch.
    */
   static void queueObjectDeletes(
       GcsClient gcsClient,
       GcsClientOptions clientOptions,
       BatchExecutor batchExecutor,
       GcsItemId contextId,
-      List<GcsItemId> objectIds)
+      List<GcsItemId> objectIds,
+      DeleteRetryBudget retryBudget)
       throws InterruptedIOException {
+    checkNotNull(retryBudget, "retryBudget must not be null");
     if (objectIds.isEmpty()) {
       return;
     }
@@ -118,7 +122,11 @@ final class DeleteUtil {
           List.copyOf(objectIds.subList(start, Math.min(start + batchSize, objectIds.size())));
       batchExecutor.queue(
           () -> {
-            gcsClient.deleteObjects(batch);
+            if (gcsClient instanceof GcsClientImpl) {
+              ((GcsClientImpl) gcsClient).deleteObjects(batch, retryBudget);
+            } else {
+              gcsClient.deleteObjects(batch);
+            }
             return null;
           },
           null);
@@ -188,6 +196,28 @@ final class DeleteUtil {
       if (firstFailure != null) {
         throw firstFailure;
       }
+    }
+  }
+
+  /**
+   * Shared stop signal for HTTP batch-delete fallback retries across a recursive delete.
+   *
+   * <p>Once any retried delete uses up its retry budget on a retryable storage error, {@link
+   * #markExhausted()} flips the signal for all remaining slices of the same recursive delete so
+   * they still attempt each object once in an HTTP batch without starting new per-object retry
+   * loops.
+   */
+  static final class DeleteRetryBudget {
+    private final AtomicBoolean exhausted = new AtomicBoolean();
+
+    /** Returns whether a retried delete has used up its retry budget on a retryable error. */
+    boolean isExhausted() {
+      return exhausted.get();
+    }
+
+    /** Marks the retry budget exhausted for all remaining slices sharing this instance. */
+    void markExhausted() {
+      exhausted.set(true);
     }
   }
 

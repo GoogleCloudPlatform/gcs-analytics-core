@@ -27,11 +27,19 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.api.gax.rpc.UnimplementedException;
+import com.google.auth.Credentials;
+import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
+import com.google.cloud.storage.BlobId;
+import com.google.cloud.storage.Storage;
+import com.google.cloud.storage.StorageBatch;
+import com.google.cloud.storage.StorageBatchResult;
+import com.google.cloud.storage.StorageException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -39,7 +47,9 @@ import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -600,6 +610,86 @@ class HierarchicalNamespaceStrategyImplTest {
     order.verify(mockClient).listObjectsPage(rootFolder, secondPageOptions);
     order.verify(mockClient).deleteObject(secondPageFile);
     order.verify(mockClient).deleteFolder(rootFolder);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void deleteDirectory_recursiveClientSideHttpOutageAcrossPages_sharesRetryBudgetAcrossSlices() {
+    Storage mockStorage = mock(Storage.class);
+    StorageBatch batch = mock(StorageBatch.class);
+    StorageBatchResult<Boolean> unsetResult = mock(StorageBatchResult.class);
+    when(unsetResult.completed()).thenReturn(false);
+    when(mockStorage.batch()).thenReturn(batch);
+    when(batch.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(unsetResult);
+    doThrow(new StorageException(503, "Unavailable")).when(batch).submit();
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenThrow(new StorageException(503, "Still unavailable"));
+
+    GcsItemId rootFolder = createGcsItemId("root/");
+    GcsClientOptions clientOptions =
+        GcsClientOptions.builder().setBatchThreads(0).setMaxRequestsPerBatch(2).build();
+    GcsFileSystemOptions fsOptions =
+        GcsFileSystemOptions.builder()
+            .setHnsRecursiveDeleteEnabled(false)
+            .setGcsClientOptions(clientOptions)
+            .build();
+    GcsClientImpl client =
+        new GcsClientImpl(
+            clientOptions,
+            Executors::newSingleThreadExecutor,
+            new Telemetry(Collections.emptyList()),
+            new AnalyticsCacheManager(GcsCacheOptions.builder().build())
+                .getBucketPropertiesCache()) {
+          @Override
+          protected Storage createStorage(Optional<Credentials> credentials) {
+            return mockStorage;
+          }
+
+          @Override
+          protected Storage createGrpcStorage(Optional<Credentials> credentials) {
+            return mockStorage;
+          }
+
+          @Override
+          public GcsListPage<GcsItemInfo> listObjectsPage(
+              GcsItemId prefix, GcsListOptions listOptions) {
+            if (listOptions.getPageToken().isEmpty()) {
+              return GcsListPage.<GcsItemInfo>builder()
+                  .setItems(
+                      List.of(
+                          objectInfo(itemIdWithGen("root/a.txt", 21L)),
+                          objectInfo(itemIdWithGen("root/b.txt", 22L))))
+                  .setNextPageToken("page-2")
+                  .build();
+            }
+            return GcsListPage.<GcsItemInfo>builder()
+                .setItems(
+                    List.of(
+                        objectInfo(itemIdWithGen("root/c.txt", 23L)),
+                        objectInfo(itemIdWithGen("root/d.txt", 24L))))
+                .build();
+          }
+
+          @Override
+          public List<GcsItemInfo> listFolders(GcsItemId prefix) {
+            throw new AssertionError("listFolders should not run after object deletes fail");
+          }
+        };
+    HierarchicalNamespaceStrategyImpl realClientStrategy =
+        new HierarchicalNamespaceStrategyImpl(client, fsOptions);
+
+    try {
+      assertThrows(
+          IOException.class,
+          () -> realClientStrategy.deleteDirectory(folderInfo(rootFolder), true));
+    } finally {
+      client.close();
+    }
+
+    verify(mockStorage, times(2)).batch();
+    verify(batch, times(2)).submit();
+    verify(mockStorage, times(1)).delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
   }
 
   @ParameterizedTest
