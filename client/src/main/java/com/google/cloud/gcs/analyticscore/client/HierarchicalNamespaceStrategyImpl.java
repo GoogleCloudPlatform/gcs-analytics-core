@@ -20,6 +20,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
@@ -137,6 +138,18 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
     }
     // DeleteFolderRecursive does not accept bucket IDs; always clear HNS buckets client-side.
     deleteHnsSubtreeClientSide(bucketId, /* includeRootFolder= */ false);
+  }
+
+  @Override
+  public void renameDirectory(GcsItemId srcDirId, GcsItemId dstDirId) throws IOException {
+    RenameUtil.NormalizedDirectoryRename rename =
+        RenameUtil.validateAndNormalizeDirectoryRename(srcDirId, dstDirId);
+    GcsItemId normalizedSrcDir = rename.getSrcDirId();
+    if (Thread.currentThread().isInterrupted()) {
+      throw new InterruptedIOException(
+          "Interrupted before renaming folder " + UriUtil.getStringPath(normalizedSrcDir));
+    }
+    gcsClient.renameFolder(normalizedSrcDir, rename.getDstDirId());
   }
 
   private void deleteDirectoryNonRecursive(GcsItemId dirId) throws IOException {

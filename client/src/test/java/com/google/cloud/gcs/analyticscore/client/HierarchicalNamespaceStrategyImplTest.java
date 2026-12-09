@@ -709,6 +709,108 @@ class HierarchicalNamespaceStrategyImplTest {
     verify(mockClient, never()).deleteFolder(rootFolder);
   }
 
+  @Test
+  void renameDirectory_validAndSpacePaddedFolderIds_delegatesNormalizedToRenameFolder()
+      throws IOException {
+    strategy.renameDirectory(itemIdWithGen("a/src", 5L), createGcsItemId("a/dst"));
+    strategy.renameDirectory(createGcsItemId(" dir/"), createGcsItemId("dir /"));
+
+    verify(mockClient).renameFolder(createGcsItemId("a/src/"), createGcsItemId("a/dst/"));
+    verify(mockClient).renameFolder(createGcsItemId(" dir/"), createGcsItemId("dir /"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {".", "..", "a/./b/", "a/../b/"})
+  void renameDirectory_dotSegmentInSourceOrDestination_throwsIOExceptionWithoutCallingClient(
+      String invalidPath) {
+    IOException srcEx =
+        assertThrows(
+            IOException.class,
+            () ->
+                strategy.renameDirectory(createGcsItemId(invalidPath), createGcsItemId("clean/")));
+    assertThat(srcEx).hasMessageThat().contains("source contains '.' or '..' path segment");
+
+    IOException dstEx =
+        assertThrows(
+            IOException.class,
+            () ->
+                strategy.renameDirectory(createGcsItemId("clean/"), createGcsItemId(invalidPath)));
+    assertThat(dstEx).hasMessageThat().contains("destination contains '.' or '..' path segment");
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"/", "/dst/", "a//", "a//b/"})
+  void renameDirectory_malformedDestinationSlashes_throwsIllegalArgumentException(
+      String invalidDst) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId("clean/"), createGcsItemId(invalidDst)));
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"/", "/src/", "a//", "a//b/"})
+  void renameDirectory_malformedSourceSlashes_throwsIllegalArgumentException(String invalidSrc) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId(invalidSrc), createGcsItemId("clean/")));
+    verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  void renameDirectory_sameDirectory_throwsIllegalArgumentException() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId("src"), itemIdWithGen("src/", 5L)));
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"src/sub/", "src/a/b"})
+  void renameDirectory_destinationInsideSource_throwsIllegalArgumentException(String nestedDst) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId("src/"), createGcsItemId(nestedDst)));
+    verifyNoInteractions(mockClient);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"top/", "top/sub"})
+  void renameDirectory_destinationIsParentOfSource_throwsIllegalArgumentException(
+      String parentDst) {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            strategy.renameDirectory(createGcsItemId("top/sub/deep/"), createGcsItemId(parentDst)));
+    verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  void renameDirectory_crossBucket_throwsIllegalArgumentException() {
+    GcsItemId otherBucketDst =
+        GcsItemId.builder().setBucketName("other-bucket").setObjectName("dst/").build();
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> strategy.renameDirectory(createGcsItemId("src/"), otherBucketDst));
+    verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  void renameDirectory_interruptedBeforeRenameFolder_throwsInterruptedIOException() {
+    Thread.currentThread().interrupt();
+    boolean stillInterrupted;
+    try {
+      assertThrows(
+          InterruptedIOException.class,
+          () -> strategy.renameDirectory(createGcsItemId("src/"), createGcsItemId("dst/")));
+    } finally {
+      stillInterrupted = Thread.interrupted();
+    }
+    assertThat(stillInterrupted).isTrue();
+    verifyNoInteractions(mockClient);
+  }
+
   private HierarchicalNamespaceStrategyImpl createSyncStrategy(boolean recursiveDeleteEnabled) {
     return new HierarchicalNamespaceStrategyImpl(
         mockClient,

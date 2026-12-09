@@ -557,4 +557,31 @@ class UriUtilTest {
     assertThat(UriUtil.directoryDepth(GcsItemId.builder().setBucketName(TEST_BUCKET).build()))
         .isEqualTo(0);
   }
+
+  @Test
+  void isSubdirectory_sameBucketAndBoundaryCases_returnsExpectedResult() {
+    GcsItemId bucket = bucketId(TEST_BUCKET);
+    GcsItemId otherBucket = bucketId("other-bucket");
+    GcsItemId dirA = objectId("a/");
+    GcsItemId otherBucketChild =
+        GcsItemId.builder().setBucketName("other-bucket").setObjectName("a/sub/").build();
+
+    assertThat(UriUtil.isSubdirectory(dirA, objectId("a/sub/file"))).isTrue();
+    assertThat(UriUtil.isSubdirectory(bucket, dirA)).isTrue();
+    assertThat(UriUtil.isSubdirectory(dirA, dirA)).isFalse();
+    assertThat(UriUtil.isSubdirectory(dirA, objectId("ab/"))).isFalse();
+    assertThat(UriUtil.isSubdirectory(dirA, bucket)).isFalse();
+    assertThat(UriUtil.isSubdirectory(bucket, bucket)).isFalse();
+    assertThat(UriUtil.isSubdirectory(dirA, otherBucketChild)).isFalse();
+    assertThat(UriUtil.isSubdirectory(GcsItemId.ROOT, bucket)).isFalse();
+    assertThat(UriUtil.isSubdirectory(otherBucket, GcsItemId.ROOT)).isFalse();
+  }
+
+  private static GcsItemId bucketId(String bucket) {
+    return GcsItemId.builder().setBucketName(bucket).build();
+  }
+
+  private static GcsItemId objectId(String objectName) {
+    return GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(objectName).build();
+  }
 }
