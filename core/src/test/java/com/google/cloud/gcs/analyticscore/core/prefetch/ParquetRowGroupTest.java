@@ -183,6 +183,28 @@ class ParquetRowGroupTest {
   }
 
   @Test
+  void findChunkWithDictionaryPageEnclosing_rangeInsideDictionaryPage_returnsThatChunk() {
+    ParquetColumnChunk category = dictionaryEncodedColumnChunk("category", 150, 50, 170);
+    ParquetRowGroup group = rowGroup(0, columnChunk("id", 100, 50), category);
+
+    assertThat(group.findChunkWithDictionaryPageEnclosing(150, 170)).hasValue(category);
+  }
+
+  @Test
+  void findChunkWithDictionaryPageEnclosing_rangeRunningIntoDataPages_returnsEmpty() {
+    ParquetRowGroup group = rowGroup(0, dictionaryEncodedColumnChunk("category", 150, 50, 170));
+
+    assertThat(group.findChunkWithDictionaryPageEnclosing(150, 171)).isEmpty();
+  }
+
+  @Test
+  void findChunkWithDictionaryPageEnclosing_rangeStartingBeforeFirstChunk_returnsEmpty() {
+    ParquetRowGroup group = rowGroup(0, dictionaryEncodedColumnChunk("category", 150, 50, 170));
+
+    assertThat(group.findChunkWithDictionaryPageEnclosing(140, 160)).isEmpty();
+  }
+
+  @Test
   void findDataPageRangeAt_positionInDataPage_returnsChunkDataPageRange() {
     ParquetRowGroup group = rowGroup(0, dictionaryEncodedColumnChunk("category", 150, 50, 170));
 

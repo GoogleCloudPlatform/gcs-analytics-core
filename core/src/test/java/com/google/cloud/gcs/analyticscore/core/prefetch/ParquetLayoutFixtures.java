@@ -48,7 +48,11 @@ final class ParquetLayoutFixtures {
     return ParquetRowGroup.create(index, ImmutableList.copyOf(columnChunks));
   }
 
+  /** Returns a layout whose footer starts where the last row group ends. */
   static ParquetFileLayout layout(ParquetRowGroup... rowGroups) {
-    return ParquetFileLayout.create(/* schemaFingerprint= */ 7L, ImmutableList.copyOf(rowGroups));
+    long footerStartOffset =
+        rowGroups.length == 0 ? 0 : rowGroups[rowGroups.length - 1].getEndOffset();
+    return ParquetFileLayout.create(
+        /* schemaFingerprint= */ 7L, ImmutableList.copyOf(rowGroups), footerStartOffset);
   }
 }
