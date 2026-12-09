@@ -32,8 +32,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class GcsFileSystemOptionsTest {
 
-  private static final String MARKER_FILE_PATTERN_KEY =
-      "fs.gs.analytics-core.directory.marker-file-pattern";
+  private static final String MARKER_FILE_PATTERN_KEY = "fs.gs.analytics-core.marker.file.pattern";
 
   private static final long KB = 1024L;
   private static final long MB = 1024L * KB;

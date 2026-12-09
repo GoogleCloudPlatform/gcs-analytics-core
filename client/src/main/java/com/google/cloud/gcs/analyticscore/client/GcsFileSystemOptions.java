@@ -42,8 +42,7 @@ public abstract class GcsFileSystemOptions {
   private static final String BUCKET_DELETE_ENABLE_KEY = "analytics-core.bucket.delete.enable";
   private static final String HNS_RECURSIVE_DELETE_ENABLE_KEY =
       "analytics-core.hierarchical.namespace.recursive-delete.enable";
-  private static final String MARKER_FILE_PATTERN_KEY =
-      "analytics-core.directory.marker-file-pattern";
+  private static final String MARKER_FILE_PATTERN_KEY = "analytics-core.marker.file.pattern";
 
   /**
    * Cloud Storage client to use.
@@ -123,6 +122,9 @@ public abstract class GcsFileSystemOptions {
    * against the full relative path of non-directory objects under the renamed source directory.
    *
    * <p>Defaults to {@link Optional#empty()}. Ignored on hierarchical namespace (HNS) buckets.
+   *
+   * <p>The key of this option, {@code analytics-core.marker.file.pattern}, is named after {@code
+   * fs.gs.marker.file.pattern} in hadoop-connectors.
    */
   @Memoized
   public Optional<Pattern> getMarkerFilePattern() {
