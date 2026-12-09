@@ -23,6 +23,7 @@ import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.BlobInfo;
 import com.google.cloud.storage.Bucket;
 import com.google.cloud.storage.Storage;
+import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.StorageOptions;
 import com.google.common.base.CharMatcher;
 import com.google.common.collect.ImmutableMap;
@@ -62,7 +63,6 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 // TODO: Setup buckets and test data as part of setup on place of relying on existing bucket.
-// TODO: Add integration tests for GcsClient#moveObject once GcsFileSystemImpl uses it.
 class GcsFileSystemImplIntegrationTest {
 
     private static final String GCS_INTEGRATION_TEST_BUCKET_PROPERTY = "gcs.integration.test.bucket";
@@ -1604,6 +1604,80 @@ class GcsFileSystemImplIntegrationTest {
         }
     }
 
+    @Test
+    @EnabledIfSystemProperty(named = GCS_INTEGRATION_TEST_BUCKET_PROPERTY, matches = ".+")
+    void moveObject_sameBucketAndPreconditions_movesAndEnforcesGenerations() throws IOException {
+        String bucket = System.getProperty(GCS_INTEGRATION_TEST_BUCKET_PROPERTY);
+        String prefix = "it-client-move-" + UUID.randomUUID() + "/";
+        String srcName = prefix + "src.txt";
+        String dstName = prefix + "dst.txt";
+        String existingDstName = prefix + "existing.txt";
+        createBlobForCleanup(bucket, srcName, TEST_FILE_CONTENT);
+        createBlobForCleanup(bucket, existingDstName, TEST_FILE_CONTENT);
+        blobsToDelete.add(BlobId.of(bucket, dstName));
+        GcsClient gcsClient = gcsFileSystem.getGcsClient();
+
+        GcsItemId srcId = GcsItemId.builder().setBucketName(bucket).setObjectName(srcName).build();
+        long srcGen = gcsClient.getGcsItemInfo(srcId).getContentGeneration().orElseThrow();
+        GcsItemId staleSrcId = itemIdWithGeneration(bucket, srcName, srcGen + 1);
+        GcsItemId dstZeroId = itemIdWithGeneration(bucket, dstName, 0L);
+        GcsItemId existingDstZeroId = itemIdWithGeneration(bucket, existingDstName, 0L);
+
+        assertThrows(
+                FileAlreadyExistsException.class,
+                () -> gcsClient.moveObject(srcId, existingDstZeroId));
+        // A stale source generation must stay a plain 412: RenameUtil tells it apart from an
+        // existing destination and from a missing source.
+        IOException staleGenerationFailure =
+                assertThrows(IOException.class, () -> gcsClient.moveObject(staleSrcId, dstZeroId));
+        assertThat(staleGenerationFailure).isNotInstanceOf(FileAlreadyExistsException.class);
+        assertThat(staleGenerationFailure).isNotInstanceOf(FileNotFoundException.class);
+        assertThat(
+                        GcsExceptionUtil.getStorageException(staleGenerationFailure)
+                                .map(StorageException::getCode))
+                .hasValue(412);
+        assertThat(storage.get(BlobId.of(bucket, srcName))).isNotNull();
+
+        GcsItemId srcWithGen = itemIdWithGeneration(bucket, srcName, srcGen);
+        gcsClient.moveObject(srcWithGen, dstZeroId);
+
+        assertThat(storage.get(BlobId.of(bucket, srcName))).isNull();
+        assertThat(storage.readAllBytes(BlobId.of(bucket, dstName))).isEqualTo(TEST_FILE_CONTENT);
+        assertThrows(
+                FileNotFoundException.class, () -> gcsClient.moveObject(srcWithGen, dstZeroId));
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = GCS_INTEGRATION_TEST_BUCKET_PROPERTY, matches = ".+")
+    void moveObjectWithRetryRecovery_replayedWithListedInfo_recoversWithoutError()
+            throws IOException {
+        String bucket = System.getProperty(GCS_INTEGRATION_TEST_BUCKET_PROPERTY);
+        String prefix = "it-client-move-replay-" + UUID.randomUUID() + "/";
+        String srcName = prefix + "src.txt";
+        String dstName = prefix + "dst.txt";
+        createBlobForCleanup(bucket, srcName, TEST_FILE_CONTENT);
+        blobsToDelete.add(BlobId.of(bucket, dstName));
+        GcsClient gcsClient = gcsFileSystem.getGcsClient();
+        GcsItemId prefixId =
+                GcsItemId.builder().setBucketName(bucket).setObjectName(prefix).build();
+        GcsItemId dstId = GcsItemId.builder().setBucketName(bucket).setObjectName(dstName).build();
+        // List the source as a directory rename does, so that its checksums come from a listing.
+        List<GcsItemInfo> listedItems =
+                gcsClient
+                        .listObjectsPage(prefixId, FlatNamespaceStrategyImpl.RENAME_LIST_OPTIONS)
+                        .getItems();
+        assertThat(listedItems).hasSize(1);
+        GcsItemInfo listedSrcInfo = listedItems.get(0);
+
+        RenameUtil.moveObjectWithRetryRecovery(gcsClient, listedSrcInfo, dstId);
+        // Replay the move with the same listed info, as a retry after a lost response does: the
+        // source is gone, and the checksums of the destination are read with a get.
+        RenameUtil.moveObjectWithRetryRecovery(gcsClient, listedSrcInfo, dstId);
+
+        assertThat(storage.get(BlobId.of(bucket, srcName))).isNull();
+        assertThat(storage.readAllBytes(BlobId.of(bucket, dstName))).isEqualTo(TEST_FILE_CONTENT);
+    }
+
     private static URI gcsUri(String bucket, String path) {
         return URI.create("gs://" + bucket + "/" + path);
     }
@@ -1612,6 +1686,14 @@ class GcsFileSystemImplIntegrationTest {
         BlobId blobId = BlobId.of(bucket, objectName);
         blobsToDelete.add(blobId);
         storage.create(BlobInfo.newBuilder(blobId).build(), content);
+    }
+
+    private static GcsItemId itemIdWithGeneration(String bucket, String objectName, long generation) {
+        return GcsItemId.builder()
+                .setBucketName(bucket)
+                .setObjectName(objectName)
+                .setContentGeneration(generation)
+                .build();
     }
 
     private void registerFolderForCleanup(String bucket, String folderName) {

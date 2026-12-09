@@ -159,7 +159,9 @@ public class GcsFileSystemImpl implements GcsFileSystem {
                     telemetry,
                     cacheManager.getBucketPropertiesCache(),
                     fileSystemOptions.getGcsAuthOptions()));
-    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
+    this.flatStrategy =
+        new FlatNamespaceStrategyImpl(
+            this.gcsClient, this.fileSystemOptions, /* markerFilePattern= */ Optional.empty());
     this.hnsStrategy =
         new HierarchicalNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
   }
@@ -193,7 +195,9 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     this.statusExecutorServiceSupplier = initializeStatusExecutionServiceSupplier();
     this.telemetry = telemetry;
     this.cacheManager = cacheManager;
-    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
+    this.flatStrategy =
+        new FlatNamespaceStrategyImpl(
+            this.gcsClient, this.fileSystemOptions, /* markerFilePattern= */ Optional.empty());
     this.hnsStrategy =
         new HierarchicalNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
   }
