@@ -32,6 +32,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.IntFunction;
 import javax.annotation.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A {@link VectoredSeekableByteChannel} decorator that orchestrates {@link FormatOptimizer}s to
@@ -39,8 +41,11 @@ import javax.annotation.Nullable;
  */
 public class SmartReadChannel implements VectoredSeekableByteChannel {
 
+  private static final Logger LOG = LoggerFactory.getLogger(SmartReadChannel.class);
+
   private final VectoredSeekableByteChannel delegate;
   private final ImmutableList<FormatOptimizer> optimizers;
+  @Nullable private boolean[] afterReadFailureLogged;
 
   private SmartReadChannel(
       VectoredSeekableByteChannel delegate,
@@ -94,6 +99,7 @@ public class SmartReadChannel implements VectoredSeekableByteChannel {
       int bytesRead = optimizer.read(position, dst, delegate);
       if (bytesRead > 0) {
         delegate.position(position + bytesRead);
+        notifyAfterRead(optimizer, position, bytesRead);
         return bytesRead;
       }
       if (bytesRead < 0) {
@@ -103,7 +109,43 @@ public class SmartReadChannel implements VectoredSeekableByteChannel {
         delegate.position(position);
       }
     }
-    return delegate.read(dst);
+    int bytesRead = delegate.read(dst);
+    if (bytesRead > 0) {
+      notifyAfterRead(/* servingOptimizer= */ null, position, bytesRead);
+    }
+    return bytesRead;
+  }
+
+  private void notifyAfterRead(
+      @Nullable FormatOptimizer servingOptimizer, long position, int bytesRead) {
+    for (int i = 0; i < optimizers.size(); i++) {
+      FormatOptimizer optimizer = optimizers.get(i);
+      if (optimizer == servingOptimizer) {
+        continue;
+      }
+      try {
+        optimizer.afterRead(position, bytesRead, delegate);
+      } catch (RuntimeException e) {
+        logAfterReadFailureOnce(i, e);
+      }
+    }
+  }
+
+  /**
+   * Logs the first failure of each optimizer, so a failure on every read does not flood the log.
+   */
+  private void logAfterReadFailureOnce(int optimizerIndex, RuntimeException failure) {
+    if (afterReadFailureLogged == null) {
+      afterReadFailureLogged = new boolean[optimizers.size()];
+    }
+    if (afterReadFailureLogged[optimizerIndex]) {
+      return;
+    }
+    afterReadFailureLogged[optimizerIndex] = true;
+    LOG.warn(
+        "{} failed after a completed read; the read is not affected",
+        optimizers.get(optimizerIndex).getClass().getSimpleName(),
+        failure);
   }
 
   @Override
@@ -111,7 +153,7 @@ public class SmartReadChannel implements VectoredSeekableByteChannel {
       throws IOException {
     List<GcsObjectRange> remainingRanges = ranges;
     for (FormatOptimizer optimizer : optimizers) {
-      remainingRanges = optimizer.readVectored(remainingRanges, allocate);
+      remainingRanges = optimizer.readVectored(remainingRanges, allocate, delegate);
       if (remainingRanges.isEmpty()) {
         return;
       }
