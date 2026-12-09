@@ -1450,6 +1450,7 @@ class GcsClientImpl implements GcsClient {
   // per-item retry fallback below and the Storage#batch() caveat in CONFIGURATION.md.
   @Override
   public void deleteObjects(List<GcsItemId> itemIds) throws IOException {
+    checkNotNull(itemIds, "itemIds must not be null");
     deleteObjects(itemIds, new DeleteUtil.DeleteRetryBudget());
   }
 
@@ -1460,7 +1461,6 @@ class GcsClientImpl implements GcsClient {
    */
   void deleteObjects(List<GcsItemId> itemIds, DeleteUtil.DeleteRetryBudget retryBudget)
       throws IOException {
-    checkNotNull(itemIds, "itemIds must not be null");
     checkNotNull(retryBudget, "retryBudget must not be null");
     int maxBatchSize = clientOptions.getMaxRequestsPerBatch();
     if (itemIds.isEmpty() || maxBatchSize <= 1 || !supportsBatchRequests()) {
