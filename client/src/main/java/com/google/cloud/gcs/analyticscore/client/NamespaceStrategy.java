@@ -129,10 +129,17 @@ interface NamespaceStrategy {
       throws IOException;
 
   /**
-   * Returns whether renaming an object or directory should repair an implicit source parent
-   * directory with a 0-byte marker.
+   * Returns whether deletes and renames should repair an implicit parent directory with a 0-byte
+   * marker (see {@link GcsFileSystemOptions#isAutoRepairImplicitDirectoriesEnabled()}). Always
+   * {@code false} on hierarchical namespace buckets.
    */
-  boolean shouldRepairImplicitParentDirectory();
+  boolean shouldAutoRepairImplicitDirectories();
+
+  /** Deletes the directory described by {@code dirInfo}, recursively or only when empty. */
+  void deleteDirectory(GcsItemInfo dirInfo, boolean recursive) throws IOException;
+
+  /** Checks emptiness ({@code recursive=false}) or deletes all contents inside {@code bucketId}. */
+  void deleteBucketContents(GcsItemId bucketId, boolean recursive) throws IOException;
 
   /**
    * Renames an existing directory (and all of its contents) to a destination directory within the
@@ -144,15 +151,28 @@ interface NamespaceStrategy {
    * object is moved with a precondition that its destination object does not exist, so only
    * clashing object names fail and the two directories end up partly merged.
    *
+   * <p>On flat-namespace buckets the rename is not atomic: the objects are moved one by one, and
+   * nothing is rolled back when a move fails. As in hadoop-connectors, a failed move does not stop
+   * the other moves of its phase: they are all attempted, and the first failure is then thrown with
+   * later failures suppressed. Marker files, which are moved in a second phase, are not moved after
+   * such a failure. The directory is then left split between the source and the destination. On
+   * hierarchical namespace buckets the folder is renamed by one folder rename operation.
+   *
    * @param srcDirId the existing source directory identifier (with or without a trailing {@code
    *     "/"})
    * @param dstDirId the target destination directory identifier (with or without a trailing {@code
    *     "/"})
    * @throws IllegalArgumentException if either identifier is not a valid directory identifier, if
-   *     they are in different buckets, if both name the same directory, or if the destination is
-   *     inside the source
+   *     they are in different buckets, if both name the same directory, or if one directory is
+   *     inside the other
+   * @throws FileNotFoundException if the source directory does not exist
+   * @throws FileAlreadyExistsException if the destination directory already exists or, on
+   *     flat-namespace buckets, if an object already exists at one of the destination paths
+   * @throws AccessDeniedException if the caller lacks the required GCS permissions
+   * @throws InterruptedIOException if the calling thread is interrupted; its interrupt status stays
+   *     set
    * @throws IOException if either path has a {@code "."} or {@code ".."} segment, or if the
-   *     directory cannot be renamed
+   *     directory cannot be renamed for another reason
    */
   void renameDirectory(GcsItemId srcDirId, GcsItemId dstDirId) throws IOException;
 }

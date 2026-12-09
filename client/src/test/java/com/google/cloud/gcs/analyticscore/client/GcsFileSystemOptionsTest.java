@@ -32,8 +32,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class GcsFileSystemOptionsTest {
 
-  private static final String IMPLICIT_REPAIR_KEY =
-      "fs.gs.analytics-core.directory.implicit-repair.enable";
   private static final String MARKER_FILE_PATTERN_KEY =
       "fs.gs.analytics-core.directory.marker-file-pattern";
 
@@ -95,6 +93,8 @@ class GcsFileSystemOptionsTest {
     assertThat(options.isHnsApiEnabled()).isTrue();
     assertThat(options.isCreateItemsConflictCheckEnabled()).isTrue();
     assertThat(options.isAutoRepairImplicitDirectoriesEnabled()).isTrue();
+    assertThat(options.isBucketDeleteEnabled()).isFalse();
+    assertThat(options.isHnsRecursiveDeleteEnabled()).isTrue();
     assertThat(options.getMarkerFilePattern()).isEmpty();
 
     GcsCacheOptions cacheOptions = options.getGcsCacheOptions();
@@ -173,6 +173,9 @@ class GcsFileSystemOptionsTest {
     properties.put("fs.gs.analytics-core.hierarchical.namespace.enable", null);
     properties.put("fs.gs.analytics-core.metadata.lookup.parallel.enable", "  ");
     properties.put("fs.gs.analytics-core.create.items.conflict.check.enable", "");
+    properties.put("fs.gs.analytics-core.implicit.dir.repair.enable", "  ");
+    properties.put("fs.gs.analytics-core.bucket.delete.enable", null);
+    properties.put("fs.gs.analytics-core.hierarchical.namespace.recursive-delete.enable", "");
 
     // Act
     GcsFileSystemOptions options = GcsFileSystemOptions.createFromOptions(properties, "fs.gs.");
@@ -183,6 +186,24 @@ class GcsFileSystemOptionsTest {
     assertThat(options.isHnsApiEnabled()).isTrue();
     assertThat(options.isMetadataLookupParallelEnabled()).isTrue();
     assertThat(options.isCreateItemsConflictCheckEnabled()).isTrue();
+    assertThat(options.isAutoRepairImplicitDirectoriesEnabled()).isTrue();
+    assertThat(options.isBucketDeleteEnabled()).isFalse();
+    assertThat(options.isHnsRecursiveDeleteEnabled()).isTrue();
+  }
+
+  @Test
+  void createFromOptions_withDeleteOptionsSet_parsesExplicitValues() {
+    ImmutableMap<String, String> properties =
+        ImmutableMap.of(
+            "fs.gs.analytics-core.implicit.dir.repair.enable", " false ",
+            "fs.gs.analytics-core.bucket.delete.enable", " TRUE ",
+            "fs.gs.analytics-core.hierarchical.namespace.recursive-delete.enable", " false ");
+
+    GcsFileSystemOptions options = GcsFileSystemOptions.createFromOptions(properties, "fs.gs.");
+
+    assertThat(options.isAutoRepairImplicitDirectoriesEnabled()).isFalse();
+    assertThat(options.isBucketDeleteEnabled()).isTrue();
+    assertThat(options.isHnsRecursiveDeleteEnabled()).isFalse();
   }
 
   @Test
@@ -244,24 +265,6 @@ class GcsFileSystemOptionsTest {
 
     // Assert
     assertThat(options.getClientType()).isEqualTo(GcsFileSystemOptions.ClientType.HTTP_CLIENT);
-  }
-
-  @Test
-  void createFromOptions_implicitRepairDisabled_parsesTrimmedValue() {
-    GcsFileSystemOptions options =
-        GcsFileSystemOptions.createFromOptions(
-            ImmutableMap.of(IMPLICIT_REPAIR_KEY, " false "), "fs.gs.");
-
-    assertThat(options.isAutoRepairImplicitDirectoriesEnabled()).isFalse();
-  }
-
-  @Test
-  void createFromOptions_blankImplicitRepair_retainsDefault() {
-    GcsFileSystemOptions options =
-        GcsFileSystemOptions.createFromOptions(
-            ImmutableMap.of(IMPLICIT_REPAIR_KEY, "   "), "fs.gs.");
-
-    assertThat(options.isAutoRepairImplicitDirectoriesEnabled()).isTrue();
   }
 
   @Test

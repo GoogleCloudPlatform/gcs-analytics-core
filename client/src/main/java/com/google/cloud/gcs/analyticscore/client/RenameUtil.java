@@ -71,7 +71,7 @@ final class RenameUtil {
    * @throws NullPointerException if either ID is {@code null}
    * @throws IllegalArgumentException if either ID is not a valid directory ID (see {@link
    *     UriUtil#validateDirectoryItemId}), if the IDs are in different buckets, if both name the
-   *     same directory, or if the destination is inside the source
+   *     same directory, or if one directory is inside the other
    * @throws IOException if either path has a {@code "."} or {@code ".."} segment
    */
   static NormalizedDirectoryRename validateAndNormalizeDirectoryRename(
@@ -107,6 +107,14 @@ final class RenameUtil {
     checkArgument(
         !UriUtil.isSubdirectory(normalizedSrcDir, normalizedDstDir),
         "Cannot rename a directory to a subdirectory of itself: %s -> %s",
+        normalizedSrcDir,
+        normalizedDstDir);
+    // A parent of the source exists whenever the source does, so it can never be a new name. On
+    // flat-namespace buckets such a rename would also move objects onto paths of other objects
+    // that are still waiting to be moved.
+    checkArgument(
+        !UriUtil.isSubdirectory(normalizedDstDir, normalizedSrcDir),
+        "Cannot rename a directory to one of its parent directories: %s -> %s",
         normalizedSrcDir,
         normalizedDstDir);
     return new NormalizedDirectoryRename(normalizedSrcDir, normalizedDstDir);
@@ -155,6 +163,11 @@ final class RenameUtil {
    * Moves {@code srcItemInfo} to {@code dstId} with {@code dstGen=0L} (enabling GCS SDK retries and
    * overwrite protection) and recovers from lost-response retries when destination checksum
    * verification proves the earlier attempt already moved the object.
+   *
+   * <p>Recovery compares checksums only. Objects with the same content have the same checksums, and
+   * all 0-byte objects (such as directory placeholders and empty marker files) share one checksum.
+   * Recovery therefore also accepts a destination that another writer created with the same content
+   * as the source; the destination holds the same bytes either way.
    */
   static void moveObjectWithRetryRecovery(
       GcsClient gcsClient, GcsItemInfo srcItemInfo, GcsItemId dstId) throws IOException {
@@ -196,14 +209,13 @@ final class RenameUtil {
   }
 
   /**
-   * Returns the positive content generation of {@code itemInfo}, taken from the item or else from
-   * its ID.
+   * Returns the positive content generation of {@code itemInfo}, taken from its ID or else from the
+   * item, as {@link DeleteUtil#itemIdWithPositiveGeneration} does. A generation that is not
+   * positive counts as absent on either side, so that it never hides a positive generation on the
+   * other side.
    */
   private static Optional<Long> positiveGeneration(GcsItemInfo itemInfo) {
-    return itemInfo
-        .getContentGeneration()
-        .or(() -> itemInfo.getItemId().getContentGeneration())
-        .filter(gen -> gen > 0L);
+    return DeleteUtil.itemIdWithPositiveGeneration(itemInfo).getContentGeneration();
   }
 
   /**

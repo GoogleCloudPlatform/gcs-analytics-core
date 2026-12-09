@@ -38,7 +38,10 @@ public abstract class GcsFileSystemOptions {
   private static final String CREATE_ITEMS_CONFLICT_CHECK_ENABLE_KEY =
       "analytics-core.create.items.conflict.check.enable";
   private static final String AUTO_REPAIR_IMPLICIT_DIRECTORIES_ENABLE_KEY =
-      "analytics-core.directory.implicit-repair.enable";
+      "analytics-core.implicit.dir.repair.enable";
+  private static final String BUCKET_DELETE_ENABLE_KEY = "analytics-core.bucket.delete.enable";
+  private static final String HNS_RECURSIVE_DELETE_ENABLE_KEY =
+      "analytics-core.hierarchical.namespace.recursive-delete.enable";
   private static final String MARKER_FILE_PATTERN_KEY =
       "analytics-core.directory.marker-file-pattern";
 
@@ -87,10 +90,27 @@ public abstract class GcsFileSystemOptions {
 
   /**
    * Returns whether deleting or renaming an item on a flat-namespace bucket performs a best-effort
-   * repair of an implicit source parent directory by creating a 0-byte placeholder marker (default
-   * {@code true}). Ignored on HNS buckets.
+   * repair of an implicit parent directory by creating a 0-byte placeholder marker (default {@code
+   * true}). Only the immediate parent directory of the deleted item or of the rename source is
+   * repaired. Ignored on HNS buckets.
+   *
+   * <p>This option and its key, {@code analytics-core.implicit.dir.repair.enable}, are named after
+   * {@code isAutoRepairImplicitDirectoriesEnabled} and {@code fs.gs.implicit.dir.repair.enable} in
+   * hadoop-connectors.
    */
   public abstract boolean isAutoRepairImplicitDirectoriesEnabled();
+
+  /**
+   * Returns whether {@link GcsFileSystem#delete} deletes the bucket resource itself after checking
+   * or clearing its contents (default {@code false}).
+   */
+  public abstract boolean isBucketDeleteEnabled();
+
+  /**
+   * Returns whether recursive directory deletes on HNS buckets use the Storage Control {@code
+   * DeleteFolderRecursive} operation (default {@code true}) rather than client-side deletion.
+   */
+  public abstract boolean isHnsRecursiveDeleteEnabled();
 
   @Nullable
   abstract String getRawMarkerFilePattern();
@@ -123,6 +143,8 @@ public abstract class GcsFileSystemOptions {
         .setMetadataLookupParallelEnabled(true)
         .setCreateItemsConflictCheckEnabled(true)
         .setAutoRepairImplicitDirectoriesEnabled(true)
+        .setBucketDeleteEnabled(false)
+        .setHnsRecursiveDeleteEnabled(true)
         .setRawMarkerFilePattern(null)
         .setGcsAuthOptions(GcsAuthOptions.builder().build())
         .setGcsClientOptions(GcsClientOptions.builder().build())
@@ -169,6 +191,13 @@ public abstract class GcsFileSystemOptions {
             analyticsCoreOptions, prefix + AUTO_REPAIR_IMPLICIT_DIRECTORIES_ENABLE_KEY)
         .map(Boolean::parseBoolean)
         .ifPresent(optionsBuilder::setAutoRepairImplicitDirectoriesEnabled);
+    ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + BUCKET_DELETE_ENABLE_KEY)
+        .map(Boolean::parseBoolean)
+        .ifPresent(optionsBuilder::setBucketDeleteEnabled);
+    ConfigurationUtil.getTrimmedValue(
+            analyticsCoreOptions, prefix + HNS_RECURSIVE_DELETE_ENABLE_KEY)
+        .map(Boolean::parseBoolean)
+        .ifPresent(optionsBuilder::setHnsRecursiveDeleteEnabled);
     Optional<String> markerFilePattern =
         ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + MARKER_FILE_PATTERN_KEY);
     markerFilePattern.ifPresent(optionsBuilder::setMarkerFilePattern);
@@ -216,6 +245,10 @@ public abstract class GcsFileSystemOptions {
 
     public abstract Builder setAutoRepairImplicitDirectoriesEnabled(
         boolean isAutoRepairImplicitDirectoriesEnabled);
+
+    public abstract Builder setBucketDeleteEnabled(boolean isBucketDeleteEnabled);
+
+    public abstract Builder setHnsRecursiveDeleteEnabled(boolean isHnsRecursiveDeleteEnabled);
 
     abstract Builder setRawMarkerFilePattern(@Nullable String rawMarkerFilePattern);
 

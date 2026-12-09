@@ -158,13 +158,9 @@ public class GcsFileSystemImpl implements GcsFileSystem {
                     telemetry,
                     cacheManager.getBucketPropertiesCache(),
                     fileSystemOptions.getGcsAuthOptions()));
-    this.flatStrategy =
-        new FlatNamespaceStrategyImpl(
-            this.gcsClient,
-            fileSystemOptions.getGcsClientOptions().getBatchThreads(),
-            fileSystemOptions.getMarkerFilePattern(),
-            fileSystemOptions.isAutoRepairImplicitDirectoriesEnabled());
-    this.hnsStrategy = new HierarchicalNamespaceStrategyImpl(this.gcsClient);
+    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
+    this.hnsStrategy =
+        new HierarchicalNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
   }
 
   private static Credentials createCredentials(GcsFileSystemOptions fileSystemOptions) {
@@ -196,13 +192,9 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     this.statusExecutorServiceSupplier = initializeStatusExecutionServiceSupplier();
     this.telemetry = telemetry;
     this.cacheManager = cacheManager;
-    this.flatStrategy =
-        new FlatNamespaceStrategyImpl(
-            this.gcsClient,
-            fileSystemOptions.getGcsClientOptions().getBatchThreads(),
-            fileSystemOptions.getMarkerFilePattern(),
-            fileSystemOptions.isAutoRepairImplicitDirectoriesEnabled());
-    this.hnsStrategy = new HierarchicalNamespaceStrategyImpl(this.gcsClient);
+    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
+    this.hnsStrategy =
+        new HierarchicalNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
   }
 
   @VisibleForTesting
@@ -358,18 +350,31 @@ public class GcsFileSystemImpl implements GcsFileSystem {
       throws IOException {
     checkNotNull(itemId, "itemId should not be null");
     PathType pathType = itemId.resolvePathType();
-
     if (pathType == PathType.ROOT) {
       return GcsFileInfo.ROOT_INFO;
     }
+    GcsItemInfo itemInfo = getItemInfoInternal(itemId, inferImplicitDirectories);
+    if (pathType == PathType.BUCKET) {
+      return createBucketFileInfo(itemInfo);
+    }
+    return toGcsFileInfo(itemInfo);
+  }
+
+  private GcsItemInfo getItemInfoInternal(GcsItemId itemId, boolean inferImplicitDirectories)
+      throws IOException {
+    checkNotNull(itemId, "itemId should not be null");
+    PathType pathType = itemId.resolvePathType();
+
+    if (pathType == PathType.ROOT) {
+      return GcsItemInfo.ROOT_INFO;
+    }
 
     if (pathType == PathType.BUCKET) {
-      GcsItemInfo bucketInfo = gcsClient.getBucketInfo(itemId);
-      return createBucketFileInfo(bucketInfo);
+      return gcsClient.getBucketInfo(itemId);
     }
 
     if (pathType == PathType.DIRECTORY) {
-      return toGcsFileInfo(lookupDirectoryInfo(itemId, inferImplicitDirectories));
+      return lookupDirectoryInfo(itemId, inferImplicitDirectories);
     }
 
     // Submit directory info in background
@@ -378,21 +383,22 @@ public class GcsFileSystemImpl implements GcsFileSystem {
         statusExecutorService.submit(() -> lookupDirectoryInfo(itemId, inferImplicitDirectories));
 
     // Perform direct object metadata lookup
+    boolean awaitDirectory = false;
     try {
-      GcsItemInfo itemInfo = gcsClient.getGcsItemInfo(itemId);
-      directoryInfoFuture.cancel(true);
-      return toGcsFileInfo(itemInfo);
+      return gcsClient.getGcsItemInfo(itemId);
     } catch (FileNotFoundException ignored) {
       // Direct object not found; fall through to directory info
       LOG.debug("Item '{}' not found directly, checking for directory existence.", itemId);
-    } catch (Exception e) {
-      directoryInfoFuture.cancel(true);
-      throw e;
+      awaitDirectory = true;
+    } finally {
+      if (!awaitDirectory) {
+        directoryInfoFuture.cancel(true);
+      }
     }
 
     // Await directory info and return (unwraps ExecutionException to FileNotFoundException /
     // IOException)
-    return toGcsFileInfo(getFromFuture(directoryInfoFuture));
+    return getFromFuture(directoryInfoFuture);
   }
 
   private GcsItemInfo lookupDirectoryInfo(GcsItemId itemId, boolean inferImplicitDirectories)
@@ -531,6 +537,83 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   }
 
   @Override
+  public void delete(GcsItemId itemId, boolean recursive) throws IOException {
+    checkNotNull(itemId, "itemId should not be null");
+    checkArgument(!itemId.isRoot(), "Cannot delete root path (%s)", UriUtil.getStringPath(itemId));
+    checkArgument(!itemId.getBucketName().isEmpty(), "Bucket name must not be empty: %s", itemId);
+    // Delete ignores caller-supplied content generation; strip it once so lookups and error
+    // messages omit it while live lookup/listing generations still guard object deletes.
+    GcsItemId targetId = UriUtil.withoutContentGeneration(itemId);
+    DeleteUtil.checkNotInterrupted(targetId);
+
+    GcsItemInfo itemInfo = getItemInfoInternal(targetId, /* inferImplicitDirectories= */ true);
+    GcsItemId resolvedId = itemInfo.getItemId();
+    NamespaceStrategy strategy = resolveStrategy(resolvedId.getBucketName());
+
+    GcsItemId parentToRepair = null;
+    Future<Optional<GcsItemInfo>> parentProbeFuture = null;
+    if (!resolvedId.isBucket() && strategy.shouldAutoRepairImplicitDirectories()) {
+      Optional<GcsItemId> parentOpt = UriUtil.getParentId(resolvedId);
+      if (parentOpt.isPresent() && parentOpt.get().isGcsObject()) {
+        String parentName = parentOpt.get().getObjectName().orElse("");
+        if (!parentName.startsWith(PATH_DELIMITER)
+            && !parentName.contains(PATH_DELIMITER + PATH_DELIMITER)
+            && !UriUtil.hasDotSegment(parentName)) {
+          parentToRepair = parentOpt.get();
+          GcsItemId parentId = parentToRepair;
+          try {
+            parentProbeFuture =
+                statusExecutorServiceSupplier
+                    .get()
+                    .submit(
+                        () ->
+                            lookupDirectoryInfoOptional(
+                                strategy, parentId, /* inferImplicitDirectories= */ false));
+          } catch (RejectedExecutionException e) {
+            LOG.warn(
+                "Skipping implicit parent directory repair in bucket {} because executor is shut"
+                    + " down",
+                parentId.getBucketName());
+            LOG.debug(
+                "Skipped implicit parent directory repair for {}",
+                UriUtil.getStringPath(parentId),
+                e);
+          }
+        }
+      }
+    }
+
+    boolean deleted = false;
+    try {
+      if (itemInfo.getItemType() == GcsItemInfo.ItemType.BUCKET) {
+        strategy.deleteBucketContents(resolvedId, recursive);
+        if (fileSystemOptions.isBucketDeleteEnabled()) {
+          DeleteUtil.checkNotInterrupted(resolvedId);
+          gcsClient.deleteBucket(resolvedId);
+        } else {
+          LOG.info(
+              "Skipping deletion of bucket {} because bucket delete is disabled",
+              resolvedId.getBucketName());
+        }
+      } else if (itemInfo.getItemType() == GcsItemInfo.ItemType.OBJECT) {
+        DeleteUtil.checkNotInterrupted(resolvedId);
+        gcsClient.deleteObject(DeleteUtil.itemIdWithPositiveGeneration(itemInfo));
+      } else {
+        strategy.deleteDirectory(itemInfo, recursive);
+      }
+      deleted = true;
+    } finally {
+      if (!deleted && parentProbeFuture != null) {
+        parentProbeFuture.cancel(true);
+      }
+    }
+
+    if (parentProbeFuture != null) {
+      repairImplicitDirectory(parentToRepair, parentProbeFuture);
+    }
+  }
+
+  @Override
   public void rename(GcsItemId src, GcsItemId dst) throws IOException {
     checkNotNull(src, "src should not be null");
     checkNotNull(dst, "dst should not be null");
@@ -592,7 +675,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
     GcsItemId srcParentToRepair = null;
     Future<Optional<GcsItemInfo>> srcParentProbeFuture = null;
-    if (strategy.shouldRepairImplicitParentDirectory()) {
+    if (strategy.shouldAutoRepairImplicitDirectories()) {
       Optional<GcsItemId> srcParentOpt = UriUtil.getParentId(srcId);
       if (srcParentOpt.isPresent() && srcParentOpt.get().isGcsObject()) {
         GcsItemId parentId = srcParentOpt.get();
@@ -639,7 +722,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     }
 
     if (srcParentProbeFuture != null) {
-      repairImplicitParentDirectory(srcParentToRepair, srcParentProbeFuture);
+      repairImplicitDirectory(srcParentToRepair, srcParentProbeFuture);
     }
   }
 
@@ -901,7 +984,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     }
   }
 
-  private void repairImplicitParentDirectory(
+  private void repairImplicitDirectory(
       GcsItemId parentId, Future<Optional<GcsItemInfo>> parentProbeFuture) {
     try {
       Optional<GcsItemInfo> existingParent = getFromFuture(parentProbeFuture);
@@ -911,12 +994,11 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     } catch (IOException | RuntimeException e) {
       // Log only the bucket at WARN (paths may be sensitive); getFromFuture already restores the
       // interrupt flag on InterruptedException, so never re-set it on SocketTimeoutException.
-      String action =
-          Thread.currentThread().isInterrupted()
-              ? "Interrupted while repairing"
-              : "Failed to repair";
-      LOG.warn("{} implicit parent directory in bucket {}", action, parentId.getBucketName());
-      LOG.debug("{} implicit parent directory {}", action, UriUtil.getStringPath(parentId), e);
+      String action = Thread.currentThread().isInterrupted() ? "Interrupted while" : "Failed to";
+      LOG.warn(
+          "{} repairing implicit parent directory in bucket {}", action, parentId.getBucketName());
+      LOG.debug(
+          "{} repairing implicit parent directory {}", action, UriUtil.getStringPath(parentId), e);
     }
   }
 

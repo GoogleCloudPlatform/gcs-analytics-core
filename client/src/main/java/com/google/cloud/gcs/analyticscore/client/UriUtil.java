@@ -277,6 +277,21 @@ final class UriUtil {
   }
 
   /**
+   * Returns the nesting depth of a directory path (slashes remaining after stripping trailing '/').
+   */
+  static int directoryDepth(GcsItemId dirId) {
+    checkNotNull(dirId, "dirId should not be null");
+    String path = removeTrailingSlash(dirId.getObjectName().orElse(""));
+    int depth = 0;
+    for (int i = 0; i < path.length(); i++) {
+      if (path.charAt(i) == '/') {
+        depth++;
+      }
+    }
+    return depth;
+  }
+
+  /**
    * Returns the leaf name of {@code itemId} without a trailing {@code "/"}: empty for root, the
    * bucket name for a bucket, or the final path segment for an object or directory.
    */

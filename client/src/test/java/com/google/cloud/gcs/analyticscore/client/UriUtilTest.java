@@ -491,7 +491,7 @@ class UriUtilTest {
 
   @Test
   void getParentId_rootBucketAndInvalidInputs() {
-    GcsItemId bucketId = bucketId(TEST_BUCKET);
+    GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
     GcsItemId malformed = GcsItemId.builder().setBucketName("").setObjectName("a/b").build();
 
     assertThat(UriUtil.getParentId(GcsItemId.ROOT)).isEmpty();
@@ -520,11 +520,12 @@ class UriUtilTest {
 
   @Test
   void withoutContentGeneration_stripsOrReturnsSameInstanceAndRejectsNull() {
-    GcsItemId plain = objectId(TEST_PATH);
+    GcsItemId plain =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
     GcsItemId withGen =
         GcsItemId.builder()
             .setBucketName(TEST_BUCKET)
-            .setObjectName(TEST_PATH)
+            .setObjectName(TEST_OBJECT)
             .setContentGeneration(123L)
             .build();
 
@@ -544,6 +545,17 @@ class UriUtilTest {
   void hasDotSegment_pathsWithoutDotSegment_returnsFalse(String path) {
     assertThat(UriUtil.hasDotSegment(path)).isFalse();
     assertThat(UriUtil.hasDotSegment(null)).isFalse();
+  }
+
+  @ParameterizedTest
+  @CsvSource({"a/, 0", "a/b/, 1", "a/b/c/, 2"})
+  void directoryDepth_countsInternalSlashes(String objectName, int expectedDepth) {
+    assertThat(
+            UriUtil.directoryDepth(
+                GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(objectName).build()))
+        .isEqualTo(expectedDepth);
+    assertThat(UriUtil.directoryDepth(GcsItemId.builder().setBucketName(TEST_BUCKET).build()))
+        .isEqualTo(0);
   }
 
   @Test

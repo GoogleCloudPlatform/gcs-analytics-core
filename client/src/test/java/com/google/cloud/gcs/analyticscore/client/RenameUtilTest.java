@@ -383,6 +383,33 @@ class RenameUtilTest {
     assertThat(thrown).isSameInstanceAs(alreadyExists);
   }
 
+  @Test
+  void moveObjectWithRetryRecovery_infoGenerationNotPositive_usesGenerationOfItemId()
+      throws IOException {
+    GcsItemInfo srcInfoWithZeroGeneration =
+        GcsItemInfo.builder().setItemId(MOVE_SRC_GEN).setSize(11L).setContentGeneration(0L).build();
+
+    moveWithRetryRecovery(srcInfoWithZeroGeneration);
+
+    // The positive generation of the item ID is still sent as the source precondition.
+    verify(mockClient).moveObject(MOVE_SRC_GEN, MOVE_DST_GEN_ZERO);
+  }
+
+  @Test
+  void moveObjectWithRetryRecovery_itemIdGenerationNotPositive_usesGenerationOfInfo()
+      throws IOException {
+    GcsItemInfo srcInfoWithZeroIdGeneration =
+        GcsItemInfo.builder()
+            .setItemId(itemIdWithGen("src.txt", 0L))
+            .setSize(12L)
+            .setContentGeneration(10L)
+            .build();
+
+    moveWithRetryRecovery(srcInfoWithZeroIdGeneration);
+
+    verify(mockClient).moveObject(MOVE_SRC_GEN, MOVE_DST_GEN_ZERO);
+  }
+
   @ParameterizedTest
   @MethodSource("probeFailuresWithoutInterrupt")
   void moveObjectWithRetryRecovery_412AndSourceProbeFails_rethrowsWithProbeFailureSuppressed(
@@ -454,15 +481,26 @@ class RenameUtilTest {
   }
 
   @Test
-  void validateAndNormalizeDirectoryRename_destinationIsParentOrSibling_isAllowed()
-      throws IOException {
-    RenameUtil.NormalizedDirectoryRename toParent =
-        RenameUtil.validateAndNormalizeDirectoryRename(itemId("top/sub/"), itemId("top/"));
+  void validateAndNormalizeDirectoryRename_destinationIsSibling_isAllowed() throws IOException {
     RenameUtil.NormalizedDirectoryRename toSibling =
         RenameUtil.validateAndNormalizeDirectoryRename(itemId("a/"), itemId("ab/"));
 
-    assertThat(toParent.getDstDirId()).isEqualTo(itemId("top/"));
+    assertThat(toSibling.getSrcDirId()).isEqualTo(itemId("a/"));
     assertThat(toSibling.getDstDirId()).isEqualTo(itemId("ab/"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"top/", "top", "top/sub"})
+  void validateAndNormalizeDirectoryRename_destinationIsParentOfSource_throwsIllegalArgument(
+      String parentDst) {
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                RenameUtil.validateAndNormalizeDirectoryRename(
+                    itemId("top/sub/deep/"), itemId(parentDst)));
+
+    assertThat(e).hasMessageThat().contains("one of its parent directories");
   }
 
   @Test

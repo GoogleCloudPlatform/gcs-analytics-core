@@ -108,6 +108,37 @@ class GcsFileSystemTest {
   }
 
   @Test
+  void delete_defaultMethods_delegateUriAndThrowWhenUnimplemented() throws IOException {
+    GcsFileSystem fileSystem = mock(GcsFileSystem.class, CALLS_REAL_METHODS);
+    assertThat(
+            assertThrows(
+                UnsupportedOperationException.class, () -> fileSystem.delete(DIR_ITEM_ID, true)))
+        .hasMessageThat()
+        .startsWith("delete is not supported by ");
+    assertThrows(UnsupportedOperationException.class, () -> fileSystem.delete(DIR_URI, false));
+    assertThrows(NullPointerException.class, () -> fileSystem.delete((URI) null, false));
+
+    GcsFileSystem delegatingFs = mock(GcsFileSystem.class, CALLS_REAL_METHODS);
+    GcsItemId decodedId =
+        GcsItemId.builder()
+            .setBucketName("test-bucket")
+            .setObjectName("my dir/a%b?c#d.txt")
+            .build();
+    doNothing().when(delegatingFs).delete(DIR_ITEM_ID, true);
+    doNothing().when(delegatingFs).delete(decodedId, false);
+    delegatingFs.delete(DIR_URI, true);
+    delegatingFs.delete(URI.create("gs://test-bucket/my%20dir/a%25b%3Fc%23d.txt"), false);
+    verify(delegatingFs).delete(DIR_ITEM_ID, true);
+    verify(delegatingFs).delete(decodedId, false);
+  }
+
+  @Test
+  void publicSignatures_containNoGuavaTypes() {
+    ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(
+        GcsFileSystem.class, GcsFileSystemOptions.class, GcsFileSystemOptions.Builder.class);
+  }
+
+  @Test
   void rename_itemIdNotOverridden_throwsUnsupportedOperationException() {
     GcsFileSystem fileSystem = mock(GcsFileSystem.class, CALLS_REAL_METHODS);
 

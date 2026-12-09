@@ -1656,6 +1656,21 @@ class FakeGcsClientImplTest {
   }
 
   @Test
+  void deleteObjects_existingObjects_deletesEachWithoutBatchRequest() throws IOException {
+    GcsItemId first =
+        GcsItemId.builder().setBucketName("delete-bucket").setObjectName("first").build();
+    GcsItemId second =
+        GcsItemId.builder().setBucketName("delete-bucket").setObjectName("second").build();
+    StorageTestUtils.createBlobInStorage(FakeGcsClientImpl.storage, first, 1L, "0123456789");
+    StorageTestUtils.createBlobInStorage(FakeGcsClientImpl.storage, second, 1L, "0123456789");
+
+    fakeGcsClient.deleteObjects(List.of(first, second));
+
+    assertThrows(FileNotFoundException.class, () -> fakeGcsClient.getGcsItemInfo(first));
+    assertThrows(FileNotFoundException.class, () -> fakeGcsClient.getGcsItemInfo(second));
+  }
+
+  @Test
   void deleteObject_missingObject_returnsNormally() {
     GcsItemId itemId =
         GcsItemId.builder().setBucketName("delete-bucket").setObjectName("missing").build();

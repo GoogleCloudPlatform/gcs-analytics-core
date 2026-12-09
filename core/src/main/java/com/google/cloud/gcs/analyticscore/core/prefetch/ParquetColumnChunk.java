@@ -123,6 +123,16 @@ abstract class ParquetColumnChunk {
     return overlaps(getStartOffset(), getDataPageOffset(), startOffset, endOffset);
   }
 
+  /**
+   * Returns whether every byte of the non-empty range {@code [startOffset, endOffset)} lies in the
+   * dictionary page of this chunk.
+   */
+  final boolean dictionaryPageEncloses(long startOffset, long endOffset) {
+    return startOffset < endOffset
+        && startOffset >= getStartOffset()
+        && endOffset <= getDataPageOffset();
+  }
+
   /** Returns whether this chunk has a dictionary page that can filter it on its own. */
   final boolean hasDictionaryPage() {
     return getStartOffset() < getDataPageOffset();

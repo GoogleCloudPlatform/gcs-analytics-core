@@ -58,6 +58,7 @@ class GcsClientOptionsTest {
     assertThat(options.getPcuPartFileNamePrefix()).isEmpty();
     assertThat(options.getTemporaryPaths()).isEmpty();
     assertThat(options.getBatchThreads()).isEqualTo(15);
+    assertThat(options.getMaxRequestsPerBatch()).isEqualTo(15);
   }
 
   @Test
@@ -77,6 +78,7 @@ class GcsClientOptionsTest {
             .setPcuPartFileNamePrefix("temp-prefix-")
             .setTemporaryPaths(ImmutableList.of("/tmp/path1", "/tmp/path2"))
             .setBatchThreads(8)
+            .setMaxRequestsPerBatch(30)
             .build();
 
     assertThat(options.getProjectId()).hasValue("test-project");
@@ -94,6 +96,7 @@ class GcsClientOptionsTest {
     assertThat(options.getPcuPartFileNamePrefix()).isEqualTo("temp-prefix-");
     assertThat(options.getTemporaryPaths()).containsExactly("/tmp/path1", "/tmp/path2").inOrder();
     assertThat(options.getBatchThreads()).isEqualTo(8);
+    assertThat(options.getMaxRequestsPerBatch()).isEqualTo(30);
   }
 
   @Test
@@ -113,6 +116,7 @@ class GcsClientOptionsTest {
             .put("gcs.channel.write.pcu.part-file.name-prefix", "temp-prefix-")
             .put("gcs.channel.write.temporary-paths", "/tmp/path1, /tmp/path2")
             .put("gcs.batch.threads", "8")
+            .put("gcs.max.requests.per.batch", "30")
             .build();
 
     GcsClientOptions options = GcsClientOptions.createFromOptions(rawOptions, "gcs.");
@@ -132,6 +136,7 @@ class GcsClientOptionsTest {
     assertThat(options.getPcuPartFileNamePrefix()).isEqualTo("temp-prefix-");
     assertThat(options.getTemporaryPaths()).containsExactly("/tmp/path1", "/tmp/path2").inOrder();
     assertThat(options.getBatchThreads()).isEqualTo(8);
+    assertThat(options.getMaxRequestsPerBatch()).isEqualTo(30);
   }
 
   @Test
@@ -232,6 +237,32 @@ class GcsClientOptionsTest {
         GcsClientOptions.builder().setBatchThreads(GcsClientOptions.MAX_BATCH_THREADS).build();
 
     assertThat(options.getBatchThreads()).isEqualTo(GcsClientOptions.MAX_BATCH_THREADS);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {-1, 0})
+  void builder_withNonPositiveMaxRequestsPerBatch_throwsIllegalArgumentException(int value) {
+    GcsClientOptions.Builder builder = GcsClientOptions.builder().setMaxRequestsPerBatch(value);
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception).hasMessageThat().contains("max.requests.per.batch must be positive");
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {101, 1000})
+  void maxRequestsPerBatch_aboveLimit_clampsTo100(int value) {
+    assertThat(
+            GcsClientOptions.builder()
+                .setMaxRequestsPerBatch(value)
+                .build()
+                .getMaxRequestsPerBatch())
+        .isEqualTo(100);
+    GcsClientOptions fromConfig =
+        GcsClientOptions.createFromOptions(
+            ImmutableMap.of("fs.gs.max.requests.per.batch", String.valueOf(value)), "fs.gs.");
+    assertThat(fromConfig.getMaxRequestsPerBatch()).isEqualTo(100);
   }
 
   @Test
