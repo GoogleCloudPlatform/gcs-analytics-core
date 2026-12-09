@@ -128,4 +128,17 @@ interface NamespaceStrategy {
    */
   List<GcsItemInfo> completeDirectoryListing(GcsItemId id, GcsListPage<GcsItemInfo> firstPage)
       throws IOException;
+
+  /**
+   * Returns whether deletes should repair an implicit parent directory with a 0-byte marker (see
+   * {@link GcsFileSystemOptions#isAutoRepairImplicitDirectoriesEnabled()}). Always {@code false} on
+   * hierarchical namespace buckets.
+   */
+  boolean shouldAutoRepairImplicitDirectories();
+
+  /** Deletes the directory described by {@code dirInfo}, recursively or only when empty. */
+  void deleteDirectory(GcsItemInfo dirInfo, boolean recursive) throws IOException;
+
+  /** Checks emptiness ({@code recursive=false}) or deletes all contents inside {@code bucketId}. */
+  void deleteBucketContents(GcsItemId bucketId, boolean recursive) throws IOException;
 }
