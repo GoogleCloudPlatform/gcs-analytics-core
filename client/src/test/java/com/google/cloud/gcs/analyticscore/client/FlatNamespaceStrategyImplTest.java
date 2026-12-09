@@ -36,13 +36,14 @@ import java.io.InterruptedIOException;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -732,7 +733,7 @@ class FlatNamespaceStrategyImplTest {
   }
 
   @Test
-  void renameDirectory_multiThreadedBatchExecutor_completesPhase1BeforePhase2() throws IOException {
+  void renameDirectory_multiThreadedBatchExecutor_completesPhase1BeforePhase2() throws Exception {
     GcsItemId srcDir = createGcsItemId("src/");
     when(mockClient.listObjectsPage(eq(srcDir), any()))
         .thenReturn(
@@ -744,18 +745,18 @@ class FlatNamespaceStrategyImplTest {
                         createObjectInfo(createGcsItemIdWithGen("src/part-2.parquet", 3L)),
                         createObjectInfo(createGcsItemIdWithGen("src/_SUCCESS", 4L))))
                 .build());
-    AtomicInteger phase1Completed = new AtomicInteger();
-    AtomicBoolean markerRanEarly = new AtomicBoolean(false);
-    List<String> moved = Collections.synchronizedList(new ArrayList<>());
+    CountDownLatch heldMoveStarted = new CountDownLatch(1);
+    CountDownLatch releaseHeldMove = new CountDownLatch(1);
+    CountDownLatch markerStarted = new CountDownLatch(1);
+    List<String> moved = new CopyOnWriteArrayList<>();
     doAnswer(
             inv -> {
               String name = inv.getArgument(1, GcsItemId.class).getObjectName().get();
-              if (name.endsWith("_SUCCESS")) {
-                if (phase1Completed.get() < 3) {
-                  markerRanEarly.set(true);
-                }
-              } else {
-                phase1Completed.incrementAndGet();
+              if (name.equals("dst/part-2.parquet")) {
+                heldMoveStarted.countDown();
+                assertThat(releaseHeldMove.await(5, TimeUnit.SECONDS)).isTrue();
+              } else if (name.equals("dst/_SUCCESS")) {
+                markerStarted.countDown();
               }
               moved.add(name);
               return null;
@@ -763,9 +764,28 @@ class FlatNamespaceStrategyImplTest {
         .when(mockClient)
         .moveObject(any(), any());
 
-    createRenameStrategy("_SUCCESS", 4).renameDirectory(srcDir, createGcsItemId("dst/"));
+    FlatNamespaceStrategyImpl renameStrategy = createRenameStrategy("_SUCCESS", 4);
+    ExecutorService runner = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> renameFuture =
+          runner.submit(
+              () -> {
+                renameStrategy.renameDirectory(srcDir, createGcsItemId("dst/"));
+                return null;
+              });
 
-    assertThat(markerRanEarly.get()).isFalse();
+      assertThat(heldMoveStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      // Phase barrier: the marker file is not moved while a phase-1 move is still running.
+      assertThat(markerStarted.await(150, TimeUnit.MILLISECONDS)).isFalse();
+      assertThat(moved).doesNotContain("dst/_SUCCESS");
+
+      releaseHeldMove.countDown();
+      renameFuture.get(5, TimeUnit.SECONDS);
+    } finally {
+      releaseHeldMove.countDown();
+      runner.shutdownNow();
+    }
+
     assertThat(moved)
         .containsExactly(
             "dst/part-0.parquet", "dst/part-1.parquet", "dst/part-2.parquet", "dst/_SUCCESS");

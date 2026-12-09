@@ -90,46 +90,6 @@ public class FakeGcsClientImpl extends GcsClientImpl {
   }
 
   /**
-   * Creates an empty object without passing {@code BlobTargetOption}s that {@link
-   * LocalStorageHelper} rejects with {@link UnsupportedOperationException}, while enforcing
-   * overwrite protection matching {@link GcsClientImpl#createEmptyObject} and writing the content
-   * type, content encoding and metadata of {@code options} like that method.
-   */
-  @Override
-  public void createEmptyObject(GcsItemId itemId, GcsWriteOptions options) throws IOException {
-    checkNotNull(itemId, "itemId must not be null");
-    checkArgument(itemId.isGcsObject(), "Expected a GCS object itemId but got: %s", itemId);
-    checkNotNull(options, "options must not be null");
-    BlobId blobId = BlobId.of(itemId.getBucketName(), itemId.getObjectName().get());
-    Blob existing = storage.get(blobId);
-    boolean shouldNotOverwrite =
-        !options.isOverwriteExisting()
-            || (itemId.isDirectory() && itemId.getContentGeneration().isEmpty());
-    if (existing != null && shouldNotOverwrite) {
-      if (itemId.isDirectory() && (existing.getSize() == null || existing.getSize() == 0L)) {
-        return;
-      }
-      throw GcsExceptionUtil.createFileAlreadyExistsException(
-          itemId, new StorageException(412, "Precondition Failed"));
-    }
-    if (!shouldNotOverwrite
-        && itemId
-            .getContentGeneration()
-            .filter(
-                gen ->
-                    gen == 0L
-                        ? existing != null
-                        : existing == null || !gen.equals(existing.getGeneration()))
-            .isPresent()) {
-      throw GcsExceptionUtil.translateStorageException(
-          new StorageException(412, "Precondition Failed"),
-          itemId,
-          "Failed to create empty object: " + itemId);
-    }
-    storage.create(GcsClientImpl.createBlobInfo(blobId, options), new byte[0]);
-  }
-
-  /**
    * Moves the object as a copy followed by a delete of the source, enforcing the generation
    * preconditions given by {@link GcsItemId#getContentGeneration()}.
    *

@@ -383,6 +383,33 @@ class RenameUtilTest {
     assertThat(thrown).isSameInstanceAs(alreadyExists);
   }
 
+  @Test
+  void moveObjectWithRetryRecovery_infoGenerationNotPositive_usesGenerationOfItemId()
+      throws IOException {
+    GcsItemInfo srcInfoWithZeroGeneration =
+        GcsItemInfo.builder().setItemId(MOVE_SRC_GEN).setSize(11L).setContentGeneration(0L).build();
+
+    moveWithRetryRecovery(srcInfoWithZeroGeneration);
+
+    // The positive generation of the item ID is still sent as the source precondition.
+    verify(mockClient).moveObject(MOVE_SRC_GEN, MOVE_DST_GEN_ZERO);
+  }
+
+  @Test
+  void moveObjectWithRetryRecovery_itemIdGenerationNotPositive_usesGenerationOfInfo()
+      throws IOException {
+    GcsItemInfo srcInfoWithZeroIdGeneration =
+        GcsItemInfo.builder()
+            .setItemId(itemIdWithGen("src.txt", 0L))
+            .setSize(12L)
+            .setContentGeneration(10L)
+            .build();
+
+    moveWithRetryRecovery(srcInfoWithZeroIdGeneration);
+
+    verify(mockClient).moveObject(MOVE_SRC_GEN, MOVE_DST_GEN_ZERO);
+  }
+
   @ParameterizedTest
   @MethodSource("probeFailuresWithoutInterrupt")
   void moveObjectWithRetryRecovery_412AndSourceProbeFails_rethrowsWithProbeFailureSuppressed(

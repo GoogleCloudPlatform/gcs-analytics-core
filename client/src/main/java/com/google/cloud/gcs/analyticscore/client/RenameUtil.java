@@ -163,6 +163,11 @@ final class RenameUtil {
    * Moves {@code srcItemInfo} to {@code dstId} with {@code dstGen=0L} (enabling GCS SDK retries and
    * overwrite protection) and recovers from lost-response retries when destination checksum
    * verification proves the earlier attempt already moved the object.
+   *
+   * <p>Recovery compares checksums only. Objects with the same content have the same checksums, and
+   * all 0-byte objects (such as directory placeholders and empty marker files) share one checksum.
+   * Recovery therefore also accepts a destination that another writer created with the same content
+   * as the source; the destination holds the same bytes either way.
    */
   static void moveObjectWithRetryRecovery(
       GcsClient gcsClient, GcsItemInfo srcItemInfo, GcsItemId dstId) throws IOException {
@@ -205,13 +210,14 @@ final class RenameUtil {
 
   /**
    * Returns the positive content generation of {@code itemInfo}, taken from the item or else from
-   * its ID.
+   * its ID. A generation that is not positive counts as absent on either side, so that it never
+   * hides a positive generation on the other side.
    */
   private static Optional<Long> positiveGeneration(GcsItemInfo itemInfo) {
     return itemInfo
         .getContentGeneration()
-        .or(() -> itemInfo.getItemId().getContentGeneration())
-        .filter(gen -> gen > 0L);
+        .filter(gen -> gen > 0L)
+        .or(() -> itemInfo.getItemId().getContentGeneration().filter(gen -> gen > 0L));
   }
 
   /**
