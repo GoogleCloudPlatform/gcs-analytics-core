@@ -290,4 +290,27 @@ final class UriUtil {
     }
     return depth;
   }
+
+  /**
+   * Returns {@code true} if {@code dst} is in the same bucket and strictly inside {@code srcDir}.
+   */
+  static boolean isSubdirectory(GcsItemId srcDir, GcsItemId dst) {
+    checkNotNull(srcDir, "srcDir should not be null");
+    checkNotNull(dst, "dst should not be null");
+    if (srcDir.isRoot() || dst.isRoot()) {
+      return false;
+    }
+    if (!srcDir.getBucketName().equals(dst.getBucketName())) {
+      return false;
+    }
+    if (srcDir.isBucket()) {
+      return !dst.isBucket();
+    }
+    if (dst.isBucket()) {
+      return false;
+    }
+    String srcPrefix = toDirectoryPath(srcDir.getObjectName().orElse(""));
+    String dstPrefix = toDirectoryPath(dst.getObjectName().orElse(""));
+    return !srcPrefix.equals(dstPrefix) && dstPrefix.startsWith(srcPrefix);
+  }
 }
