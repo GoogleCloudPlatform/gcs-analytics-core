@@ -160,23 +160,10 @@ final class ParquetFooterParser {
     for (int rowGroupIndex = 0; rowGroupIndex < rowGroups.size(); rowGroupIndex++) {
       parsedRowGroups.add(toRowGroup(rowGroups.get(rowGroupIndex), rowGroupIndex));
     }
-    ParquetFileLayout layout =
-        ParquetFileLayout.create(
-            ParquetSchemaFingerprint.of(fileMetaData.getSchema()), parsedRowGroups.build());
-    checkArgument(
-        endOffsetOf(layout) <= footerStartOffset,
-        "Row groups end at %s, after the footer starts at %s",
-        endOffsetOf(layout),
+    return ParquetFileLayout.create(
+        ParquetSchemaFingerprint.of(fileMetaData.getSchema()),
+        parsedRowGroups.build(),
         footerStartOffset);
-    return layout;
-  }
-
-  /**
-   * Returns the end of the last row group, which ends the layout because row groups are ordered.
-   */
-  private static long endOffsetOf(ParquetFileLayout layout) {
-    ImmutableList<ParquetRowGroup> rowGroups = layout.getRowGroups();
-    return rowGroups.isEmpty() ? MAGIC_LENGTH : rowGroups.get(rowGroups.size() - 1).getEndOffset();
   }
 
   private static ParquetRowGroup toRowGroup(RowGroup rowGroup, int rowGroupIndex) {

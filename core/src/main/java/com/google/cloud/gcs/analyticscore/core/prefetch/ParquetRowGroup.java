@@ -120,6 +120,23 @@ abstract class ParquetRowGroup {
     return touchedColumns.build();
   }
 
+  /**
+   * Returns the column chunk whose dictionary page holds every byte of {@code [startOffset,
+   * endOffset)}, if any.
+   */
+  final Optional<ParquetColumnChunk> findChunkWithDictionaryPageEnclosing(
+      long startOffset, long endOffset) {
+    for (ParquetColumnChunk chunk : getColumnChunks().values()) {
+      if (chunk.getStartOffset() > startOffset) {
+        break; // Chunks are in byte order, so no later chunk holds the start of the range.
+      }
+      if (chunk.dictionaryPageEncloses(startOffset, endOffset)) {
+        return Optional.of(chunk);
+      }
+    }
+    return Optional.empty();
+  }
+
   /** Returns the data-page byte range of the column chunk containing {@code position}, if any. */
   final Optional<Range<Long>> findDataPageRangeAt(long position) {
     for (ParquetColumnChunk chunk : getColumnChunks().values()) {

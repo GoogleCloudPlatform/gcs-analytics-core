@@ -20,7 +20,6 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
-import com.google.cloud.gcs.analyticscore.client.GcsItemId;
 import com.google.cloud.gcs.analyticscore.client.GcsObjectRange;
 import com.google.cloud.gcs.analyticscore.client.PrefetchBufferCache;
 import com.google.cloud.gcs.analyticscore.client.VectoredSeekableByteChannel;
@@ -59,8 +58,6 @@ final class PrefetchScheduler implements AutoCloseable {
       Comparator.<Range<Long>, Long>comparing(Range::lowerEndpoint)
           .thenComparing(Range::upperEndpoint, Comparator.reverseOrder());
 
-  private final GcsItemId itemId;
-  private final PrefetchBufferCache bufferCache;
   private final PrefetchBufferCache.RegisteredStream registeredStream;
   private final long maxRangeBytes;
   private final long maxMergeBytes;
@@ -70,14 +67,17 @@ final class PrefetchScheduler implements AutoCloseable {
       cancellableFetches = ConcurrentHashMap.newKeySet();
 
   /**
+   * @param registeredStream the stream's handle on the cache, which {@link #close()} closes
+   * @param cacheMaxSizeBytes the byte limit of the cache; a longer range is never fetched
    * @param maxMergeBytes the longest range that touching ranges are joined into; a single range
    *     longer than this is still fetched whole when it fits in the cache
    */
-  PrefetchScheduler(GcsItemId itemId, PrefetchBufferCache bufferCache, long maxMergeBytes) {
-    this.itemId = checkNotNull(itemId, "itemId cannot be null");
-    this.bufferCache = checkNotNull(bufferCache, "bufferCache cannot be null");
-    this.registeredStream = bufferCache.registerStream(itemId);
-    this.maxRangeBytes = Math.min(MAX_RANGE_BYTES, bufferCache.getMaxSizeBytes());
+  PrefetchScheduler(
+      PrefetchBufferCache.RegisteredStream registeredStream,
+      long cacheMaxSizeBytes,
+      long maxMergeBytes) {
+    this.registeredStream = checkNotNull(registeredStream, "registeredStream cannot be null");
+    this.maxRangeBytes = Math.min(MAX_RANGE_BYTES, cacheMaxSizeBytes);
     this.maxMergeBytes = Math.min(maxMergeBytes, maxRangeBytes);
   }
 
@@ -90,29 +90,29 @@ final class PrefetchScheduler implements AutoCloseable {
    *
    * @param byteRanges byte ranges of the object, in any order
    * @param fileSize the size of the object; bytes outside {@code [0, fileSize)} are not fetched
-   * @return {@code true} if every in-file range is cached or fetched, or {@code false} if a range
-   *     was too long, the cache did not store a fetch, or {@code source} threw. A fetch that fails
-   *     after this method returns is not reported here: the cache drops its range, and a read of
-   *     those bytes goes to the object.
+   * @return the in-file ranges that are cached or being fetched when this method returns. A range
+   *     that was too long, or whose fetch the cache did not store, is left out. Empty if {@code
+   *     source} threw. A fetch that fails after this method returns is not reported here: the cache
+   *     drops its range, and a read of those bytes goes to the object.
    * @throws IllegalArgumentException if {@code fileSize} is negative
    */
-  boolean schedule(
+  ImmutableList<Range<Long>> schedule(
       VectoredSeekableByteChannel source, Collection<Range<Long>> byteRanges, long fileSize) {
     checkArgument(fileSize >= 0, "fileSize must not be negative: %s", fileSize);
     Range<Long> file = Range.closedOpen(0L, fileSize);
+    List<Range<Long>> cachedRanges = new ArrayList<>(byteRanges.size());
     List<Range<Long>> uncachedRanges = new ArrayList<>(byteRanges.size());
-    boolean skippedTooLong = false;
     for (Range<Long> range : byteRanges) {
       if (!range.isConnected(file)) {
         continue;
       }
       Range<Long> rangeInFile = range.intersection(file).canonical(DiscreteDomain.longs());
-      if (rangeInFile.isEmpty()) {
+      if (rangeInFile.isEmpty() || lengthOf(rangeInFile) > maxRangeBytes) {
         continue;
       }
-      if (lengthOf(rangeInFile) > maxRangeBytes) {
-        skippedTooLong = true;
-      } else if (!isCovered(rangeInFile)) {
+      if (isCovered(rangeInFile)) {
+        cachedRanges.add(rangeInFile);
+      } else {
         uncachedRanges.add(rangeInFile);
       }
     }
@@ -130,10 +130,14 @@ final class PrefetchScheduler implements AutoCloseable {
       if (!registeredFetches.isEmpty()) {
         source.prefetchVectored(registeredFetches, ByteBuffer::allocate);
       }
-      return !skippedTooLong && registeredFetches.size() == fetches.size();
+      for (GcsObjectRange fetch : registeredFetches) {
+        cachedRanges.add(
+            Range.closedOpen(fetch.getOffset(), fetch.getOffset() + fetch.getLength()));
+      }
+      return ImmutableList.copyOf(cachedRanges);
     } catch (IOException | RuntimeException e) {
       failIncompleteRanges(fetches, e);
-      return false;
+      return ImmutableList.of();
     } catch (Error e) {
       failIncompleteRanges(fetches, e);
       throw e;
@@ -203,7 +207,7 @@ final class PrefetchScheduler implements AutoCloseable {
   }
 
   private boolean isCovered(Range<Long> range) {
-    return bufferCache.isCovered(itemId, range.lowerEndpoint(), (int) lengthOf(range));
+    return registeredStream.isCovered(range.lowerEndpoint(), (int) lengthOf(range));
   }
 
   private static long lengthOf(Range<Long> range) {
