@@ -34,10 +34,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Configuration options for the GCS client. */
 @AutoValue
 public abstract class GcsClientOptions {
+
+  private static final Logger LOG = LoggerFactory.getLogger(GcsClientOptions.class);
 
   private static final int MB = 1024 * 1024;
 
@@ -58,11 +62,16 @@ public abstract class GcsClientOptions {
       "channel.write.pcu.part-file.name-prefix";
   private static final String TEMPORARY_PATHS_KEY = "channel.write.temporary-paths";
   static final String BATCH_THREADS_KEY = "batch.threads";
+  static final String MAX_REQUESTS_PER_BATCH_KEY = "max.requests.per.batch";
 
   // TODO: Benchmark and determine the optimal default batch executor configuration; currently
   // mirrors hadoop-connectors defaults.
   private static final int DEFAULT_BATCH_THREADS = 15;
   static final int MAX_BATCH_THREADS = 1024;
+  private static final int DEFAULT_MAX_REQUESTS_PER_BATCH = 15;
+
+  /** GCS accepts at most 100 calls in one batch request. */
+  static final int MAX_REQUESTS_PER_BATCH_LIMIT = 100;
 
   /**
    * Upload strategies matching the configurations offered by the google-cloud-storage Java client.
@@ -158,6 +167,19 @@ public abstract class GcsClientOptions {
    */
   public abstract int getBatchThreads();
 
+  /**
+   * Returns the maximum number of object deletes sent in one HTTP batch request (default {@code
+   * 15}, clamped to GCS's limit of {@code 100}), so that up to {@code batch.threads} times this
+   * many deletes are in flight, as in hadoop-connectors. {@code 1} sends every delete in its own
+   * request.
+   *
+   * <p>Applies only when {@link #getProtocol()} is {@link Protocol#HTTP}: gRPC has no batch
+   * requests, so each object is deleted with its own request. Configured via the {@code
+   * max.requests.per.batch} option key under the embedder prefix (for example {@code
+   * fs.gs.max.requests.per.batch}).
+   */
+  public abstract int getMaxRequestsPerBatch();
+
   public abstract Builder toBuilder();
 
   // TODO: Benchmark and determine the optimal default values for write options.
@@ -174,7 +196,8 @@ public abstract class GcsClientOptions {
         .setPcuPartFileCleanupType(PartFileCleanupType.ALWAYS)
         .setPcuPartFileNamePrefix("")
         .setTemporaryPaths(ImmutableSet.of())
-        .setBatchThreads(DEFAULT_BATCH_THREADS);
+        .setBatchThreads(DEFAULT_BATCH_THREADS)
+        .setMaxRequestsPerBatch(DEFAULT_MAX_REQUESTS_PER_BATCH);
   }
 
   public static GcsClientOptions createFromOptions(
@@ -228,6 +251,9 @@ public abstract class GcsClientOptions {
     ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + BATCH_THREADS_KEY)
         .map(val -> ConfigurationUtil.safeParseInteger(prefix + BATCH_THREADS_KEY, val))
         .ifPresent(optionsBuilder::setBatchThreads);
+    ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + MAX_REQUESTS_PER_BATCH_KEY)
+        .map(val -> ConfigurationUtil.safeParseInteger(prefix + MAX_REQUESTS_PER_BATCH_KEY, val))
+        .ifPresent(optionsBuilder::setMaxRequestsPerBatch);
 
     optionsBuilder.setGcsReadOptions(
         GcsReadOptions.createFromOptions(analyticsCoreOptions, prefix));
@@ -287,6 +313,13 @@ public abstract class GcsClientOptions {
      */
     public abstract Builder setBatchThreads(int batchThreads);
 
+    /**
+     * Sets the maximum number of object deletes sent in one HTTP batch request (default {@code
+     * 15}). Must be positive; values above {@code 100} are clamped to {@code 100} by {@link
+     * #build()}.
+     */
+    public abstract Builder setMaxRequestsPerBatch(int maxRequestsPerBatch);
+
     abstract GcsClientOptions autoBuild();
 
     public GcsClientOptions build() {
@@ -308,6 +341,21 @@ public abstract class GcsClientOptions {
           BATCH_THREADS_KEY,
           MAX_BATCH_THREADS,
           options.getBatchThreads());
+      checkArgument(
+          options.getMaxRequestsPerBatch() >= 1,
+          "%s must be positive, but was %s",
+          MAX_REQUESTS_PER_BATCH_KEY,
+          options.getMaxRequestsPerBatch());
+      if (options.getMaxRequestsPerBatch() > MAX_REQUESTS_PER_BATCH_LIMIT) {
+        LOG.warn(
+            "{} value {} exceeds GCS batch limit {}; clamping to {}",
+            MAX_REQUESTS_PER_BATCH_KEY,
+            options.getMaxRequestsPerBatch(),
+            MAX_REQUESTS_PER_BATCH_LIMIT,
+            MAX_REQUESTS_PER_BATCH_LIMIT);
+        options =
+            options.toBuilder().setMaxRequestsPerBatch(MAX_REQUESTS_PER_BATCH_LIMIT).autoBuild();
+      }
       return options;
     }
   }
