@@ -150,6 +150,12 @@ public class FakeGcsClientImpl extends GcsClientImpl {
     super.deleteObject(itemId);
   }
 
+  /** {@link LocalStorageHelper} has no batch requests, so objects are deleted one by one. */
+  @Override
+  protected boolean supportsBatchRequests() {
+    return false;
+  }
+
   /**
    * Deletes an empty bucket.
    *
