@@ -1793,6 +1793,87 @@ class PrefetchBufferCacheTest {
   }
 
   @Test
+  void registerPrivateStream_serveFromCache_servesItsOwnRange() {
+    PrefetchBufferCache cache = newCache();
+    RegisteredStream stream = cache.registerPrivateStream();
+    registerCompleted(stream, FIRST_RANGE_OFFSET, FIRST_RANGE);
+    ByteBuffer destination = ByteBuffer.allocate(FIRST_RANGE.length);
+
+    int unusedServedBytes = stream.serveFromCache(FIRST_RANGE_OFFSET, destination);
+
+    assertThat(writtenBytes(destination)).isEqualTo(FIRST_RANGE);
+  }
+
+  @Test
+  void registerPrivateStream_serveFromCache_doesNotServeRangeOfAnotherPrivateStream() {
+    PrefetchBufferCache cache = newCache();
+    registerCompleted(cache.registerPrivateStream(), FIRST_RANGE_OFFSET, FIRST_RANGE);
+    RegisteredStream otherStream = cache.registerPrivateStream();
+
+    int servedBytes =
+        otherStream.serveFromCache(FIRST_RANGE_OFFSET, ByteBuffer.allocate(FIRST_RANGE.length));
+
+    assertThat(servedBytes).isEqualTo(0);
+  }
+
+  @Test
+  void registerPrivateStream_close_releasesItsBytes() {
+    PrefetchBufferCache cache = newCache();
+    RegisteredStream stream = cache.registerPrivateStream();
+    registerCompleted(stream, FIRST_RANGE_OFFSET, FIRST_RANGE);
+
+    stream.close();
+
+    assertThat(cache.getReservedBytes()).isEqualTo(0);
+  }
+
+  @Test
+  void registeredStream_serveFromCache_servesRangeOfAnotherStreamOnTheSameItem() {
+    PrefetchBufferCache cache = newCache();
+    registerCompleted(cache.registerStream(itemId("object")), FIRST_RANGE_OFFSET, FIRST_RANGE);
+    RegisteredStream otherStream = cache.registerStream(itemId("object"));
+    ByteBuffer destination = ByteBuffer.allocate(FIRST_RANGE.length);
+
+    int unusedServedBytes = otherStream.serveFromCache(FIRST_RANGE_OFFSET, destination);
+
+    assertThat(writtenBytes(destination)).isEqualTo(FIRST_RANGE);
+  }
+
+  @Test
+  void registeredStream_serveVectoredFromCache_servesItsOwnRange() throws Exception {
+    PrefetchBufferCache cache = newCache();
+    RegisteredStream stream = cache.registerPrivateStream();
+    registerCompleted(stream, FIRST_RANGE_OFFSET, FIRST_RANGE);
+    GcsObjectRange range = vectoredRange(FIRST_RANGE_OFFSET, FIRST_RANGE.length);
+
+    List<GcsObjectRange> unusedUnservedRanges =
+        stream.serveVectoredFromCache(
+            ImmutableList.of(range),
+            ByteBuffer::allocate,
+            failedRange -> failedRange.getByteBufferFuture().cancel(false));
+
+    assertThat(readBytes(range)).isEqualTo(FIRST_RANGE);
+  }
+
+  @Test
+  void registeredStream_isCovered_ownRange_returnsTrue() {
+    PrefetchBufferCache cache = newCache();
+    RegisteredStream stream = cache.registerPrivateStream();
+    registerCompleted(stream, FIRST_RANGE_OFFSET, FIRST_RANGE);
+
+    assertThat(stream.isCovered(FIRST_RANGE_OFFSET, FIRST_RANGE.length)).isTrue();
+  }
+
+  @Test
+  void registeredStream_isCovered_rangeOfAnotherPrivateStream_returnsFalse() {
+    PrefetchBufferCache cache = newCache();
+    registerCompleted(cache.registerPrivateStream(), FIRST_RANGE_OFFSET, FIRST_RANGE);
+    RegisteredStream otherStream = cache.registerPrivateStream();
+
+    assertThat(otherStream.isCovered(FIRST_RANGE_OFFSET, FIRST_RANGE.length)).isFalse();
+  }
+
+  @Test
   void signatures_doNotExposeGuavaTypes() {
     ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(
         PrefetchBufferCache.class, RegisteredStream.class);

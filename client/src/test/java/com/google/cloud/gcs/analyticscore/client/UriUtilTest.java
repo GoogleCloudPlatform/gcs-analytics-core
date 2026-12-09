@@ -27,6 +27,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -489,12 +490,42 @@ class UriUtilTest {
   }
 
   @Test
+  void getParentId_rootBucketAndInvalidInputs() {
+    GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    GcsItemId malformed = GcsItemId.builder().setBucketName("").setObjectName("a/b").build();
+
+    assertThat(UriUtil.getParentId(GcsItemId.ROOT)).isEmpty();
+    assertThat(UriUtil.getParentId(bucketId)).hasValue(GcsItemId.ROOT);
+    assertThrows(IllegalArgumentException.class, () -> UriUtil.getParentId(malformed));
+    assertThrows(NullPointerException.class, () -> UriUtil.getParentId(null));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"f, ''", "d/, ''", "/, ''", "/f, ''", "a/b, a/", "a/b/, a/", "a/b/c/f, a/b/c/"})
+  void getParentId_objectsAndDirectories_returnsParentWithoutGeneration(
+      String objectName, String expectedParentObject) {
+    GcsItemId itemId =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET)
+            .setObjectName(objectName)
+            .setContentGeneration(42L)
+            .build();
+    GcsItemId.Builder expectedBuilder = GcsItemId.builder().setBucketName(TEST_BUCKET);
+    if (!expectedParentObject.isEmpty()) {
+      expectedBuilder.setObjectName(expectedParentObject);
+    }
+
+    assertThat(UriUtil.getParentId(itemId)).hasValue(expectedBuilder.build());
+  }
+
+  @Test
   void withoutContentGeneration_stripsOrReturnsSameInstanceAndRejectsNull() {
-    GcsItemId plain = objectId(TEST_PATH);
+    GcsItemId plain =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
     GcsItemId withGen =
         GcsItemId.builder()
             .setBucketName(TEST_BUCKET)
-            .setObjectName(TEST_PATH)
+            .setObjectName(TEST_OBJECT)
             .setContentGeneration(123L)
             .build();
 
@@ -514,6 +545,17 @@ class UriUtilTest {
   void hasDotSegment_pathsWithoutDotSegment_returnsFalse(String path) {
     assertThat(UriUtil.hasDotSegment(path)).isFalse();
     assertThat(UriUtil.hasDotSegment(null)).isFalse();
+  }
+
+  @ParameterizedTest
+  @CsvSource({"a/, 0", "a/b/, 1", "a/b/c/, 2"})
+  void directoryDepth_countsInternalSlashes(String objectName, int expectedDepth) {
+    assertThat(
+            UriUtil.directoryDepth(
+                GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(objectName).build()))
+        .isEqualTo(expectedDepth);
+    assertThat(UriUtil.directoryDepth(GcsItemId.builder().setBucketName(TEST_BUCKET).build()))
+        .isEqualTo(0);
   }
 
   @Test

@@ -21,6 +21,7 @@ import static com.google.common.base.Strings.isNullOrEmpty;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.Optional;
 
 /**
  * Utility class for parsing and formatting GCS URIs.
@@ -222,6 +223,25 @@ final class UriUtil {
     return isNullOrEmpty(path) || path.endsWith(PATH_DELIMITER) ? path : path + PATH_DELIMITER;
   }
 
+  /** Returns the immediate parent ID of {@code itemId} with any content generation stripped. */
+  static Optional<GcsItemId> getParentId(GcsItemId itemId) {
+    checkNotNull(itemId, "itemId should not be null");
+    if (itemId.isRoot()) {
+      return Optional.empty();
+    }
+    if (itemId.isBucket()) {
+      return Optional.of(GcsItemId.ROOT);
+    }
+    checkArgument(itemId.isGcsObject(), "Invalid itemId: %s", itemId);
+    String trimmed = removeTrailingSlash(itemId.getObjectName().get());
+    int lastSlash = trimmed.lastIndexOf('/');
+    GcsItemId.Builder parent = GcsItemId.builder().setBucketName(itemId.getBucketName());
+    if (lastSlash > 0) {
+      parent.setObjectName(trimmed.substring(0, lastSlash + 1));
+    }
+    return Optional.of(parent.build());
+  }
+
   /** Returns {@code itemId} without any {@link GcsItemId#getContentGeneration()}. */
   static GcsItemId withoutContentGeneration(GcsItemId itemId) {
     checkNotNull(itemId, "itemId should not be null");
@@ -254,6 +274,21 @@ final class UriUtil {
       start = segEnd + 1;
     }
     return false;
+  }
+
+  /**
+   * Returns the nesting depth of a directory path (slashes remaining after stripping trailing '/').
+   */
+  static int directoryDepth(GcsItemId dirId) {
+    checkNotNull(dirId, "dirId should not be null");
+    String path = removeTrailingSlash(dirId.getObjectName().orElse(""));
+    int depth = 0;
+    for (int i = 0; i < path.length(); i++) {
+      if (path.charAt(i) == '/') {
+        depth++;
+      }
+    }
+    return depth;
   }
 
   /**

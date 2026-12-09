@@ -22,6 +22,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -53,16 +54,16 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
               a.length() == b.length() ? a.compareTo(b) : Integer.compare(a.length(), b.length()));
 
   private final GcsClient gcsClient;
-  private final int batchThreads;
+  private final GcsFileSystemOptions fileSystemOptions;
   private final Optional<Pattern> markerFilePattern;
 
   /**
    * Creates a strategy for flat-namespace buckets.
    *
    * @param gcsClient the client that sends the requests
-   * @param batchThreads the maximum number of threads that send the requests of one batch
-   *     operation, such as the object moves of {@link #renameDirectory}; {@code 0} sends them on
-   *     the calling thread
+   * @param fileSystemOptions the options of the file system. Its client options set the maximum
+   *     number of threads that send the requests of one batch operation, such as the object moves
+   *     of {@link #renameDirectory}
    * @param markerFilePattern the pattern of the marker files (for example {@code _SUCCESS}) that
    *     {@link #renameDirectory} moves last, or empty to move all objects in one phase. It is
    *     matched with {@link java.util.regex.Matcher#matches()} against the path of each
@@ -70,14 +71,11 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
    *     also allow parent directories, for example {@code ^(.+/)?_SUCCESS$}
    */
   FlatNamespaceStrategyImpl(
-      GcsClient gcsClient, int batchThreads, Optional<Pattern> markerFilePattern) {
+      GcsClient gcsClient,
+      GcsFileSystemOptions fileSystemOptions,
+      Optional<Pattern> markerFilePattern) {
     this.gcsClient = checkNotNull(gcsClient, "gcsClient must not be null");
-    checkArgument(
-        batchThreads >= 0 && batchThreads <= GcsClientOptions.MAX_BATCH_THREADS,
-        "batchThreads must be between 0 and %s, got %s",
-        GcsClientOptions.MAX_BATCH_THREADS,
-        batchThreads);
-    this.batchThreads = batchThreads;
+    this.fileSystemOptions = checkNotNull(fileSystemOptions, "fileSystemOptions must not be null");
     this.markerFilePattern = checkNotNull(markerFilePattern, "markerFilePattern must not be null");
   }
 
@@ -160,6 +158,94 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
   }
 
   @Override
+  public boolean shouldAutoRepairImplicitDirectories() {
+    return fileSystemOptions.isAutoRepairImplicitDirectoriesEnabled();
+  }
+
+  @Override
+  public void deleteDirectory(GcsItemInfo dirInfo, boolean recursive) throws IOException {
+    checkNotNull(dirInfo, "dirInfo must not be null");
+    GcsItemId dirId = dirInfo.getItemId().toDirectoryId();
+    checkArgument(dirId.isGcsObject(), "Expected a directory itemId, but got: %s", dirId);
+    if (!recursive) {
+      // A "dir/" object that holds data is not an empty directory marker: refuse to delete it, as
+      // HierarchicalNamespaceStrategyImpl does. Checked first because it needs no request.
+      if (dirInfo.getSize() != 0L) {
+        throw new DirectoryNotEmptyException(UriUtil.getStringPath(dirId));
+      }
+      if (!DeleteUtil.isPrefixEmpty(gcsClient, dirId, GcsListOptions.EMPTINESS_CHECK_FLAT)) {
+        throw new DirectoryNotEmptyException(UriUtil.getStringPath(dirId));
+      }
+      if (dirInfo.getItemType() != GcsItemInfo.ItemType.INFERRED_DIRECTORY) {
+        DeleteUtil.checkNotInterrupted(dirId);
+        gcsClient.deleteObject(DeleteUtil.itemIdWithPositiveGeneration(dirInfo));
+      }
+      return;
+    }
+
+    GcsItemId initialSelfPlaceholder =
+        dirInfo.getItemType() == GcsItemInfo.ItemType.PLACEHOLDER_DIRECTORY
+            ? DeleteUtil.itemIdWithPositiveGeneration(dirInfo)
+            : null;
+    deleteFlatSubtree(dirId, initialSelfPlaceholder);
+  }
+
+  @Override
+  public void deleteBucketContents(GcsItemId bucketId, boolean recursive) throws IOException {
+    checkNotNull(bucketId, "bucketId must not be null");
+    checkArgument(bucketId.isBucket(), "Expected a bucket itemId, but got: %s", bucketId);
+    if (!recursive) {
+      if (!DeleteUtil.isPrefixEmpty(gcsClient, bucketId, GcsListOptions.EMPTINESS_CHECK_FLAT)) {
+        throw new DirectoryNotEmptyException(UriUtil.getStringPath(bucketId));
+      }
+      return;
+    }
+    deleteFlatSubtree(bucketId, /* initialSelfPlaceholder= */ null);
+  }
+
+  private void deleteFlatSubtree(GcsItemId prefixId, @Nullable GcsItemId initialSelfPlaceholder)
+      throws IOException {
+    GcsItemId selfPlaceholder = initialSelfPlaceholder;
+    GcsClientOptions clientOptions = fileSystemOptions.getGcsClientOptions();
+    try (BatchExecutor batchExecutor = new BatchExecutor(clientOptions.getBatchThreads())) {
+      List<GcsItemId> nestedDirPlaceholders = new ArrayList<>();
+      GcsListOptions listOptions = DeleteUtil.DELETE_LIST_OPTIONS;
+      while (true) {
+        DeleteUtil.checkNotInterrupted(prefixId);
+        GcsListPage<GcsItemInfo> page = gcsClient.listObjectsPage(prefixId, listOptions);
+        if (page.getPrefixObject().isPresent()) {
+          selfPlaceholder = DeleteUtil.itemIdWithPositiveGeneration(page.getPrefixObject().get());
+        }
+        List<GcsItemId> fileIds = new ArrayList<>();
+        for (GcsItemInfo item : page.getItems()) {
+          GcsItemId targetId = DeleteUtil.itemIdWithPositiveGeneration(item);
+          (targetId.isDirectory() ? nestedDirPlaceholders : fileIds).add(targetId);
+        }
+        DeleteUtil.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, prefixId, fileIds);
+        if (!page.hasNextPage()) {
+          break;
+        }
+        listOptions =
+            DeleteUtil.DELETE_LIST_OPTIONS.toBuilder()
+                .setPageToken(page.getNextPageToken().orElseThrow())
+                .build();
+      }
+      batchExecutor.awaitRequestsCompletion();
+
+      for (List<GcsItemId> level : DeleteUtil.groupByDepthDescending(nestedDirPlaceholders)) {
+        DeleteUtil.checkNotInterrupted(prefixId);
+        DeleteUtil.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, prefixId, level);
+        batchExecutor.awaitRequestsCompletion();
+      }
+    }
+
+    if (selfPlaceholder != null) {
+      DeleteUtil.checkNotInterrupted(prefixId);
+      gcsClient.deleteObject(selfPlaceholder);
+    }
+  }
+
+  @Override
   public void renameDirectory(GcsItemId srcDirId, GcsItemId dstDirId) throws IOException {
     RenameUtil.NormalizedDirectoryRename rename =
         RenameUtil.validateAndNormalizeDirectoryRename(srcDirId, dstDirId);
@@ -185,7 +271,8 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
     nonMarkerMoves.sort(MOVE_PAIR_COMPARATOR);
     markerMoves.sort(MOVE_PAIR_COMPARATOR);
 
-    try (BatchExecutor batchExecutor = new BatchExecutor(batchThreads)) {
+    try (BatchExecutor batchExecutor =
+        new BatchExecutor(fileSystemOptions.getGcsClientOptions().getBatchThreads())) {
       executeMovePhase(batchExecutor, nonMarkerMoves);
       executeMovePhase(batchExecutor, markerMoves);
     }
