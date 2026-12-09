@@ -4423,6 +4423,33 @@ class GcsClientImplTest {
   }
 
   @Test
+  void createEmptyObject_fileWhenOverwriteFalseAndGenerationPresent_usesDoesNotExist()
+      throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId fileItemIdWithGen =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET_NAME)
+            .setObjectName(TEST_OBJECT_ID)
+            .setContentGeneration(TEST_CONTENT_GENERATION)
+            .build();
+    GcsWriteOptions noOverwriteOptions =
+        GcsWriteOptions.builder().setOverwriteExisting(false).build();
+
+    clientWithMock.createEmptyObject(fileItemIdWithGen, noOverwriteOptions);
+
+    // Exactly these two options: the generation of the ID is not sent as a precondition.
+    verify(mockStorage)
+        .create(
+            eq(
+                BlobInfo.newBuilder(BlobId.of(TEST_BUCKET_NAME, TEST_OBJECT_ID))
+                    .setContentType("application/octet-stream")
+                    .build()),
+            eq(Storage.BlobTargetOption.disableGzipContent()),
+            eq(Storage.BlobTargetOption.doesNotExist()));
+  }
+
+  @Test
   void createEmptyObject_directoryPreconditionFailedWhenObjectDoesNotExist_throwsIOException() {
     Storage mockStorage = mock(Storage.class);
     GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);

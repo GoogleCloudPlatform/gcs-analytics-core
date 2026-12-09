@@ -17,6 +17,7 @@ package com.google.cloud.gcs.analyticscore.client;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertThrowsExactly;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -207,7 +208,7 @@ class GcsFileSystemImplRenameTest {
   @ValueSource(strings = {".", "..", "a/./b", "a/../b", "a/.", "a/.."})
   void rename_dotSegmentInDestination_throwsIOExceptionBeforeAnyRpc(String invalidDst) {
     IOException e =
-        assertThrows(
+        assertThrowsExactly(
             IOException.class,
             () -> gcsFileSystem.rename(renameItemId("src.txt"), renameItemId(invalidDst)));
 
@@ -283,7 +284,8 @@ class GcsFileSystemImplRenameTest {
     stubRenameDefaults();
     stubRenameFile("a.txt", 1L);
 
-    IOException e = assertRenameThrows(IOException.class, renameItemId("a.txt"), GcsItemId.ROOT);
+    IOException e =
+        assertRenameThrowsExactly(IOException.class, renameItemId("a.txt"), GcsItemId.ROOT);
 
     assertThat(e).hasMessageThat().isEqualTo("A file cannot be created in root.");
     verifyNoRenameMoves();
@@ -309,7 +311,7 @@ class GcsFileSystemImplRenameTest {
     stubRenameFlatDirectory("target/", 3L);
 
     IOException e =
-        assertRenameThrows(IOException.class, renameItemId("a/.."), renameItemId("target/"));
+        assertRenameThrowsExactly(IOException.class, renameItemId("a/.."), renameItemId("target/"));
 
     assertThat(e).hasMessageThat().contains("invalid relative path");
     verifyNoRenameMoves();
@@ -336,6 +338,22 @@ class GcsFileSystemImplRenameTest {
     runRename(renameItemId("dir/"), renameItemId("target/"));
 
     verifyRenameMove("dir/", 10L, "target/dir/");
+  }
+
+  @Test
+  void rename_directoryIntoImplicitDirectory_movesUnderDirectoryAndNotOntoIt() throws IOException {
+    stubRenameDefaults();
+    stubRenameFlatDirectory("dir/", 10L);
+    // target/ has no placeholder object: it exists only because an object is under it.
+    doReturn(Optional.of(renameObjectInfo("target/other.txt", 12L)))
+        .when(mockClient)
+        .listFirstObjectWithPrefix(renameItemId("target/"));
+
+    runRename(renameItemId("dir/"), renameItemId("target/"));
+
+    // The only move goes to the child target/dir/, so nothing is moved onto target/ itself.
+    verifyRenameMove("dir/", 10L, "target/dir/");
+    verify(mockClient, times(1)).moveObject(any(), any());
   }
 
   @Test
@@ -420,7 +438,8 @@ class GcsFileSystemImplRenameTest {
     stubRenameDefaults();
     stubRenameFlatDirectory("dir/", 10L);
 
-    IOException e = assertRenameThrows(IOException.class, renameItemId(src), renameItemId(dst));
+    IOException e =
+        assertRenameThrowsExactly(IOException.class, renameItemId(src), renameItemId(dst));
 
     assertThat(e).hasMessageThat().contains("Rename dir to self is forbidden");
     verifyNoRenameMoves();
@@ -432,7 +451,8 @@ class GcsFileSystemImplRenameTest {
     stubRenameDefaults();
     stubRenameFlatDirectory("dir/", 10L);
 
-    IOException e = assertRenameThrows(IOException.class, renameItemId("dir/"), renameItemId(dst));
+    IOException e =
+        assertRenameThrowsExactly(IOException.class, renameItemId("dir/"), renameItemId(dst));
 
     assertThat(e).hasMessageThat().contains("Rename to subdir is forbidden");
     verifyNoRenameMoves();
@@ -962,7 +982,7 @@ class GcsFileSystemImplRenameTest {
             callerPool.submit(
                 () -> {
                   allCallersReady.countDown();
-                  start.await();
+                  assertThat(start.await(5, TimeUnit.SECONDS)).isTrue();
                   fs.rename(src, dst);
                   return null;
                 }));
@@ -1193,6 +1213,14 @@ class GcsFileSystemImplRenameTest {
       Class<T> expectedType, GcsItemId src, GcsItemId dst) {
     try (GcsFileSystemImpl fs = newRenameFs(renameOptions().build())) {
       return assertThrows(expectedType, () -> fs.rename(src, dst));
+    }
+  }
+
+  /** Like {@link #assertRenameThrows}, but a subclass of {@code expectedType} does not pass. */
+  private <T extends Throwable> T assertRenameThrowsExactly(
+      Class<T> expectedType, GcsItemId src, GcsItemId dst) {
+    try (GcsFileSystemImpl fs = newRenameFs(renameOptions().build())) {
+      return assertThrowsExactly(expectedType, () -> fs.rename(src, dst));
     }
   }
 

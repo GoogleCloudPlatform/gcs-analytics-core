@@ -1814,4 +1814,26 @@ class FakeGcsClientImplTest {
     assertThat(fakeGcsClient.getGcsItemInfo(dirId).getContentType())
         .hasValue("application/octet-stream");
   }
+
+  @Test
+  void createEmptyObject_noOverwriteFileIdWithGenerationAndNoExistingObject_createsObject()
+      throws IOException {
+    GcsItemId fileId =
+        GcsItemId.builder()
+            .setBucketName("empty-obj-bucket")
+            .setObjectName("new-with-generation.txt")
+            .build();
+    GcsItemId fileIdWithGeneration =
+        GcsItemId.builder()
+            .setBucketName("empty-obj-bucket")
+            .setObjectName("new-with-generation.txt")
+            .setContentGeneration(7L)
+            .build();
+    GcsWriteOptions noOverwrite = GcsWriteOptions.builder().setOverwriteExisting(false).build();
+
+    // Without overwrite the generation of the ID is not a precondition: the object must not exist.
+    fakeGcsClient.createEmptyObject(fileIdWithGeneration, noOverwrite);
+
+    assertThat(fakeGcsClient.getGcsItemInfo(fileId).getSize()).isEqualTo(0L);
+  }
 }
