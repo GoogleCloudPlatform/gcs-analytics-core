@@ -28,14 +28,14 @@ class GcsPrefetchOptionsTest {
   private static final long MB = 1024L * 1024;
 
   @Test
-  void build_defaultValues_isDisabledWithTwoGigabyteCacheAndOneMinuteTtl() {
+  void build_defaultValues_isDisabledWith256MbCacheAndOneMinuteTtl() {
     GcsPrefetchOptions options = GcsPrefetchOptions.builder().build();
 
     assertThat(options)
         .isEqualTo(
             GcsPrefetchOptions.builder()
                 .setEnabled(false)
-                .setBufferCacheMaxSizeBytes(2048 * MB)
+                .setBufferCacheMaxSizeBytes(256 * MB)
                 .setBufferCacheTtlSeconds(60)
                 .build());
   }

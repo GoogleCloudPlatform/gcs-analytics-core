@@ -236,10 +236,21 @@ public abstract class GcsFileSystemOptions {
 
     public GcsFileSystemOptions build() {
       GcsFileSystemOptions options = autoBuild();
-      checkArgument(
-          !options.getGcsPrefetchOptions().isEnabled()
-              || options.getGcsCacheOptions().getFooterCacheMaxSizeBytes() > 0,
-          "footerCacheMaxSizeBytes must be positive when prefetch is enabled");
+      if (options.getGcsPrefetchOptions().isEnabled()) {
+        GcsReadOptions readOptions = options.getGcsClientOptions().getGcsReadOptions();
+        checkArgument(
+            options.getGcsCacheOptions().getFooterCacheMaxSizeBytes() > 0,
+            "footerCacheMaxSizeBytes must be positive when prefetch is enabled");
+        checkArgument(
+            readOptions.isFooterPrefetchEnabled(),
+            "footerPrefetchEnabled must be true when prefetch is enabled");
+        checkArgument(
+            readOptions.getFooterPrefetchSizeSmallFile() > 0,
+            "footerPrefetchSizeSmallFile must be positive when prefetch is enabled");
+        checkArgument(
+            readOptions.getFooterPrefetchSizeLargeFile() > 0,
+            "footerPrefetchSizeLargeFile must be positive when prefetch is enabled");
+      }
       return options;
     }
   }

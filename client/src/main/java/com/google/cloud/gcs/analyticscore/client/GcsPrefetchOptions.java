@@ -22,7 +22,12 @@ import com.google.auto.value.AutoValue;
 import com.google.cloud.gcs.analyticscore.common.ConfigurationUtil;
 import java.util.Map;
 
-/** Configuration options for predictive prefetching of Parquet reads. */
+/**
+ * Configuration options for predictive prefetching of Parquet reads.
+ *
+ * <p>Requires footer prefetching to be enabled with a footer prefetch size large enough to cover
+ * the Parquet footer.
+ */
 @AutoValue
 public abstract class GcsPrefetchOptions {
 
@@ -33,15 +38,18 @@ public abstract class GcsPrefetchOptions {
       "analytics-core.prefetch.buffer.cache.ttl-seconds";
 
   private static final boolean DEFAULT_ENABLED = false;
-  private static final long DEFAULT_BUFFER_CACHE_MAX_SIZE_BYTES = 2L * 1024 * 1024 * 1024;
+  private static final long DEFAULT_BUFFER_CACHE_MAX_SIZE_BYTES = 256L * 1024 * 1024;
   private static final long DEFAULT_BUFFER_CACHE_TTL_SECONDS = 60;
 
   /** Returns whether predictive prefetching is enabled. */
   public abstract boolean isEnabled();
 
   /**
-   * Returns the maximum total size (in bytes) of cached prefetched ranges, including in-flight
-   * downloads.
+   * Returns the approximate maximum total size (in bytes) of on-heap prefetched buffers held per
+   * {@link GcsFileSystem} instance, including in-flight downloads.
+   *
+   * <p>Evicted or cancelled downloads that already started can briefly push heap usage above this
+   * limit until they finish. Ranges that do not fit are read directly from GCS.
    */
   public abstract long getBufferCacheMaxSizeBytes();
 
@@ -90,8 +98,11 @@ public abstract class GcsPrefetchOptions {
     public abstract Builder setEnabled(boolean enabled);
 
     /**
-     * Sets the maximum total size (in bytes) of cached prefetched ranges, including in-flight
-     * downloads.
+     * Sets the approximate maximum total size (in bytes) of on-heap prefetched buffers held per
+     * {@link GcsFileSystem} instance, including in-flight downloads.
+     *
+     * <p>Evicted or cancelled downloads that already started can briefly push heap usage above this
+     * limit until they finish. Ranges that do not fit are read directly from GCS.
      */
     public abstract Builder setBufferCacheMaxSizeBytes(long bufferCacheMaxSizeBytes);
 

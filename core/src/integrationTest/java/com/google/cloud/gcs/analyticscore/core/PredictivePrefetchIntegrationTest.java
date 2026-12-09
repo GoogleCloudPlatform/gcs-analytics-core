@@ -33,10 +33,13 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.util.Map;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 @EnabledIfSystemProperty(named = "gcs.integration.test.bucket", matches = ".+")
@@ -68,6 +71,7 @@ class PredictivePrefetchIntegrationTest {
         new ByteArrayInputStream(NON_PARQUET_CONTENT.getBytes(UTF_8)), NON_PARQUET_OBJECT_NAME);
   }
 
+  /** Verifies that sequential reads from offset 0 do not regress when prefetch is enabled. */
   @ParameterizedTest
   @ValueSource(
       strings = {
@@ -84,6 +88,7 @@ class PredictivePrefetchIntegrationTest {
     assertThat(actualBytes).isEqualTo(expectedBytes);
   }
 
+  /** Verifies that sampled reads on a multi-row-group file do not regress with prefetch enabled. */
   @Test
   void readSampledRanges_prefetchEnabled_returnsSameBytesAsPrefetchDisabled() throws IOException {
     URI uri =
@@ -96,6 +101,7 @@ class PredictivePrefetchIntegrationTest {
     assertThat(actualBytes).isEqualTo(expectedBytes);
   }
 
+  /** Verifies cold-schema Parquet reads match prefetch-disabled output. */
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
   void readProjectedRecords_prefetchEnabled_returnsSameRecordCountAsPrefetchDisabled(
@@ -113,20 +119,21 @@ class PredictivePrefetchIntegrationTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {true, false})
+  @MethodSource("warmTargetFilesAndVectoredModes")
   void readProjectedRecords_warmSchemaOnSameFileSystem_servesBytesFromPrefetchCache(
-      boolean readVectoredEnabled) {
-    URI uri =
+      String targetFileName, boolean readVectoredEnabled) {
+    URI warmupUri =
         IntegrationTestHelper.getGcsObjectUriForFile(
             IntegrationTestHelper.TPCDS_CUSTOMER_SMALL_FILE);
+    URI targetUri = IntegrationTestHelper.getGcsObjectUriForFile(targetFileName);
     RecordingOperationListener listener = new RecordingOperationListener();
 
     try (GcsFileSystem gcsFileSystem =
         new GcsFileSystemImpl(createOptions(PREFETCH_ENABLED, listener))) {
       ParquetHelper.readParquetObjectRecords(
-          gcsFileSystem, uri, PROJECTED_SCHEMA, readVectoredEnabled);
+          gcsFileSystem, warmupUri, PROJECTED_SCHEMA, readVectoredEnabled);
       ParquetHelper.readParquetObjectRecords(
-          gcsFileSystem, uri, PROJECTED_SCHEMA, readVectoredEnabled);
+          gcsFileSystem, targetUri, PROJECTED_SCHEMA, readVectoredEnabled);
     }
 
     assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_CACHE_HIT))
@@ -134,25 +141,34 @@ class PredictivePrefetchIntegrationTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {true, false})
+  @MethodSource("warmTargetFilesAndVectoredModes")
   void readProjectedRecords_warmSchemaOnSameFileSystem_returnsSameRecordCountAsPrefetchDisabled(
-      boolean readVectoredEnabled) {
-    URI uri =
+      String targetFileName, boolean readVectoredEnabled) {
+    URI warmupUri =
         IntegrationTestHelper.getGcsObjectUriForFile(
             IntegrationTestHelper.TPCDS_CUSTOMER_SMALL_FILE);
+    URI targetUri = IntegrationTestHelper.getGcsObjectUriForFile(targetFileName);
     long expectedRecordCount =
-        readProjectedRecords(uri, readVectoredEnabled, createOptions(PREFETCH_DISABLED));
+        readProjectedRecords(targetUri, readVectoredEnabled, createOptions(PREFETCH_DISABLED));
 
     long warmRecordCount;
     try (GcsFileSystem gcsFileSystem = new GcsFileSystemImpl(createOptions(PREFETCH_ENABLED))) {
       ParquetHelper.readParquetObjectRecords(
-          gcsFileSystem, uri, PROJECTED_SCHEMA, readVectoredEnabled);
+          gcsFileSystem, warmupUri, PROJECTED_SCHEMA, readVectoredEnabled);
       warmRecordCount =
           ParquetHelper.readParquetObjectRecords(
-              gcsFileSystem, uri, PROJECTED_SCHEMA, readVectoredEnabled);
+              gcsFileSystem, targetUri, PROJECTED_SCHEMA, readVectoredEnabled);
     }
 
     assertThat(warmRecordCount).isEqualTo(expectedRecordCount);
+  }
+
+  private static Stream<Arguments> warmTargetFilesAndVectoredModes() {
+    return Stream.of(
+        Arguments.of(IntegrationTestHelper.TPCDS_CUSTOMER_SMALL_FILE, true),
+        Arguments.of(IntegrationTestHelper.TPCDS_CUSTOMER_SMALL_FILE, false),
+        Arguments.of(IntegrationTestHelper.TPCDS_CUSTOMER_MEDIUM_FILE, true),
+        Arguments.of(IntegrationTestHelper.TPCDS_CUSTOMER_MEDIUM_FILE, false));
   }
 
   @Test

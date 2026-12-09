@@ -59,7 +59,7 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
       GcsFileSystem gcsFileSystem, GcsFileInfo gcsFileInfo) throws IOException {
     checkState(gcsFileInfo != null, "GcsFileInfo shouldn't be null");
     VectoredSeekableByteChannel channel =
-        openReadChannel(gcsFileSystem, gcsFileInfo.getItemInfo().getItemId(), gcsFileInfo);
+        openStreamChannel(gcsFileSystem, gcsFileInfo.getItemInfo().getItemId(), gcsFileInfo);
     return new GoogleCloudStorageInputStream(gcsFileSystem, channel, gcsFileInfo);
   }
 
@@ -73,7 +73,7 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
   public static GoogleCloudStorageInputStream create(GcsFileSystem gcsFileSystem, GcsItemId itemId)
       throws IOException {
     checkState(gcsFileSystem != null, "GcsFileSystem shouldn't be null");
-    VectoredSeekableByteChannel channel = openReadChannel(gcsFileSystem, itemId, null);
+    VectoredSeekableByteChannel channel = openStreamChannel(gcsFileSystem, itemId, null);
     return new GoogleCloudStorageInputStream(gcsFileSystem, channel, itemId);
   }
 
@@ -248,7 +248,7 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
             recorder -> {
               adoptResolvedItemInfo(channel);
               try (VectoredSeekableByteChannel byteChannel =
-                  openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo)) {
+                  openPositionalChannel(gcsFileSystem, gcsItemId, gcsFileInfo)) {
                 byteChannel.position(position);
                 int numberOfBytesRead =
                     Math.max(
@@ -277,7 +277,7 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
             recorder -> {
               long size = size();
               try (VectoredSeekableByteChannel byteChannel =
-                  openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo)) {
+                  openPositionalChannel(gcsFileSystem, gcsItemId, gcsFileInfo)) {
                 long startPosition = Math.max(0, size - length);
                 byteChannel.position(startPosition);
                 int bytesRead = readUntilFull(byteChannel, ByteBuffer.wrap(buffer, offset, length));
@@ -297,7 +297,7 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
 
   /**
    * Reads until {@code dst} is full or the channel has no more bytes, because a channel may return
-   * fewer bytes than asked, for example when only part of the range is cached.
+   * fewer bytes than asked.
    *
    * @return the number of bytes read, or -1 if the channel was at the end of the stream
    */
@@ -315,8 +315,35 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
     return totalBytesRead;
   }
 
-  private static VectoredSeekableByteChannel openReadChannel(
+  private static VectoredSeekableByteChannel openStreamChannel(
       GcsFileSystem gcsFileSystem, GcsItemId gcsItemId, GcsFileInfo gcsFileInfo)
+      throws IOException {
+    GcsReadOptions readOptions =
+        gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions();
+    Optional<PredictivePrefetchOptimizer> prefetchOptimizer =
+        createPrefetchOptimizer(gcsFileSystem.getCacheManager(), readOptions);
+    return openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, prefetchOptimizer);
+  }
+
+  /**
+   * Opens a short-lived channel for {@link #readFully} and {@link #readTail} without predictive
+   * prefetching, because closing the channel immediately cancels prefetches and would record a
+   * single dictionary-page read as a dictionary filter in schema history.
+   */
+  private static VectoredSeekableByteChannel openPositionalChannel(
+      GcsFileSystem gcsFileSystem, GcsItemId gcsItemId, GcsFileInfo gcsFileInfo)
+      throws IOException {
+    GcsReadOptions readOptions =
+        gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions();
+    return openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, Optional.empty());
+  }
+
+  private static VectoredSeekableByteChannel openReadChannel(
+      GcsFileSystem gcsFileSystem,
+      GcsItemId gcsItemId,
+      GcsFileInfo gcsFileInfo,
+      GcsReadOptions readOptions,
+      Optional<PredictivePrefetchOptimizer> prefetchOptimizer)
       throws IOException {
     return gcsFileSystem
         .getTelemetry()
@@ -325,8 +352,6 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
             Metric.OPEN_DURATION,
             COMMON_ATTRIBUTES,
             recorder -> {
-              GcsReadOptions readOptions =
-                  gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions();
               SmartReadChannel.Builder channelBuilder =
                   SmartReadChannel.builder()
                       .setItemId(gcsItemId)
@@ -340,8 +365,7 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
                       .addOptimizer(
                           new GcsFooterOptimizer(readOptions, gcsFileSystem.getTelemetry()));
               // Runs after the footer optimizer, so footer reads it serves are not prefetch misses.
-              createPrefetchOptimizer(gcsFileSystem.getCacheManager(), readOptions)
-                  .ifPresent(channelBuilder::addOptimizer);
+              prefetchOptimizer.ifPresent(channelBuilder::addOptimizer);
               VectoredSeekableByteChannel rawChannel =
                   gcsFileInfo != null
                       ? gcsFileSystem.open(gcsFileInfo, readOptions)

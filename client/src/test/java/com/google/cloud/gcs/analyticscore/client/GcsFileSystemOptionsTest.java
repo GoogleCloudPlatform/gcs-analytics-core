@@ -139,6 +139,87 @@ class GcsFileSystemOptionsTest {
   }
 
   @Test
+  void build_prefetchEnabledWithFooterPrefetchDisabled_throwsIllegalArgumentException() {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder()
+            .setGcsClientOptions(
+                GcsClientOptions.builder()
+                    .setGcsReadOptions(
+                        GcsReadOptions.builder().setFooterPrefetchEnabled(false).build())
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build());
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerPrefetchEnabled must be true when prefetch is enabled");
+  }
+
+  @Test
+  void build_prefetchEnabledWithNonPositiveSmallFileFooterPrefetchSize_throwsIllegalArgument() {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder()
+            .setGcsClientOptions(
+                GcsClientOptions.builder()
+                    .setGcsReadOptions(
+                        GcsReadOptions.builder().setFooterPrefetchSizeSmallFile(0).build())
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build());
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerPrefetchSizeSmallFile must be positive when prefetch is enabled");
+  }
+
+  @Test
+  void build_prefetchEnabledWithNonPositiveLargeFileFooterPrefetchSize_throwsIllegalArgument() {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder()
+            .setGcsClientOptions(
+                GcsClientOptions.builder()
+                    .setGcsReadOptions(
+                        GcsReadOptions.builder().setFooterPrefetchSizeLargeFile(0).build())
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build());
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerPrefetchSizeLargeFile must be positive when prefetch is enabled");
+  }
+
+  @Test
+  void build_prefetchDisabledWithFooterPrefetchDisabledAndZeroSizes_succeeds() {
+    GcsFileSystemOptions options =
+        GcsFileSystemOptions.builder()
+            .setGcsCacheOptions(
+                GcsCacheOptions.builder()
+                    .setFooterCacheEnabled(false)
+                    .setFooterCacheMaxSizeBytes(0)
+                    .build())
+            .setGcsClientOptions(
+                GcsClientOptions.builder()
+                    .setGcsReadOptions(
+                        GcsReadOptions.builder()
+                            .setFooterPrefetchEnabled(false)
+                            .setFooterPrefetchSizeSmallFile(0)
+                            .setFooterPrefetchSizeLargeFile(0)
+                            .build())
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(false).build())
+            .build();
+
+    assertThat(options.getGcsPrefetchOptions().isEnabled()).isFalse();
+  }
+
+  @Test
   void createFromOptions_withBidiProtocol_shouldParseCorrectly() {
     ImmutableMap<String, String> properties = ImmutableMap.of("fs.gs.client.protocol", "BIDI");
 
