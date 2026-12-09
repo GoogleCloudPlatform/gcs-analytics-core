@@ -61,7 +61,9 @@ class PrefetchSchedulerTest {
     channel = new FakePrefetchChannel(content);
     telemetry = new Telemetry(ImmutableList.of());
     bufferCache = new PrefetchBufferCache(CONTENT_LENGTH, 60, telemetry);
-    scheduler = new PrefetchScheduler(ITEM_ID, bufferCache, MAX_MERGE_BYTES);
+    scheduler =
+        new PrefetchScheduler(
+            bufferCache.registerStream(ITEM_ID), bufferCache.getMaxSizeBytes(), MAX_MERGE_BYTES);
   }
 
   @AfterEach
@@ -136,24 +138,24 @@ class PrefetchSchedulerTest {
   }
 
   @Test
-  void schedule_rangeInsideAnotherRange_returnsTrue() {
+  void schedule_rangeInsideAnotherRange_returnsTheOuterRange() {
     Range<Long> columnChunk = Range.closedOpen(0L, 2 * MAX_MERGE_BYTES);
     Range<Long> dictionaryPage = Range.closedOpen(0L, 8L);
 
-    boolean scheduled =
+    ImmutableList<Range<Long>> scheduled =
         scheduler.schedule(channel, ImmutableList.of(dictionaryPage, columnChunk), CONTENT_LENGTH);
 
-    assertThat(scheduled).isTrue();
+    assertThat(scheduled).containsExactly(columnChunk);
   }
 
   @Test
-  void schedule_rangeLongerThanCache_skipsItAndReturnsFalse() {
+  void schedule_rangeLongerThanCache_skipsItAndReturnsNoRanges() {
     long fileSize = 2L * CONTENT_LENGTH;
 
-    boolean scheduled =
+    ImmutableList<Range<Long>> scheduled =
         scheduler.schedule(channel, ImmutableList.of(Range.closedOpen(0L, fileSize)), fileSize);
 
-    assertThat(scheduled).isFalse();
+    assertThat(scheduled).isEmpty();
     assertThat(channel.fetchedRanges()).isEmpty();
   }
 
@@ -164,12 +166,15 @@ class PrefetchSchedulerTest {
       otherStream.registerRange(
           RANGE_LENGTH * 8L, CONTENT_LENGTH - freeBytes, new CompletableFuture<>(), () -> {});
       try (PrefetchScheduler smallMergeScheduler =
-          new PrefetchScheduler(ITEM_ID, bufferCache, 2 * RANGE_LENGTH)) {
+          new PrefetchScheduler(
+              bufferCache.registerStream(ITEM_ID),
+              bufferCache.getMaxSizeBytes(),
+              2 * RANGE_LENGTH)) {
 
-        boolean scheduled =
+        ImmutableList<Range<Long>> scheduled =
             smallMergeScheduler.schedule(channel, rangesAt(0, 32, 64), CONTENT_LENGTH);
 
-        assertThat(scheduled).isFalse();
+        assertThat(scheduled).containsExactly(Range.closedOpen(0L, 2L * RANGE_LENGTH));
         assertThat(bufferCache.isCovered(ITEM_ID, 0, 2 * RANGE_LENGTH)).isTrue();
       }
     }
@@ -187,10 +192,11 @@ class PrefetchSchedulerTest {
   }
 
   @Test
-  void schedule_rangeAlreadyCached_returnsTrue() {
+  void schedule_rangeAlreadyCached_returnsThatRange() {
     schedule(RANGE_OFFSET);
 
-    assertThat(schedule(RANGE_OFFSET)).isTrue();
+    assertThat(schedule(RANGE_OFFSET))
+        .containsExactly(Range.closedOpen(RANGE_OFFSET, RANGE_OFFSET + RANGE_LENGTH));
   }
 
   @Test
@@ -255,22 +261,22 @@ class PrefetchSchedulerTest {
   }
 
   @Test
-  void schedule_channelThrowsIOException_failsEveryFetchAndReturnsFalse() {
+  void schedule_channelThrowsIOException_failsEveryFetchAndReturnsNoRanges() {
     channel.failWith(new IOException("rejected"));
 
-    boolean scheduled = schedule(RANGE_OFFSET, RANGE_OFFSET + 2 * RANGE_LENGTH);
+    ImmutableList<Range<Long>> scheduled = schedule(RANGE_OFFSET, RANGE_OFFSET + 2 * RANGE_LENGTH);
 
-    assertThat(scheduled).isFalse();
+    assertThat(scheduled).isEmpty();
     assertThat(failedFetchCount()).isEqualTo(2);
   }
 
   @Test
-  void schedule_channelThrowsRuntimeException_failsEveryFetchAndReturnsFalse() {
+  void schedule_channelThrowsRuntimeException_failsEveryFetchAndReturnsNoRanges() {
     channel.failWith(new UnsupportedOperationException("prefetch is not supported"));
 
-    boolean scheduled = schedule(RANGE_OFFSET, RANGE_OFFSET + 2 * RANGE_LENGTH);
+    ImmutableList<Range<Long>> scheduled = schedule(RANGE_OFFSET, RANGE_OFFSET + 2 * RANGE_LENGTH);
 
-    assertThat(scheduled).isFalse();
+    assertThat(scheduled).isEmpty();
     assertThat(failedFetchCount()).isEqualTo(2);
   }
 
@@ -317,7 +323,7 @@ class PrefetchSchedulerTest {
   }
 
   @Test
-  void schedule_rangeReadBeforeScheduleReturns_returnsTrue() throws IOException {
+  void schedule_rangeReadBeforeScheduleReturns_returnsThatRange() throws IOException {
     VectoredSeekableByteChannel readingChannel = mock(VectoredSeekableByteChannel.class);
     doAnswer(
             invocation -> {
@@ -328,7 +334,8 @@ class PrefetchSchedulerTest {
         .when(readingChannel)
         .prefetchVectored(any(), any());
 
-    assertThat(scheduler.schedule(readingChannel, rangesAt(RANGE_OFFSET), CONTENT_LENGTH)).isTrue();
+    assertThat(scheduler.schedule(readingChannel, rangesAt(RANGE_OFFSET), CONTENT_LENGTH))
+        .containsExactly(Range.closedOpen(RANGE_OFFSET, RANGE_OFFSET + RANGE_LENGTH));
   }
 
   @Test
@@ -415,7 +422,7 @@ class PrefetchSchedulerTest {
         .containsExactly(Range.closedOpen(RANGE_OFFSET, RANGE_OFFSET + RANGE_LENGTH));
   }
 
-  private boolean schedule(long... rangeOffsets) {
+  private ImmutableList<Range<Long>> schedule(long... rangeOffsets) {
     return scheduler.schedule(channel, rangesAt(rangeOffsets), CONTENT_LENGTH);
   }
 

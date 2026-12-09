@@ -18,6 +18,7 @@ package com.google.cloud.gcs.analyticscore.core.optimizer;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.google.cloud.gcs.analyticscore.client.AnalyticsCacheManager;
 import com.google.cloud.gcs.analyticscore.client.GcsFileInfo;
@@ -150,5 +151,71 @@ class FormatOptimizerTest {
 
     assertThat(remaining).isSameInstanceAs(ranges);
     assertThat(range.getByteBufferFuture().isDone()).isFalse();
+  }
+
+  @Test
+  void afterRead_defaultIsNoOp() {
+    VectoredSeekableByteChannel delegate = mock(VectoredSeekableByteChannel.class);
+    FormatOptimizer optimizer = newNoOpOptimizer();
+
+    optimizer.afterRead(0L, 10, delegate);
+
+    verifyNoInteractions(delegate);
+  }
+
+  @Test
+  void readVectoredWithDelegate_defaultDelegatesToTwoArgOverload() throws IOException {
+    VectoredSeekableByteChannel delegate = mock(VectoredSeekableByteChannel.class);
+    List<GcsObjectRange> remainingAfterTwoArg = ImmutableList.of();
+    FormatOptimizer optimizer =
+        new FormatOptimizer() {
+          @Override
+          public boolean isApplicable(GcsItemId itemId) {
+            return true;
+          }
+
+          @Override
+          public void onOpen(GcsItemId itemId, AnalyticsCacheManager cacheManager) {}
+
+          @Override
+          public int read(long position, ByteBuffer dst, VectoredSeekableByteChannel channel) {
+            return 0;
+          }
+
+          @Override
+          public List<GcsObjectRange> readVectored(
+              List<GcsObjectRange> ranges, java.util.function.IntFunction<ByteBuffer> allocate) {
+            return remainingAfterTwoArg;
+          }
+        };
+    GcsObjectRange range =
+        GcsObjectRange.builder()
+            .setOffset(0)
+            .setLength(10)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+
+    List<GcsObjectRange> result =
+        optimizer.readVectored(ImmutableList.of(range), ByteBuffer::allocate, delegate);
+
+    assertThat(result).isSameInstanceAs(remainingAfterTwoArg);
+    verifyNoInteractions(delegate);
+  }
+
+  private static FormatOptimizer newNoOpOptimizer() {
+    return new FormatOptimizer() {
+      @Override
+      public boolean isApplicable(GcsItemId itemId) {
+        return true;
+      }
+
+      @Override
+      public void onOpen(GcsItemId itemId, AnalyticsCacheManager cacheManager) {}
+
+      @Override
+      public int read(long position, ByteBuffer dst, VectoredSeekableByteChannel delegate) {
+        return 0;
+      }
+    };
   }
 }

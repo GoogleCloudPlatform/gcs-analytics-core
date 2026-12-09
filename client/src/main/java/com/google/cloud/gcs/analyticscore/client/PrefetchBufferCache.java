@@ -46,10 +46,12 @@ import javax.annotation.Nullable;
  * serves single-buffer and vectored reads from those ranges.
  *
  * <p>Ranges are offered through a {@link RegisteredStream}, so every stored range belongs to an
- * object with at least one open stream. The total length of stored ranges, including ranges that
- * are still downloading, never exceeds the configured byte limit. A range that does not fit is not
- * stored, and its reader reads those bytes from the object instead. A range that is evicted while
- * it is still downloading stops counting toward the limit, and its download is not cancelled.
+ * object with at least one open stream. Streams registered for the same item share its ranges. A
+ * private stream shares its ranges with no other stream. The total length of stored ranges,
+ * including ranges that are still downloading, never exceeds the configured byte limit. A range
+ * that does not fit is not stored, and its reader reads those bytes from the object instead. A
+ * range that is evicted while it is still downloading stops counting toward the limit, and its
+ * download is not cancelled.
  *
  * <p>A small range may be cached alongside a larger range that contains it, for example a
  * dictionary page next to the whole column chunk. A read is served by a covering range that is
@@ -75,9 +77,10 @@ public final class PrefetchBufferCache {
   private final LongSupplier nanoClock;
   private final AtomicLong reservedBytes = new AtomicLong();
 
-  // Every change to an item's ranges runs inside itemStates.compute for that item. Code that can
-  // call back into this class (futures, telemetry) never runs inside that function.
-  private final ConcurrentHashMap<GcsItemId, ItemState> itemStates = new ConcurrentHashMap<>();
+  // Keyed by the item of the streams that share the ranges, or by an object of its own for a
+  // private stream. Every change to a key's ranges runs inside itemStates.compute for that key.
+  // Code that can call back into this class (futures, telemetry) never runs inside that function.
+  private final ConcurrentHashMap<Object, ItemState> itemStates = new ConcurrentHashMap<>();
 
   /**
    * Creates a cache storing exact byte ranges.
@@ -113,14 +116,27 @@ public final class PrefetchBufferCache {
    */
   public RegisteredStream registerStream(GcsItemId itemId) {
     checkNotNull(itemId, "itemId cannot be null");
+    return registerStreamUnder(itemId);
+  }
+
+  /**
+   * Registers an open stream whose ranges no other stream can read, and returns its handle. Use it
+   * for a stream that cannot name the generation of the object it reads, so that streams reading
+   * different generations never share bytes. The stream's ranges are evicted when it closes.
+   */
+  public RegisteredStream registerPrivateStream() {
+    return registerStreamUnder(new Object());
+  }
+
+  private RegisteredStream registerStreamUnder(Object cacheKey) {
     itemStates.compute(
-        itemId,
-        (id, existingState) -> {
+        cacheKey,
+        (key, existingState) -> {
           ItemState state = existingState != null ? existingState : new ItemState();
           state.openStreams++;
           return state;
         });
-    return new RegisteredStream(itemId);
+    return new RegisteredStream(cacheKey);
   }
 
   /**
@@ -136,9 +152,13 @@ public final class PrefetchBufferCache {
    */
   public int serveFromCache(GcsItemId itemId, long position, ByteBuffer dst) {
     checkNotNull(itemId, "itemId cannot be null");
+    return serveFromCacheUnder(itemId, position, dst);
+  }
+
+  private int serveFromCacheUnder(Object cacheKey, long position, ByteBuffer dst) {
     checkNotNull(dst, "dst cannot be null");
     checkArgument(position >= 0, "position %s must be non-negative", position);
-    ItemState state = itemStates.get(itemId);
+    ItemState state = itemStates.get(cacheKey);
     if (state == null) {
       return 0;
     }
@@ -179,11 +199,19 @@ public final class PrefetchBufferCache {
       IntFunction<ByteBuffer> allocate,
       Consumer<GcsObjectRange> onDownloadFailed) {
     checkNotNull(itemId, "itemId cannot be null");
+    return serveVectoredFromCacheUnder(itemId, ranges, allocate, onDownloadFailed);
+  }
+
+  private List<GcsObjectRange> serveVectoredFromCacheUnder(
+      Object cacheKey,
+      List<GcsObjectRange> ranges,
+      IntFunction<ByteBuffer> allocate,
+      Consumer<GcsObjectRange> onDownloadFailed) {
     checkNotNull(ranges, "ranges cannot be null");
     checkNotNull(allocate, "allocate cannot be null");
     checkNotNull(onDownloadFailed, "onDownloadFailed cannot be null");
     ranges.forEach(range -> checkNotNull(range, "range cannot be null"));
-    ItemState state = itemStates.get(itemId);
+    ItemState state = itemStates.get(cacheKey);
     List<GcsObjectRange> unservedRanges = new ArrayList<>();
     for (GcsObjectRange range : ranges) {
       if (range.getByteBufferFuture().isDone()) {
@@ -205,16 +233,20 @@ public final class PrefetchBufferCache {
    */
   public boolean isCovered(GcsItemId itemId, long offset, int length) {
     checkNotNull(itemId, "itemId cannot be null");
-    ItemState state = itemStates.get(itemId);
+    return isCoveredUnder(itemId, offset, length);
+  }
+
+  private boolean isCoveredUnder(Object cacheKey, long offset, int length) {
+    ItemState state = itemStates.get(cacheKey);
     return state != null && length >= 0 && findCovering(state, offset, length) != null;
   }
 
   /** Discards all cached ranges. Open streams stay registered. */
   public void invalidateAll() {
-    for (GcsItemId itemId : itemStates.keySet()) {
+    for (Object cacheKey : itemStates.keySet()) {
       itemStates.computeIfPresent(
-          itemId,
-          (id, state) -> {
+          cacheKey,
+          (key, state) -> {
             evictAll(state);
             return state;
           });
@@ -235,8 +267,8 @@ public final class PrefetchBufferCache {
     makeRoomFor(entry);
     AtomicBoolean admitted = new AtomicBoolean();
     itemStates.computeIfPresent(
-        entry.itemId,
-        (id, state) -> {
+        entry.cacheKey,
+        (key, state) -> {
           // Read again inside the compute, so a stream that closes during this call never stores
           // a range.
           admitted.set(!streamClosed.get() && admit(state, entry));
@@ -257,7 +289,7 @@ public final class PrefetchBufferCache {
   private void makeRoomFor(Entry entry) {
     CachedRange range = entry.range;
     if (!hasRoomFor(range.getLength())
-        && !isCovered(entry.itemId, range.getStartOffset(), range.getLength())) {
+        && !isCoveredUnder(entry.cacheKey, range.getStartOffset(), range.getLength())) {
       evictIdleRanges();
     }
   }
@@ -574,8 +606,8 @@ public final class PrefetchBufferCache {
 
   private void evict(Entry entry) {
     itemStates.computeIfPresent(
-        entry.itemId,
-        (id, state) -> {
+        entry.cacheKey,
+        (key, state) -> {
           if (state.index.remove(entry.key, entry)) {
             reservedBytes.addAndGet(-entry.range.getLength());
           }
@@ -583,7 +615,7 @@ public final class PrefetchBufferCache {
         });
   }
 
-  /** Runs inside the item's compute. */
+  /** Runs inside the compute of the state's key. */
   private void evictAll(ItemState state) {
     long evictedBytes = 0;
     for (Entry entry : state.index.values()) {
@@ -594,10 +626,10 @@ public final class PrefetchBufferCache {
     reservedBytes.addAndGet(-evictedBytes);
   }
 
-  private void closeStream(GcsItemId itemId) {
+  private void closeStream(Object cacheKey) {
     itemStates.computeIfPresent(
-        itemId,
-        (id, state) -> {
+        cacheKey,
+        (key, state) -> {
           state.openStreams--;
           if (state.openStreams > 0) {
             return state;
@@ -608,16 +640,47 @@ public final class PrefetchBufferCache {
   }
 
   /**
-   * A handle for an open stream reading an item. The stream offers ranges of the item through this
-   * handle, and releases its hold on the item's cached ranges on {@link #close()}.
+   * A handle for an open stream. The stream offers ranges and reads the ranges it can see through
+   * this handle: those of every stream registered for the same item, or only its own if it is
+   * private. It releases its hold on those ranges on {@link #close()}.
    */
   public final class RegisteredStream implements AutoCloseable {
 
-    private final GcsItemId itemId;
+    private final Object cacheKey;
     private final AtomicBoolean closed = new AtomicBoolean();
 
-    private RegisteredStream(GcsItemId itemId) {
-      this.itemId = itemId;
+    private RegisteredStream(Object cacheKey) {
+      this.cacheKey = cacheKey;
+    }
+
+    /**
+     * Serves a single-buffer read from the ranges this stream can see.
+     *
+     * @see PrefetchBufferCache#serveFromCache(GcsItemId, long, ByteBuffer)
+     */
+    public int serveFromCache(long position, ByteBuffer dst) {
+      return serveFromCacheUnder(cacheKey, position, dst);
+    }
+
+    /**
+     * Serves a vectored read from the ranges this stream can see.
+     *
+     * @see PrefetchBufferCache#serveVectoredFromCache(GcsItemId, List, IntFunction, Consumer)
+     */
+    public List<GcsObjectRange> serveVectoredFromCache(
+        List<GcsObjectRange> ranges,
+        IntFunction<ByteBuffer> allocate,
+        Consumer<GcsObjectRange> onDownloadFailed) {
+      return serveVectoredFromCacheUnder(cacheKey, ranges, allocate, onDownloadFailed);
+    }
+
+    /**
+     * Returns whether one range this stream can see covers {@code [offset, offset + length)}.
+     *
+     * @see PrefetchBufferCache#isCovered(GcsItemId, long, int)
+     */
+    public boolean isCovered(long offset, int length) {
+      return isCoveredUnder(cacheKey, offset, length);
     }
 
     /**
@@ -644,13 +707,13 @@ public final class PrefetchBufferCache {
           length);
       CachedRange range =
           CachedRange.create(startOffset, startOffset + length, future, promotionAction);
-      return offer(new Entry(itemId, range, nanoClock.getAsLong()), closed);
+      return offer(new Entry(cacheKey, range, nanoClock.getAsLong()), closed);
     }
 
     @Override
     public void close() {
       if (closed.compareAndSet(false, true)) {
-        closeStream(itemId);
+        closeStream(cacheKey);
       }
     }
   }
@@ -665,13 +728,13 @@ public final class PrefetchBufferCache {
 
   private static final class Entry {
 
-    private final GcsItemId itemId;
+    private final Object cacheKey;
     private final RangeKey key;
     private final CachedRange range;
     private volatile long lastUsedNanos;
 
-    private Entry(GcsItemId itemId, CachedRange range, long lastUsedNanos) {
-      this.itemId = itemId;
+    private Entry(Object cacheKey, CachedRange range, long lastUsedNanos) {
+      this.cacheKey = cacheKey;
       this.key = RangeKey.create(range.getStartOffset(), range.getEndOffset());
       this.range = range;
       this.lastUsedNanos = lastUsedNanos;

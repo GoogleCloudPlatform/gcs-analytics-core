@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -232,5 +233,35 @@ class AnalyticsCacheManagerTest {
         });
 
     assertThat(callCount.get()).isEqualTo(1);
+  }
+
+  @Test
+  void getFooter_notCached_returnsEmpty() {
+    assertThat(manager.getFooter(ITEM_ID)).isEmpty();
+  }
+
+  @Test
+  void getFooter_cached_returnsReadOnlyBuffer() throws IOException {
+    manager.getFooter(ITEM_ID, itemId -> FOOTER.duplicate());
+
+    Optional<ByteBuffer> cached = manager.getFooter(ITEM_ID);
+
+    assertThat(cached).isPresent();
+    assertThat(cached.get()).isEqualTo(FOOTER);
+    assertThat(cached.get().isReadOnly()).isTrue();
+  }
+
+  @Test
+  void getFooter_cacheDisabled_returnsEmpty() throws IOException {
+    manager =
+        new AnalyticsCacheManager(GcsCacheOptions.builder().setFooterCacheEnabled(false).build());
+    manager.getFooter(ITEM_ID, itemId -> FOOTER.duplicate());
+
+    assertThat(manager.getFooter(ITEM_ID)).isEmpty();
+  }
+
+  @Test
+  void getFooter_nullItemId_throwsNullPointerException() {
+    assertThrows(NullPointerException.class, () -> manager.getFooter(null));
   }
 }
