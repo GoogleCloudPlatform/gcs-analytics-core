@@ -393,9 +393,11 @@ public interface GcsFileSystem extends AutoCloseable {
    * @throws AccessDeniedException if the caller lacks required GCS permissions
    * @throws InterruptedIOException if the calling thread is interrupted (interrupt status stays
    *     set)
-   * @throws IOException if renaming a directory to itself or its subdirectory, if a path contains
-   *     {@code "."} or {@code ".."} segments, if renaming a file into root, or if another I/O error
-   *     occurs
+   * @throws IOException if renaming a directory to itself or its subdirectory, if {@code dst} or a
+   *     directory {@code src} has a {@code "."} or {@code ".."} segment, if the leaf name of a file
+   *     {@code src} is {@code "."} or {@code ".."} and {@code dst} is an existing directory, if
+   *     renaming a file into root, if the client library stops polling an HNS folder rename before
+   *     it finishes, or if another I/O error occurs
    */
   default void rename(URI src, URI dst) throws IOException {
     rename(UriUtil.getItemIdFromUri(src), UriUtil.getItemIdFromUri(dst));
@@ -413,15 +415,34 @@ public interface GcsFileSystem extends AutoCloseable {
    *   <li><b>Existing destination directory</b>: resolves the target to {@code
    *       dst/<src-leaf-name>}. Renaming a file to itself or an item into its own parent directory
    *       is a no-op.
-   *   <li><b>Flat directory</b>: non-atomic multi-object move; non-directory objects matching
+   *   <li><b>Flat directory</b>: the objects are moved one by one; non-directory objects matching
    *       {@link GcsFileSystemOptions#getMarkerFilePattern()} move in a second phase after
-   *       non-markers. When {@link GcsFileSystemOptions#isAutoRepairImplicitDirectoriesEnabled()}
-   *       is {@code true}, performs best-effort 0-byte marker repair for an implicit source parent.
+   *       non-markers. The rename is not atomic, and nothing is rolled back when a move fails. A
+   *       failed move does not stop the other moves of its phase: they are all attempted, and the
+   *       first failure is then thrown with later failures suppressed. Marker files are not moved
+   *       after such a failure. The directory is then left split between the source and the
+   *       destination.
    *   <li><b>HNS directory</b>: atomic server-side native folder rename via Storage Control when
    *       {@link GcsFileSystemOptions#isHnsApiEnabled()} is {@code true} and bucket metadata lookup
    *       ({@code storage.buckets.get}) succeeds; {@code 401}/{@code 403} falls back to flat, which
    *       moves objects individually and may leave empty source HNS folders behind.
    * </ul>
+   *
+   * <p>On flat buckets, after a file or a directory has been renamed, the implicit parent directory
+   * of {@code src} is repaired best-effort when {@link
+   * GcsFileSystemOptions#isAutoRepairImplicitDirectoriesEnabled()} is {@code true}: if the parent
+   * has no placeholder object, a 0-byte one is created, and a failure to create it is not thrown.
+   *
+   * <p>A {@code "."} or {@code ".."} path segment is rejected in {@code dst} and in a directory
+   * {@code src}. A file {@code src} is rejected only when its leaf name is {@code "."} or {@code
+   * ".."} and {@code dst} is an existing directory; other file paths with such segments are
+   * renamed.
+   *
+   * <p>A directory rename on an HNS bucket blocks until the long-running operation finishes or the
+   * client library stops polling it (about 5 minutes with the library defaults). When polling
+   * stops, or when the calling thread is interrupted, the call fails without cancelling the
+   * operation, which may still finish on the server. A rename that is retried after the operation
+   * has finished throws {@link FileNotFoundException}, because {@code src} no longer exists.
    *
    * <p>The default implementation throws {@link UnsupportedOperationException}; {@link
    * GcsFileSystemImpl} overrides it.
@@ -441,9 +462,11 @@ public interface GcsFileSystem extends AutoCloseable {
    * @throws AccessDeniedException if the caller lacks required GCS permissions
    * @throws InterruptedIOException if the calling thread is interrupted (interrupt status stays
    *     set)
-   * @throws IOException if renaming a directory to itself or its subdirectory, if a path contains
-   *     {@code "."} or {@code ".."} segments, if renaming a file into {@link GcsItemId#ROOT}, or if
-   *     another I/O error occurs
+   * @throws IOException if renaming a directory to itself or its subdirectory, if {@code dst} or a
+   *     directory {@code src} has a {@code "."} or {@code ".."} segment, if the leaf name of a file
+   *     {@code src} is {@code "."} or {@code ".."} and {@code dst} is an existing directory, if
+   *     renaming a file into {@link GcsItemId#ROOT}, if the client library stops polling an HNS
+   *     folder rename before it finishes, or if another I/O error occurs
    */
   default void rename(GcsItemId src, GcsItemId dst) throws IOException {
     throw new UnsupportedOperationException("rename is not supported by " + getClass().getName());
