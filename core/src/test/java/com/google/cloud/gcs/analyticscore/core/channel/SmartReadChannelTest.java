@@ -19,6 +19,7 @@ package com.google.cloud.gcs.analyticscore.core.channel;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -26,6 +27,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -639,10 +641,11 @@ class SmartReadChannelTest {
     List<GcsObjectRange> ranges = List.of(range);
     FormatOptimizer mockOptimizer1 = mock(FormatOptimizer.class);
     when(mockOptimizer1.isApplicable(any(GcsItemId.class))).thenReturn(true);
-    when(mockOptimizer1.readVectored(any(), any())).thenReturn(ranges);
+    when(mockOptimizer1.readVectored(any(), any(), eq(mockDelegate))).thenReturn(ranges);
     FormatOptimizer mockOptimizer2 = mock(FormatOptimizer.class);
     when(mockOptimizer2.isApplicable(any(GcsItemId.class))).thenReturn(true);
-    when(mockOptimizer2.readVectored(any(), any())).thenReturn(java.util.Collections.emptyList());
+    when(mockOptimizer2.readVectored(any(), any(), eq(mockDelegate)))
+        .thenReturn(java.util.Collections.emptyList());
     SmartReadChannel smartChannel =
         SmartReadChannel.builder()
             .setDelegate(mockDelegate)
@@ -654,8 +657,8 @@ class SmartReadChannelTest {
 
     smartChannel.readVectored(ranges, ByteBuffer::allocate);
 
-    verify(mockOptimizer1).readVectored(eq(ranges), any());
-    verify(mockOptimizer2).readVectored(eq(ranges), any());
+    verify(mockOptimizer1).readVectored(eq(ranges), any(), eq(mockDelegate));
+    verify(mockOptimizer2).readVectored(eq(ranges), any(), eq(mockDelegate));
     verify(mockDelegate, org.mockito.Mockito.never()).readVectored(any(), any());
   }
 
@@ -670,7 +673,7 @@ class SmartReadChannelTest {
     List<GcsObjectRange> ranges = List.of(range);
     FormatOptimizer mockOptimizer = mock(FormatOptimizer.class);
     when(mockOptimizer.isApplicable(any(GcsItemId.class))).thenReturn(true);
-    when(mockOptimizer.readVectored(any(), any())).thenReturn(ranges);
+    when(mockOptimizer.readVectored(any(), any(), eq(mockDelegate))).thenReturn(ranges);
     SmartReadChannel smartChannel =
         SmartReadChannel.builder()
             .setDelegate(mockDelegate)
@@ -681,7 +684,7 @@ class SmartReadChannelTest {
 
     smartChannel.readVectored(ranges, ByteBuffer::allocate);
 
-    verify(mockOptimizer).readVectored(eq(ranges), any());
+    verify(mockOptimizer).readVectored(eq(ranges), any(), eq(mockDelegate));
     verify(mockDelegate).readVectored(eq(ranges), any());
   }
 
@@ -808,5 +811,198 @@ class SmartReadChannelTest {
 
     assertThat(actualInfo).isEqualTo(expectedInfo);
     verify(mockDelegate).getItemInfo();
+  }
+
+  @Test
+  void read_optimizerHit_notifiesOnlyOtherOptimizersViaAfterRead() throws IOException {
+    FormatOptimizer servingOptimizer = mock(FormatOptimizer.class);
+    FormatOptimizer observingOptimizer = mock(FormatOptimizer.class);
+    when(servingOptimizer.isApplicable(ITEM_ID)).thenReturn(true);
+    when(observingOptimizer.isApplicable(ITEM_ID)).thenReturn(true);
+    when(servingOptimizer.read(eq(0L), any(ByteBuffer.class), eq(mockDelegate))).thenReturn(12);
+    SmartReadChannel smartChannel =
+        SmartReadChannel.builder()
+            .setDelegate(mockDelegate)
+            .setItemId(ITEM_ID)
+            .setCacheManager(mockCacheManager)
+            .addOptimizer(servingOptimizer)
+            .addOptimizer(observingOptimizer)
+            .build();
+
+    int bytesRead = smartChannel.read(ByteBuffer.allocate(16));
+
+    assertThat(bytesRead).isEqualTo(12);
+    verify(servingOptimizer, never()).afterRead(anyLong(), any(Integer.class), any());
+    verify(observingOptimizer).afterRead(0L, 12, mockDelegate);
+  }
+
+  @Test
+  void read_delegateReadPositiveBytes_notifiesAllOptimizersViaAfterRead() throws IOException {
+    when(mockOptimizer.read(eq(0L), any(ByteBuffer.class), eq(mockDelegate))).thenReturn(0);
+    when(mockDelegate.read(any(ByteBuffer.class))).thenReturn(8);
+    SmartReadChannel smartChannel =
+        SmartReadChannel.builder()
+            .setDelegate(mockDelegate)
+            .setItemId(ITEM_ID)
+            .setCacheManager(mockCacheManager)
+            .addOptimizer(mockOptimizer)
+            .build();
+
+    int bytesRead = smartChannel.read(ByteBuffer.allocate(16));
+
+    assertThat(bytesRead).isEqualTo(8);
+    verify(mockOptimizer).afterRead(0L, 8, mockDelegate);
+  }
+
+  @Test
+  void read_delegateReturnsEof_doesNotCallAfterRead() throws IOException {
+    when(mockOptimizer.read(eq(0L), any(ByteBuffer.class), eq(mockDelegate))).thenReturn(0);
+    when(mockDelegate.read(any(ByteBuffer.class))).thenReturn(-1);
+    SmartReadChannel smartChannel =
+        SmartReadChannel.builder()
+            .setDelegate(mockDelegate)
+            .setItemId(ITEM_ID)
+            .setCacheManager(mockCacheManager)
+            .addOptimizer(mockOptimizer)
+            .build();
+
+    int bytesRead = smartChannel.read(ByteBuffer.allocate(16));
+
+    assertThat(bytesRead).isEqualTo(-1);
+    verify(mockOptimizer, never()).afterRead(anyLong(), any(Integer.class), any());
+  }
+
+  @Test
+  void read_afterReadThrowsOnOptimizerHit_returnsBytesRead() throws IOException {
+    FormatOptimizer servingOptimizer = mock(FormatOptimizer.class);
+    FormatOptimizer failingOptimizer = mock(FormatOptimizer.class);
+    when(servingOptimizer.isApplicable(ITEM_ID)).thenReturn(true);
+    when(failingOptimizer.isApplicable(ITEM_ID)).thenReturn(true);
+    when(servingOptimizer.read(eq(0L), any(ByteBuffer.class), eq(mockDelegate))).thenReturn(12);
+    doThrow(new IllegalStateException("observer failed"))
+        .when(failingOptimizer)
+        .afterRead(anyLong(), anyInt(), any());
+    SmartReadChannel smartChannel =
+        SmartReadChannel.builder()
+            .setDelegate(mockDelegate)
+            .setItemId(ITEM_ID)
+            .setCacheManager(mockCacheManager)
+            .addOptimizer(servingOptimizer)
+            .addOptimizer(failingOptimizer)
+            .build();
+
+    int bytesRead = smartChannel.read(ByteBuffer.allocate(16));
+
+    assertThat(bytesRead).isEqualTo(12);
+  }
+
+  @Test
+  void read_afterReadThrows_stillNotifiesLaterOptimizers() throws IOException {
+    FormatOptimizer failingOptimizer = mock(FormatOptimizer.class);
+    FormatOptimizer laterOptimizer = mock(FormatOptimizer.class);
+    when(failingOptimizer.isApplicable(ITEM_ID)).thenReturn(true);
+    when(laterOptimizer.isApplicable(ITEM_ID)).thenReturn(true);
+    when(mockDelegate.read(any(ByteBuffer.class))).thenReturn(8);
+    doThrow(new IllegalStateException("observer failed"))
+        .when(failingOptimizer)
+        .afterRead(anyLong(), anyInt(), any());
+    SmartReadChannel smartChannel =
+        SmartReadChannel.builder()
+            .setDelegate(mockDelegate)
+            .setItemId(ITEM_ID)
+            .setCacheManager(mockCacheManager)
+            .addOptimizer(failingOptimizer)
+            .addOptimizer(laterOptimizer)
+            .build();
+
+    smartChannel.read(ByteBuffer.allocate(16));
+
+    verify(laterOptimizer).afterRead(0L, 8, mockDelegate);
+  }
+
+  @Test
+  void read_afterReadThrowsOnEveryRead_returnsBytesReadEachTime() throws IOException {
+    when(mockDelegate.read(any(ByteBuffer.class))).thenReturn(8);
+    doThrow(new IllegalStateException("observer failed"))
+        .when(mockOptimizer)
+        .afterRead(anyLong(), anyInt(), any());
+    SmartReadChannel smartChannel =
+        SmartReadChannel.builder()
+            .setDelegate(mockDelegate)
+            .setItemId(ITEM_ID)
+            .setCacheManager(mockCacheManager)
+            .addOptimizer(mockOptimizer)
+            .build();
+    smartChannel.read(ByteBuffer.allocate(16));
+
+    int secondBytesRead = smartChannel.read(ByteBuffer.allocate(16));
+
+    assertThat(secondBytesRead).isEqualTo(8);
+  }
+
+  @Test
+  void read_twoOptimizersThrowInAfterRead_notifiesBothOnEveryRead() throws IOException {
+    FormatOptimizer firstFailingOptimizer = mock(FormatOptimizer.class);
+    FormatOptimizer secondFailingOptimizer = mock(FormatOptimizer.class);
+    when(firstFailingOptimizer.isApplicable(ITEM_ID)).thenReturn(true);
+    when(secondFailingOptimizer.isApplicable(ITEM_ID)).thenReturn(true);
+    when(mockDelegate.read(any(ByteBuffer.class))).thenReturn(8);
+    doThrow(new IllegalStateException("first observer failed"))
+        .when(firstFailingOptimizer)
+        .afterRead(anyLong(), anyInt(), any());
+    doThrow(new IllegalArgumentException("second observer failed"))
+        .when(secondFailingOptimizer)
+        .afterRead(anyLong(), anyInt(), any());
+    SmartReadChannel smartChannel =
+        SmartReadChannel.builder()
+            .setDelegate(mockDelegate)
+            .setItemId(ITEM_ID)
+            .setCacheManager(mockCacheManager)
+            .addOptimizer(firstFailingOptimizer)
+            .addOptimizer(secondFailingOptimizer)
+            .build();
+
+    smartChannel.read(ByteBuffer.allocate(16));
+    smartChannel.read(ByteBuffer.allocate(16));
+
+    verify(firstFailingOptimizer, times(2)).afterRead(0L, 8, mockDelegate);
+    verify(secondFailingOptimizer, times(2)).afterRead(0L, 8, mockDelegate);
+  }
+
+  @Test
+  void read_afterReadThrowsErrorOnDelegateRead_propagatesError() throws IOException {
+    when(mockDelegate.read(any(ByteBuffer.class))).thenReturn(8);
+    doThrow(new AssertionError("fatal")).when(mockOptimizer).afterRead(anyLong(), anyInt(), any());
+    SmartReadChannel smartChannel =
+        SmartReadChannel.builder()
+            .setDelegate(mockDelegate)
+            .setItemId(ITEM_ID)
+            .setCacheManager(mockCacheManager)
+            .addOptimizer(mockOptimizer)
+            .build();
+
+    assertThrows(AssertionError.class, () -> smartChannel.read(ByteBuffer.allocate(16)));
+  }
+
+  @Test
+  void read_afterReadThrowsErrorOnOptimizerHit_propagatesError() throws IOException {
+    FormatOptimizer servingOptimizer = mock(FormatOptimizer.class);
+    FormatOptimizer failingOptimizer = mock(FormatOptimizer.class);
+    when(servingOptimizer.isApplicable(ITEM_ID)).thenReturn(true);
+    when(failingOptimizer.isApplicable(ITEM_ID)).thenReturn(true);
+    when(servingOptimizer.read(eq(0L), any(ByteBuffer.class), eq(mockDelegate))).thenReturn(12);
+    doThrow(new AssertionError("fatal"))
+        .when(failingOptimizer)
+        .afterRead(anyLong(), anyInt(), any());
+    SmartReadChannel smartChannel =
+        SmartReadChannel.builder()
+            .setDelegate(mockDelegate)
+            .setItemId(ITEM_ID)
+            .setCacheManager(mockCacheManager)
+            .addOptimizer(servingOptimizer)
+            .addOptimizer(failingOptimizer)
+            .build();
+
+    assertThrows(AssertionError.class, () -> smartChannel.read(ByteBuffer.allocate(16)));
   }
 }
