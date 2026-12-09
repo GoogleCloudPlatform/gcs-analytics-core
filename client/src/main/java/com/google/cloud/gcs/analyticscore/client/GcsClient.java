@@ -403,6 +403,28 @@ public interface GcsClient {
   }
 
   /**
+   * Deletes the GCS objects in {@code itemIds} as {@link #deleteObject(GcsItemId)} does, optionally
+   * in batch requests. Validates all elements up front and attempts every delete unless
+   * interrupted; throws the first failure with later failures suppressed (capped).
+   *
+   * <p>The default implementation deletes the objects one at a time with {@link
+   * #deleteObject(GcsItemId)}.
+   */
+  default void deleteObjects(List<GcsItemId> itemIds) throws IOException {
+    DeleteUtil.validateDeleteObjectIds(itemIds);
+    DeleteUtil.DeleteFailureCollector failures = new DeleteUtil.DeleteFailureCollector();
+    for (GcsItemId itemId : itemIds) {
+      failures.checkNotInterrupted();
+      try {
+        deleteObject(itemId);
+      } catch (IOException e) {
+        failures.record(e);
+      }
+    }
+    failures.throwIfFailed();
+  }
+
+  /**
    * Deletes the empty GCS bucket identified by {@code itemId}.
    *
    * <p>Any {@link GcsItemId#getContentGeneration()} on {@code itemId} is ignored, as GCS buckets do
