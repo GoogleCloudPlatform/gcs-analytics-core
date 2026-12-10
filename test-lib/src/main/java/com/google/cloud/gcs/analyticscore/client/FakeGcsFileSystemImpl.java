@@ -26,10 +26,17 @@ import java.util.concurrent.Executors;
 
 public class FakeGcsFileSystemImpl extends GcsFileSystemImpl {
   public FakeGcsFileSystemImpl(GcsFileSystemOptions fileSystemOptions) {
+    this(fileSystemOptions, new Telemetry(ImmutableList.of()));
+  }
+
+  private FakeGcsFileSystemImpl(GcsFileSystemOptions fileSystemOptions, Telemetry telemetry) {
     this(
         fileSystemOptions,
-        new Telemetry(ImmutableList.of()),
-        new AnalyticsCacheManager(fileSystemOptions.getGcsCacheOptions()));
+        telemetry,
+        new AnalyticsCacheManager(
+            fileSystemOptions.getGcsCacheOptions(),
+            fileSystemOptions.getGcsPrefetchOptions(),
+            telemetry));
   }
 
   private FakeGcsFileSystemImpl(
