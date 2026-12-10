@@ -56,6 +56,8 @@ import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class PredictivePrefetchOptimizerTest {
 
@@ -111,9 +113,6 @@ class PredictivePrefetchOptimizerTest {
     assertThrows(
         NullPointerException.class,
         () -> new PredictivePrefetchOptimizer(bufferCache, null, MAX_MERGE_BYTES));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> new PredictivePrefetchOptimizer(bufferCache, accessHistory, 0));
   }
 
   @Test
@@ -366,6 +365,32 @@ class PredictivePrefetchOptimizerTest {
 
     assertThat(channel.prefetchedRanges())
         .containsExactly(Range.closedOpen(idChunk.getStartOffset(), categoryChunk.getEndOffset()));
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {0L, -1L})
+  void afterRead_nonPositiveMaxMergeBytes_doesNotMergeTouchingChunks(long maxMergeBytes)
+      throws IOException {
+    ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
+    ParquetColumnChunk categoryChunk =
+        columnChunk(singleRowGroupLayout, ParquetGoldenFiles.CATEGORY_COLUMN);
+    accessHistory.recordDataAccess(
+        singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
+    accessHistory.recordDataAccess(
+        singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.CATEGORY_COLUMN);
+    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    PredictivePrefetchOptimizer noMergeOptimizer =
+        new PredictivePrefetchOptimizer(bufferCache, accessHistory, maxMergeBytes);
+    try {
+      noMergeOptimizer.onOpen(ITEM_ID, cacheManager);
+
+      noMergeOptimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
+
+      assertThat(channel.prefetchedRanges())
+          .containsExactly(idChunk.getByteRange(), categoryChunk.getByteRange());
+    } finally {
+      noMergeOptimizer.onClose();
+    }
   }
 
   @Test

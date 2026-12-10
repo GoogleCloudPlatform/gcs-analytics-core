@@ -15,6 +15,8 @@
  */
 package com.google.cloud.gcs.analyticscore.client;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
 import com.google.auto.value.AutoValue;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsAuthOptions;
 import com.google.cloud.gcs.analyticscore.common.ConfigurationUtil;
@@ -65,6 +67,9 @@ public abstract class GcsFileSystemOptions {
 
   /** Returns the configuration options for the GCS caching layer. */
   public abstract GcsCacheOptions getGcsCacheOptions();
+
+  /** Returns the predictive prefetching options. */
+  public abstract GcsPrefetchOptions getGcsPrefetchOptions();
 
   public abstract TelemetryOptions getAnalyticsCoreTelemetryOptions();
 
@@ -121,6 +126,7 @@ public abstract class GcsFileSystemOptions {
         .setGcsAuthOptions(GcsAuthOptions.builder().build())
         .setGcsClientOptions(GcsClientOptions.builder().build())
         .setGcsCacheOptions(GcsCacheOptions.builder().build())
+        .setGcsPrefetchOptions(GcsPrefetchOptions.builder().build())
         .setAnalyticsCoreTelemetryOptions(TelemetryOptions.builder().build());
   }
 
@@ -177,6 +183,8 @@ public abstract class GcsFileSystemOptions {
         GcsClientOptions.createFromOptions(analyticsCoreOptions, prefix));
     optionsBuilder.setGcsCacheOptions(
         GcsCacheOptions.createFromOptions(analyticsCoreOptions, prefix));
+    optionsBuilder.setGcsPrefetchOptions(
+        GcsPrefetchOptions.createFromOptions(analyticsCoreOptions, prefix));
     // Analytics Core telemetry options are prefixed with "analytics-core."
     optionsBuilder.setAnalyticsCoreTelemetryOptions(
         TelemetryOptions.createFromOptions(analyticsCoreOptions, prefix + "analytics-core."));
@@ -219,8 +227,31 @@ public abstract class GcsFileSystemOptions {
     /** Sets the configuration options for the GCS caching layer. */
     public abstract Builder setGcsCacheOptions(GcsCacheOptions gcsCacheOptions);
 
+    /** Sets the predictive prefetching options. */
+    public abstract Builder setGcsPrefetchOptions(GcsPrefetchOptions gcsPrefetchOptions);
+
     public abstract Builder setAnalyticsCoreTelemetryOptions(TelemetryOptions telemetryOptions);
 
-    public abstract GcsFileSystemOptions build();
+    abstract GcsFileSystemOptions autoBuild();
+
+    public GcsFileSystemOptions build() {
+      GcsFileSystemOptions options = autoBuild();
+      if (options.getGcsPrefetchOptions().isEnabled()) {
+        GcsReadOptions readOptions = options.getGcsClientOptions().getGcsReadOptions();
+        checkArgument(
+            options.getGcsCacheOptions().getFooterCacheMaxSizeBytes() > 0,
+            "footerCacheMaxSizeBytes must be positive when prefetch is enabled");
+        checkArgument(
+            readOptions.isFooterPrefetchEnabled(),
+            "footerPrefetchEnabled must be true when prefetch is enabled");
+        checkArgument(
+            readOptions.getFooterPrefetchSizeSmallFile() > 0,
+            "footerPrefetchSizeSmallFile must be positive when prefetch is enabled");
+        checkArgument(
+            readOptions.getFooterPrefetchSizeLargeFile() > 0,
+            "footerPrefetchSizeLargeFile must be positive when prefetch is enabled");
+      }
+      return options;
+    }
   }
 }
