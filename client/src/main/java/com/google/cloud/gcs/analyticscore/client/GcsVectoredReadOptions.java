@@ -34,8 +34,8 @@ public abstract class GcsVectoredReadOptions {
   // The shortest distance allowed between chunks for them to be merged
   abstract int getMaxMergeGap();
 
-  // The max allowed size of the combined chunk.
-  abstract int getMaxMergeSize();
+  /** Returns the maximum size (in bytes) of a range made by merging nearby ranges. */
+  public abstract int getMaxMergeSize();
 
   public abstract Builder toBuilder();
 

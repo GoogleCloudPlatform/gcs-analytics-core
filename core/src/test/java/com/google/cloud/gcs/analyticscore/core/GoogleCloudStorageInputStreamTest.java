@@ -20,6 +20,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -38,6 +39,7 @@ import com.google.cloud.gcs.analyticscore.client.GcsFileSystemOptions;
 import com.google.cloud.gcs.analyticscore.client.GcsItemId;
 import com.google.cloud.gcs.analyticscore.client.GcsItemInfo;
 import com.google.cloud.gcs.analyticscore.client.GcsObjectRange;
+import com.google.cloud.gcs.analyticscore.client.GcsPrefetchOptions;
 import com.google.cloud.gcs.analyticscore.client.GcsReadOptions;
 import com.google.cloud.gcs.analyticscore.client.HermeticGcsFileSystem;
 import com.google.cloud.gcs.analyticscore.client.VectoredSeekableByteChannel;
@@ -46,6 +48,7 @@ import com.google.cloud.gcs.analyticscore.common.telemetry.CustomTelemetryOption
 import com.google.cloud.gcs.analyticscore.common.telemetry.MetricKey;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Operation;
 import com.google.cloud.gcs.analyticscore.common.telemetry.OperationListener;
+import com.google.cloud.gcs.analyticscore.common.telemetry.RecordingOperationListener;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.cloud.gcs.analyticscore.common.telemetry.TelemetryOptions;
 import com.google.cloud.storage.BlobInfo;
@@ -54,19 +57,31 @@ import com.google.common.collect.ImmutableMap;
 import java.io.EOFException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockitoAnnotations;
+import org.mockito.stubbing.Answer;
 
 class GoogleCloudStorageInputStreamTest {
+
+  private static final int FOOTER_TAIL_BYTES = 1024;
+  private static final int PARQUET_MAGIC_BYTES = 4;
+  // The 4-byte footer length followed by the 4-byte magic.
+  private static final int PARQUET_TRAILER_BYTES = 8;
+  // Byte range of the category column's dictionary page in /parquet/single_row_group.parquet.
+  private static final long CATEGORY_DICTIONARY_PAGE_OFFSET = 830L;
+  private static final int CATEGORY_DICTIONARY_PAGE_LENGTH = 75;
 
   private final long fileSize = 1000L;
   private final int prefetchSize = 10;
@@ -117,6 +132,127 @@ class GoogleCloudStorageInputStreamTest {
         fileSystemOptions.toBuilder().setGcsClientOptions(newClientOptions).build();
     GcsFileSystem newFakeFileSystem = new FakeGcsFileSystemImpl(newFileSystemOptions);
     return GoogleCloudStorageInputStream.create(newFakeFileSystem, testUri);
+  }
+
+  /** Creates a stream whose {@code readFully} and {@code readTail} calls use {@code channel}. */
+  private GoogleCloudStorageInputStream createStreamWithSecondChannel(
+      VectoredSeekableByteChannel channel) throws IOException {
+    VectoredSeekableByteChannel streamChannel = mock(VectoredSeekableByteChannel.class);
+    when(streamChannel.getItemInfo())
+        .thenReturn(GcsItemInfo.builder().setItemId(testGcsItemId).setSize(fileSize).build());
+    GcsFileSystem mockFileSystem = mock(GcsFileSystem.class);
+    when(mockFileSystem.getFileSystemOptions()).thenReturn(fileSystemOptions);
+    when(mockFileSystem.getTelemetry()).thenReturn(new Telemetry(ImmutableList.of()));
+    when(mockFileSystem.getCacheManager()).thenReturn(fakeFileSystem.getCacheManager());
+    when(mockFileSystem.open(any(GcsItemId.class), any())).thenReturn(streamChannel);
+    when(mockFileSystem.open(any(GcsFileInfo.class), any())).thenReturn(channel);
+    return GoogleCloudStorageInputStream.create(mockFileSystem, testGcsItemId);
+  }
+
+  private GcsFileSystemOptions prefetchEnabledOptions(OperationListener listener) {
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder()
+            .setFooterPrefetchEnabled(true)
+            .setFooterPrefetchSizeSmallFile(FOOTER_TAIL_BYTES)
+            .build();
+    return fileSystemOptions.toBuilder()
+        .setGcsClientOptions(clientOptions.toBuilder().setGcsReadOptions(readOptions).build())
+        .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build())
+        .setAnalyticsCoreTelemetryOptions(
+            TelemetryOptions.builder()
+                .setCustomTelemetryOptions(
+                    CustomTelemetryOptions.builder()
+                        .setOperationListeners(ImmutableList.of(listener))
+                        .build())
+                .build())
+        .build();
+  }
+
+  /** Reads the footer like a Parquet reader, then returns the bytes between magic and trailer. */
+  private static byte[] readFooterThenColumns(GcsFileSystem gcsFileSystem, int fileSize)
+      throws IOException {
+    return readFooterThenColumns(
+        gcsFileSystem, URI.create("gs://test-bucket/data.parquet"), fileSize);
+  }
+
+  private static byte[] readFooterThenColumns(GcsFileSystem gcsFileSystem, URI uri, int fileSize)
+      throws IOException {
+    try (GoogleCloudStorageInputStream stream =
+        GoogleCloudStorageInputStream.create(gcsFileSystem, uri)) {
+      return readFooterThenColumns(stream, fileSize);
+    }
+  }
+
+  private static byte[] readFooterThenColumns(
+      GcsFileSystem gcsFileSystem, GcsItemId itemId, int fileSize) throws IOException {
+    try (GoogleCloudStorageInputStream stream =
+        GoogleCloudStorageInputStream.create(gcsFileSystem, itemId)) {
+      return readFooterThenColumns(stream, fileSize);
+    }
+  }
+
+  private static byte[] readFooterThenColumns(GoogleCloudStorageInputStream stream, int fileSize)
+      throws IOException {
+    stream.seek(fileSize - PARQUET_TRAILER_BYTES);
+    readExactly(stream, PARQUET_TRAILER_BYTES);
+    stream.seek(0);
+    readExactly(stream, PARQUET_MAGIC_BYTES);
+    return readExactly(stream, fileSize - PARQUET_MAGIC_BYTES - PARQUET_TRAILER_BYTES);
+  }
+
+  private static byte[] readFooterThenVectoredRange(
+      GcsFileSystem gcsFileSystem, int fileSize, long offset, int length) throws IOException {
+    try (GoogleCloudStorageInputStream stream =
+        GoogleCloudStorageInputStream.create(
+            gcsFileSystem, URI.create("gs://test-bucket/data.parquet"))) {
+      stream.seek(fileSize - PARQUET_TRAILER_BYTES);
+      readExactly(stream, PARQUET_TRAILER_BYTES);
+      CompletableFuture<ByteBuffer> rangeFuture = new CompletableFuture<>();
+      GcsObjectRange range =
+          GcsObjectRange.builder()
+              .setOffset(offset)
+              .setLength(length)
+              .setByteBufferFuture(rangeFuture)
+              .build();
+      stream.readVectored(ImmutableList.of(range), ByteBuffer::allocate);
+      ByteBuffer buffer = rangeFuture.join();
+      byte[] bytes = new byte[buffer.remaining()];
+      buffer.get(bytes);
+      return bytes;
+    }
+  }
+
+  private static byte[] readExactly(GoogleCloudStorageInputStream stream, int length)
+      throws IOException {
+    byte[] buffer = new byte[length];
+    int totalBytesRead = 0;
+    while (totalBytesRead < length) {
+      int bytesRead = stream.read(buffer, totalBytesRead, length - totalBytesRead);
+      if (bytesRead < 0) {
+        throw new EOFException("Stream ended after " + totalBytesRead + " bytes");
+      }
+      totalBytesRead += bytesRead;
+    }
+    return buffer;
+  }
+
+  private static byte[] readResource(String path) throws IOException {
+    try (InputStream resource = GoogleCloudStorageInputStreamTest.class.getResourceAsStream(path)) {
+      return resource.readAllBytes();
+    }
+  }
+
+  /** Answers each read with at most {@code maxBytesPerRead} bytes, counting up from 0. */
+  private static Answer<Integer> putAtMostBytes(int maxBytesPerRead) {
+    AtomicInteger nextByte = new AtomicInteger();
+    return invocation -> {
+      ByteBuffer dst = invocation.getArgument(0);
+      int count = Math.min(maxBytesPerRead, dst.remaining());
+      for (int i = 0; i < count; i++) {
+        dst.put((byte) nextByte.getAndIncrement());
+      }
+      return count;
+    };
   }
 
   @Test
@@ -535,6 +671,363 @@ class GoogleCloudStorageInputStreamTest {
   }
 
   @Test
+  void readFully_channelReturnsPartialReads_fillsBuffer() throws IOException {
+    VectoredSeekableByteChannel readFullyChannel = mock(VectoredSeekableByteChannel.class);
+    when(readFullyChannel.read(any(ByteBuffer.class))).thenAnswer(putAtMostBytes(4));
+    googleCloudStorageInputStream = createStreamWithSecondChannel(readFullyChannel);
+    byte[] buffer = new byte[10];
+
+    googleCloudStorageInputStream.readFully(0, buffer, 0, 10);
+
+    assertThat(buffer).isEqualTo(new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+  }
+
+  @Test
+  void readFully_channelReturnsZeroBeforeData_fillsBuffer() throws IOException {
+    VectoredSeekableByteChannel readFullyChannel = mock(VectoredSeekableByteChannel.class);
+    when(readFullyChannel.read(any(ByteBuffer.class))).thenReturn(0).thenAnswer(putAtMostBytes(10));
+    googleCloudStorageInputStream = createStreamWithSecondChannel(readFullyChannel);
+    byte[] buffer = new byte[10];
+
+    googleCloudStorageInputStream.readFully(0, buffer, 0, 10);
+
+    assertThat(buffer).isEqualTo(new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+  }
+
+  @Test
+  void readFully_channelEndsAfterPartialRead_throwsEOFException() throws IOException {
+    VectoredSeekableByteChannel readFullyChannel = mock(VectoredSeekableByteChannel.class);
+    when(readFullyChannel.read(any(ByteBuffer.class))).thenReturn(4, -1);
+    googleCloudStorageInputStream = createStreamWithSecondChannel(readFullyChannel);
+
+    EOFException exception =
+        assertThrows(
+            EOFException.class,
+            () -> googleCloudStorageInputStream.readFully(0, new byte[10], 0, 10));
+
+    assertThat(exception).hasMessageThat().contains("6 bytes left to read");
+  }
+
+  @Test
+  void read_warmParquetFileWithPrefetchEnabled_servesColumnsFromPrefetchCache() throws IOException {
+    byte[] parquetBytes = readResource("/parquet/single_row_group.parquet");
+    GcsItemId parquetItemId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("data.parquet").build();
+    RecordingOperationListener listener = new RecordingOperationListener();
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(parquetItemId, parquetBytes), prefetchEnabledOptions(listener))) {
+      readFooterThenColumns(prefetchFs, parquetBytes.length);
+      readFooterThenColumns(prefetchFs, parquetBytes.length);
+    }
+
+    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_CACHE_HIT))
+        .isGreaterThan(0L);
+  }
+
+  @Test
+  void read_warmParquetFileWithPrefetchEnabled_returnsExpectedBytes() throws IOException {
+    byte[] parquetBytes = readResource("/parquet/single_row_group.parquet");
+    GcsItemId parquetItemId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("data.parquet").build();
+    byte[] warmBytes;
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(parquetItemId, parquetBytes),
+            prefetchEnabledOptions(new RecordingOperationListener()))) {
+      readFooterThenColumns(prefetchFs, parquetBytes.length);
+      warmBytes = readFooterThenColumns(prefetchFs, parquetBytes.length);
+    }
+
+    assertThat(warmBytes)
+        .isEqualTo(
+            Arrays.copyOfRange(
+                parquetBytes, PARQUET_MAGIC_BYTES, parquetBytes.length - PARQUET_TRAILER_BYTES));
+  }
+
+  @Test
+  void readVectored_warmParquetFileWithPrefetchEnabled_servesFromPrefetchCache()
+      throws IOException {
+    byte[] parquetBytes = readResource("/parquet/single_row_group.parquet");
+    GcsItemId parquetItemId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("data.parquet").build();
+    RecordingOperationListener listener = new RecordingOperationListener();
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(parquetItemId, parquetBytes), prefetchEnabledOptions(listener))) {
+      readFooterThenColumns(prefetchFs, parquetBytes.length);
+      readFooterThenVectoredRange(
+          prefetchFs, parquetBytes.length, PARQUET_MAGIC_BYTES, /* length= */ 16);
+    }
+
+    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_CACHE_HIT))
+        .isGreaterThan(0L);
+  }
+
+  @Test
+  void readVectored_warmParquetFileWithPrefetchEnabled_returnsExpectedBytes() throws IOException {
+    byte[] parquetBytes = readResource("/parquet/single_row_group.parquet");
+    GcsItemId parquetItemId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("data.parquet").build();
+    int length = 16;
+    byte[] warmBytes;
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(parquetItemId, parquetBytes),
+            prefetchEnabledOptions(new RecordingOperationListener()))) {
+      readFooterThenColumns(prefetchFs, parquetBytes.length);
+      warmBytes =
+          readFooterThenVectoredRange(prefetchFs, parquetBytes.length, PARQUET_MAGIC_BYTES, length);
+    }
+
+    assertThat(warmBytes)
+        .isEqualTo(
+            Arrays.copyOfRange(parquetBytes, PARQUET_MAGIC_BYTES, PARQUET_MAGIC_BYTES + length));
+  }
+
+  @Test
+  void read_warmSchemaOnDifferentParquetFile_servesColumnsFromPrefetchCache() throws IOException {
+    byte[] firstFileBytes = readResource("/parquet/single_row_group.parquet");
+    byte[] secondFileBytes = readResource("/parquet/dictionary_fallback.parquet");
+    GcsItemId firstFileId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("first.parquet").build();
+    GcsItemId secondFileId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("second.parquet").build();
+    RecordingOperationListener listener = new RecordingOperationListener();
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(firstFileId, firstFileBytes, secondFileId, secondFileBytes),
+            prefetchEnabledOptions(listener))) {
+      readFooterThenColumns(
+          prefetchFs, URI.create("gs://test-bucket/first.parquet"), firstFileBytes.length);
+      readFooterThenColumns(
+          prefetchFs, URI.create("gs://test-bucket/second.parquet"), secondFileBytes.length);
+    }
+
+    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_CACHE_HIT))
+        .isGreaterThan(0L);
+  }
+
+  @Test
+  void read_warmSchemaOnDifferentParquetFile_returnsExpectedBytes() throws IOException {
+    byte[] firstFileBytes = readResource("/parquet/single_row_group.parquet");
+    byte[] secondFileBytes = readResource("/parquet/dictionary_fallback.parquet");
+    GcsItemId firstFileId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("first.parquet").build();
+    GcsItemId secondFileId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("second.parquet").build();
+    byte[] secondReadBytes;
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(firstFileId, firstFileBytes, secondFileId, secondFileBytes),
+            prefetchEnabledOptions(new RecordingOperationListener()))) {
+      readFooterThenColumns(
+          prefetchFs, URI.create("gs://test-bucket/first.parquet"), firstFileBytes.length);
+      secondReadBytes =
+          readFooterThenColumns(
+              prefetchFs, URI.create("gs://test-bucket/second.parquet"), secondFileBytes.length);
+    }
+
+    assertThat(secondReadBytes)
+        .isEqualTo(
+            Arrays.copyOfRange(
+                secondFileBytes,
+                PARQUET_MAGIC_BYTES,
+                secondFileBytes.length - PARQUET_TRAILER_BYTES));
+  }
+
+  @Test
+  void read_warmParquetFileOpenedByItemId_servesColumnsFromPrefetchCache() throws IOException {
+    byte[] firstFileBytes = readResource("/parquet/single_row_group.parquet");
+    byte[] secondFileBytes = readResource("/parquet/dictionary_fallback.parquet");
+    GcsItemId firstFileId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("first.parquet").build();
+    GcsItemId secondFileId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("second.parquet").build();
+    RecordingOperationListener listener = new RecordingOperationListener();
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(firstFileId, firstFileBytes, secondFileId, secondFileBytes),
+            prefetchEnabledOptions(listener))) {
+      readFooterThenColumns(prefetchFs, firstFileId, firstFileBytes.length);
+      readFooterThenColumns(prefetchFs, secondFileId, secondFileBytes.length);
+    }
+
+    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_CACHE_HIT))
+        .isGreaterThan(0L);
+  }
+
+  @Test
+  void read_warmParquetFileOpenedByItemId_returnsExpectedBytes() throws IOException {
+    byte[] firstFileBytes = readResource("/parquet/single_row_group.parquet");
+    byte[] secondFileBytes = readResource("/parquet/dictionary_fallback.parquet");
+    GcsItemId firstFileId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("first.parquet").build();
+    GcsItemId secondFileId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("second.parquet").build();
+    byte[] secondReadBytes;
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(firstFileId, firstFileBytes, secondFileId, secondFileBytes),
+            prefetchEnabledOptions(new RecordingOperationListener()))) {
+      readFooterThenColumns(prefetchFs, firstFileId, firstFileBytes.length);
+      secondReadBytes = readFooterThenColumns(prefetchFs, secondFileId, secondFileBytes.length);
+    }
+
+    assertThat(secondReadBytes)
+        .isEqualTo(
+            Arrays.copyOfRange(
+                secondFileBytes,
+                PARQUET_MAGIC_BYTES,
+                secondFileBytes.length - PARQUET_TRAILER_BYTES));
+  }
+
+  @Test
+  void readFully_withinDictionaryPageOnWarmParquetFile_doesNotDisablePrefetchForSchema()
+      throws IOException {
+    byte[] firstFileBytes = readResource("/parquet/single_row_group.parquet");
+    byte[] secondFileBytes = readResource("/parquet/dictionary_fallback.parquet");
+    GcsItemId firstFileId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("first.parquet").build();
+    GcsItemId secondFileId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("second.parquet").build();
+    RecordingOperationListener listener = new RecordingOperationListener();
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(firstFileId, firstFileBytes, secondFileId, secondFileBytes),
+            prefetchEnabledOptions(listener))) {
+      readFooterThenColumns(
+          prefetchFs, URI.create("gs://test-bucket/first.parquet"), firstFileBytes.length);
+      try (GoogleCloudStorageInputStream stream =
+          GoogleCloudStorageInputStream.create(
+              prefetchFs, URI.create("gs://test-bucket/first.parquet"))) {
+        stream.readFully(
+            CATEGORY_DICTIONARY_PAGE_OFFSET,
+            new byte[CATEGORY_DICTIONARY_PAGE_LENGTH],
+            0,
+            CATEGORY_DICTIONARY_PAGE_LENGTH);
+      }
+      readFooterThenColumns(
+          prefetchFs, URI.create("gs://test-bucket/second.parquet"), secondFileBytes.length);
+    }
+
+    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_CACHE_HIT))
+        .isGreaterThan(0L);
+  }
+
+  @Test
+  void readFully_onWarmParquetFileWithPrefetchEnabled_returnsExpectedBytes() throws IOException {
+    byte[] parquetBytes = readResource("/parquet/single_row_group.parquet");
+    GcsItemId parquetItemId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("data.parquet").build();
+    byte[] actualBytes = new byte[CATEGORY_DICTIONARY_PAGE_LENGTH];
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(parquetItemId, parquetBytes),
+            prefetchEnabledOptions(new RecordingOperationListener()))) {
+      readFooterThenColumns(prefetchFs, parquetBytes.length);
+      try (GoogleCloudStorageInputStream stream =
+          GoogleCloudStorageInputStream.create(
+              prefetchFs, URI.create("gs://test-bucket/data.parquet"))) {
+        stream.readFully(
+            CATEGORY_DICTIONARY_PAGE_OFFSET, actualBytes, 0, CATEGORY_DICTIONARY_PAGE_LENGTH);
+      }
+    }
+
+    assertThat(actualBytes)
+        .isEqualTo(
+            Arrays.copyOfRange(
+                parquetBytes,
+                (int) CATEGORY_DICTIONARY_PAGE_OFFSET,
+                (int) CATEGORY_DICTIONARY_PAGE_OFFSET + CATEGORY_DICTIONARY_PAGE_LENGTH));
+  }
+
+  @Test
+  void readTail_onWarmParquetFileWithPrefetchEnabled_doesNotSchedulePrefetch() throws IOException {
+    byte[] parquetBytes = readResource("/parquet/single_row_group.parquet");
+    GcsItemId parquetItemId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("data.parquet").build();
+    List<VectoredSeekableByteChannel> openedChannels = new ArrayList<>();
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(parquetItemId, parquetBytes),
+            prefetchEnabledOptions(new RecordingOperationListener()))) {
+      readFooterThenColumns(prefetchFs, parquetBytes.length);
+      GcsFileSystem spyFs = spy(prefetchFs);
+      doAnswer(
+              invocation -> {
+                VectoredSeekableByteChannel channel =
+                    spy((VectoredSeekableByteChannel) invocation.callRealMethod());
+                openedChannels.add(channel);
+                return channel;
+              })
+          .when(spyFs)
+          .open(any(GcsFileInfo.class), any());
+      try (GoogleCloudStorageInputStream stream =
+          GoogleCloudStorageInputStream.create(
+              spyFs, URI.create("gs://test-bucket/data.parquet"))) {
+        stream.readTail(new byte[PARQUET_TRAILER_BYTES], 0, PARQUET_TRAILER_BYTES);
+      }
+    }
+
+    assertThat(openedChannels).hasSize(2);
+    verify(openedChannels.get(1), never()).prefetchVectored(any(), any());
+  }
+
+  @Test
+  void readTail_onWarmParquetFileWithPrefetchEnabled_returnsExpectedBytes() throws IOException {
+    byte[] parquetBytes = readResource("/parquet/single_row_group.parquet");
+    GcsItemId parquetItemId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("data.parquet").build();
+    byte[] actualTail = new byte[PARQUET_TRAILER_BYTES];
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(parquetItemId, parquetBytes),
+            prefetchEnabledOptions(new RecordingOperationListener()))) {
+      readFooterThenColumns(prefetchFs, parquetBytes.length);
+      try (GoogleCloudStorageInputStream stream =
+          GoogleCloudStorageInputStream.create(
+              prefetchFs, URI.create("gs://test-bucket/data.parquet"))) {
+        stream.readTail(actualTail, 0, PARQUET_TRAILER_BYTES);
+      }
+    }
+
+    assertThat(actualTail)
+        .isEqualTo(
+            Arrays.copyOfRange(
+                parquetBytes, parquetBytes.length - PARQUET_TRAILER_BYTES, parquetBytes.length));
+  }
+
+  @Test
+  void create_prefetchEnabledWithZeroMaxMergeSize_opensNonParquetObject() throws IOException {
+    GcsFileSystemOptions options =
+        GcsFileSystemOptions.createFromOptions(
+            ImmutableMap.of(
+                "gcs.analytics-core.read.vectored.range.merged-size.max-bytes", "0",
+                "gcs.analytics-core.prefetch.enabled", "true"),
+            "gcs.");
+
+    try (GcsFileSystem prefetchFs =
+            HermeticGcsFileSystem.create(ImmutableMap.of(testGcsItemId, testData), options);
+        GoogleCloudStorageInputStream stream =
+            GoogleCloudStorageInputStream.create(prefetchFs, testGcsItemId)) {
+      assertThat(stream.read()).isEqualTo(testData[0] & 0xFF);
+    }
+  }
+
+  @Test
   void readFully_withGcsItemId_adoptsResolvedItemInfo() throws IOException {
     GcsItemInfo resolvedItemInfo = mock(GcsItemInfo.class);
     when(resolvedItemInfo.getItemId()).thenReturn(testGcsItemId);
@@ -661,6 +1154,29 @@ class GoogleCloudStorageInputStreamTest {
       assertThat(buffer[offset + i]).isEqualTo(testData[(int) (fileSize - length) + i]);
     }
     assertThat(googleCloudStorageInputStream.getPos()).isEqualTo(initialStreamPosition);
+  }
+
+  @Test
+  void readTail_channelReturnsPartialReads_fillsBuffer() throws IOException {
+    VectoredSeekableByteChannel tailChannel = mock(VectoredSeekableByteChannel.class);
+    when(tailChannel.read(any(ByteBuffer.class))).thenAnswer(putAtMostBytes(4));
+    googleCloudStorageInputStream = createStreamWithSecondChannel(tailChannel);
+    byte[] buffer = new byte[10];
+
+    int bytesRead = googleCloudStorageInputStream.readTail(buffer, 0, 10);
+
+    assertThat(bytesRead).isEqualTo(10);
+  }
+
+  @Test
+  void readTail_channelEndsAfterPartialRead_returnsBytesRead() throws IOException {
+    VectoredSeekableByteChannel tailChannel = mock(VectoredSeekableByteChannel.class);
+    when(tailChannel.read(any(ByteBuffer.class))).thenReturn(4, -1);
+    googleCloudStorageInputStream = createStreamWithSecondChannel(tailChannel);
+
+    int bytesRead = googleCloudStorageInputStream.readTail(new byte[10], 0, 10);
+
+    assertThat(bytesRead).isEqualTo(4);
   }
 
   @Test
