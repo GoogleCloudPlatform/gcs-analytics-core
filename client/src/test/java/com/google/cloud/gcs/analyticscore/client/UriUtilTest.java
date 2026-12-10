@@ -567,6 +567,13 @@ class UriUtilTest {
     assertThat(UriUtil.getLeafName(objectId("dir/"))).hasValue("dir");
     assertThat(UriUtil.getLeafName(objectId("a/b/dir/"))).hasValue("dir");
     assertThat(UriUtil.getLeafName(objectId("/"))).isEmpty();
+    assertThat(UriUtil.getLeafName(objectId("a//"))).isEmpty();
+    assertThat(UriUtil.getLeafName(objectId("//"))).isEmpty();
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            UriUtil.getLeafName(
+                GcsItemId.builder().setBucketName("").setObjectName("a.txt").build()));
     assertThrows(NullPointerException.class, () -> UriUtil.getLeafName(null));
   }
 

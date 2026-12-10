@@ -348,12 +348,18 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   @VisibleForTesting
   GcsFileInfo getFileInfoInternal(GcsItemId itemId, boolean inferImplicitDirectories)
       throws IOException {
+    return getFileInfoInternal(/* strategy= */ null, itemId, inferImplicitDirectories);
+  }
+
+  private GcsFileInfo getFileInfoInternal(
+      @Nullable NamespaceStrategy strategy, GcsItemId itemId, boolean inferImplicitDirectories)
+      throws IOException {
     checkNotNull(itemId, "itemId should not be null");
     PathType pathType = itemId.resolvePathType();
     if (pathType == PathType.ROOT) {
       return GcsFileInfo.ROOT_INFO;
     }
-    GcsItemInfo itemInfo = getItemInfoInternal(itemId, inferImplicitDirectories);
+    GcsItemInfo itemInfo = getItemInfoInternal(strategy, itemId, inferImplicitDirectories);
     if (pathType == PathType.BUCKET) {
       return createBucketFileInfo(itemInfo);
     }
@@ -361,6 +367,12 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   }
 
   private GcsItemInfo getItemInfoInternal(GcsItemId itemId, boolean inferImplicitDirectories)
+      throws IOException {
+    return getItemInfoInternal(/* strategy= */ null, itemId, inferImplicitDirectories);
+  }
+
+  private GcsItemInfo getItemInfoInternal(
+      @Nullable NamespaceStrategy strategy, GcsItemId itemId, boolean inferImplicitDirectories)
       throws IOException {
     checkNotNull(itemId, "itemId should not be null");
     PathType pathType = itemId.resolvePathType();
@@ -374,13 +386,14 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     }
 
     if (pathType == PathType.DIRECTORY) {
-      return lookupDirectoryInfo(itemId, inferImplicitDirectories);
+      return lookupDirectoryInfo(strategy, itemId, inferImplicitDirectories);
     }
 
     // Submit directory info in background
     ExecutorService statusExecutorService = statusExecutorServiceSupplier.get();
     Future<GcsItemInfo> directoryInfoFuture =
-        statusExecutorService.submit(() -> lookupDirectoryInfo(itemId, inferImplicitDirectories));
+        statusExecutorService.submit(
+            () -> lookupDirectoryInfo(strategy, itemId, inferImplicitDirectories));
 
     // Perform direct object metadata lookup
     boolean awaitDirectory = false;
@@ -401,10 +414,12 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     return getFromFuture(directoryInfoFuture);
   }
 
-  private GcsItemInfo lookupDirectoryInfo(GcsItemId itemId, boolean inferImplicitDirectories)
+  private GcsItemInfo lookupDirectoryInfo(
+      @Nullable NamespaceStrategy strategy, GcsItemId itemId, boolean inferImplicitDirectories)
       throws IOException {
-    NamespaceStrategy strategy = resolveStrategy(itemId.getBucketName());
-    return strategy.getDirectoryInfo(itemId, inferImplicitDirectories);
+    NamespaceStrategy resolvedStrategy =
+        strategy != null ? strategy : resolveStrategy(itemId.getBucketName());
+    return resolvedStrategy.getDirectoryInfo(itemId, inferImplicitDirectories);
   }
 
   static <T> T getFromFuture(Future<T> future) throws IOException {
@@ -668,7 +683,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     Future<Optional<GcsItemInfo>> dstParentFuture = null;
     Future<Optional<GcsItemInfo>> dstObjFuture = null;
     Future<Optional<GcsItemInfo>> dstDirFuture = null;
-    GcsItemId nonDirDstId = null;
+    ConflictingFileProbe dstConflictingFileProbe = null;
     try {
       // Submit only leaf, non-reentrant RPC tasks onto statusExecutor so worker threads can never
       // block awaiting other tasks in the same pool. Skip getBucketInfo when dst or dstParent is
@@ -688,17 +703,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
                   () ->
                       lookupDirectoryInfoOptional(
                           strategy, dstLookupId, /* inferImplicitDirectories= */ true));
-          String nonDirName =
-              UriUtil.removeTrailingSlash(dstLookupId.getObjectName().orElseThrow());
-          if (!nonDirName.isEmpty() && !nonDirName.endsWith(PATH_DELIMITER)) {
-            GcsItemId strippedDstId =
-                GcsItemId.builder()
-                    .setBucketName(dstLookupId.getBucketName())
-                    .setObjectName(nonDirName)
-                    .build();
-            nonDirDstId = strippedDstId;
-            dstObjFuture = statusExecutor.submit(() -> lookupObjectInfoOptional(strippedDstId));
-          }
+          dstConflictingFileProbe = startConflictingFileProbe(statusExecutor, dstLookupId);
         } else {
           dstObjFuture = statusExecutor.submit(() -> lookupObjectInfoOptional(dstLookupId));
           dstDirFuture =
@@ -709,7 +714,8 @@ public class GcsFileSystemImpl implements GcsFileSystem {
         }
       }
 
-      GcsFileInfo srcInfo = getFileInfo(srcLookupId);
+      GcsFileInfo srcInfo =
+          getFileInfoInternal(strategy, srcLookupId, /* inferImplicitDirectories= */ true);
       boolean srcIsDir = isDirectory(srcInfo.getItemInfo());
 
       Optional<GcsItemInfo> dstInfo;
@@ -722,25 +728,11 @@ public class GcsFileSystemImpl implements GcsFileSystem {
         dstInfo = getFromFuture(dstDirFuture);
         dstExists = dstInfo.isPresent();
         if (dstExists || !srcIsDir) {
-          cancelIfPresent(dstObjFuture);
-        } else if (dstObjFuture != null) {
-          try {
-            dstConflictingFileId =
-                getFromFuture(dstObjFuture)
-                    .map(info -> UriUtil.withoutContentGeneration(info.getItemId()));
-          } catch (AccessDeniedException e) {
-            // The non-directory probe is best-effort under prefix-scoped Credential Access
-            // Boundaries, where objects/<dir>/ is allowed but objects/<dir> is outside the rule.
-            LOG.warn(
-                "Skipping conflicting-file check for trailing-slash rename destination in bucket {}"
-                    + " because the caller cannot read the non-directory path",
-                dstLookupId.getBucketName());
-            LOG.debug(
-                "Conflicting-file check access denied for '{}'",
-                UriUtil.getStringPath(nonDirDstId),
-                e);
-            dstConflictingFileId = Optional.empty();
-          }
+          dstConflictingFileProbe.cancel();
+        } else {
+          dstConflictingFileId =
+              awaitConflictingFileProbe(
+                  dstConflictingFileProbe, "trailing-slash rename destination");
         }
       } else {
         // dst is an object path without a trailing slash, so both probes were submitted above. An
@@ -782,6 +774,9 @@ public class GcsFileSystemImpl implements GcsFileSystem {
       cancelIfPresent(dstParentFuture);
       cancelIfPresent(dstObjFuture);
       cancelIfPresent(dstDirFuture);
+      if (dstConflictingFileProbe != null) {
+        dstConflictingFileProbe.cancel();
+      }
     }
   }
 
@@ -851,14 +846,8 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   private void checkResolvedDestinationDoesNotExist(
       NamespaceStrategy strategy, GcsItemId resolvedDst) throws IOException {
     if (resolvedDst.isDirectory()) {
-      String nonDirName = UriUtil.removeTrailingSlash(resolvedDst.getObjectName().get());
-      GcsItemId nonDirId =
-          GcsItemId.builder()
-              .setBucketName(resolvedDst.getBucketName())
-              .setObjectName(nonDirName)
-              .build();
-      Future<Optional<GcsItemInfo>> nonDirFuture =
-          statusExecutorServiceSupplier.get().submit(() -> lookupObjectInfoOptional(nonDirId));
+      ConflictingFileProbe conflictingFileProbe =
+          startConflictingFileProbe(statusExecutorServiceSupplier.get(), resolvedDst);
       boolean awaitNonDir = false;
       try {
         Optional<GcsItemInfo> dirInfo =
@@ -875,35 +864,24 @@ public class GcsFileSystemImpl implements GcsFileSystem {
         awaitNonDir = true;
       } finally {
         if (!awaitNonDir) {
-          nonDirFuture.cancel(true);
+          conflictingFileProbe.cancel();
         }
       }
-      try {
-        Optional<GcsItemInfo> nonDirInfo = getFromFuture(nonDirFuture);
-        if (nonDirInfo.isPresent()) {
-          GcsItemId existingId = UriUtil.withoutContentGeneration(nonDirInfo.get().getItemId());
-          throw GcsExceptionUtil.createFileAlreadyExistsException(
-              resolvedDst, existingId, "Cannot rename because destination already exists");
-        }
-      } catch (AccessDeniedException e) {
-        // The stripped non-directory probe is best-effort under prefix-scoped Credential Access
-        // Boundaries, where objects/<dir>/ is allowed but objects/<dir> is outside the rule.
-        LOG.warn(
-            "Skipping conflicting-file check for resolved destination in bucket {} because the"
-                + " caller cannot read the non-directory path",
-            resolvedDst.getBucketName());
-        LOG.debug(
-            "Conflicting-file check access denied for resolved destination '{}'",
-            UriUtil.getStringPath(nonDirId),
-            e);
+      Optional<GcsItemId> conflictingFileId =
+          awaitConflictingFileProbe(conflictingFileProbe, "resolved destination");
+      if (conflictingFileId.isPresent()) {
+        throw GcsExceptionUtil.createFileAlreadyExistsException(
+            resolvedDst,
+            conflictingFileId.get(),
+            "Cannot rename because destination already exists");
       }
       return;
     }
 
     try {
-      GcsFileInfo existingInfo = getFileInfo(resolvedDst);
-      GcsItemId existingId =
-          UriUtil.withoutContentGeneration(existingInfo.getItemInfo().getItemId());
+      GcsItemInfo existingInfo =
+          getItemInfoInternal(strategy, resolvedDst, /* inferImplicitDirectories= */ true);
+      GcsItemId existingId = UriUtil.withoutContentGeneration(existingInfo.getItemId());
       if (existingId.equals(resolvedDst)) {
         throw new FileAlreadyExistsException(
             UriUtil.getStringPath(resolvedDst),
@@ -914,6 +892,37 @@ public class GcsFileSystemImpl implements GcsFileSystem {
           resolvedDst, existingId, "Cannot rename because destination already exists");
     } catch (FileNotFoundException ignored) {
       // Resolved destination does not exist; safe to proceed.
+    }
+  }
+
+  private ConflictingFileProbe startConflictingFileProbe(
+      ExecutorService statusExecutor, GcsItemId dirId) {
+    String nonDirName = UriUtil.removeTrailingSlash(dirId.getObjectName().orElseThrow());
+    GcsItemId nonDirId =
+        GcsItemId.builder().setBucketName(dirId.getBucketName()).setObjectName(nonDirName).build();
+    return new ConflictingFileProbe(
+        nonDirId, statusExecutor.submit(() -> lookupObjectInfoOptional(nonDirId)));
+  }
+
+  private Optional<GcsItemId> awaitConflictingFileProbe(
+      ConflictingFileProbe probe, String targetDescription) throws IOException {
+    try {
+      return getFromFuture(probe.lookup)
+          .map(info -> UriUtil.withoutContentGeneration(info.getItemId()));
+    } catch (AccessDeniedException e) {
+      // The stripped non-directory probe is best-effort under prefix-scoped Credential Access
+      // Boundaries, where objects/<dir>/ is allowed but objects/<dir> is outside the rule.
+      LOG.warn(
+          "Skipping conflicting-file check for {} in bucket {} because the caller cannot read the"
+              + " non-directory path",
+          targetDescription,
+          probe.nonDirId.getBucketName());
+      LOG.debug(
+          "Conflicting-file check access denied for {} '{}'",
+          targetDescription,
+          UriUtil.getStringPath(probe.nonDirId),
+          e);
+      return Optional.empty();
     }
   }
 
@@ -1063,6 +1072,21 @@ public class GcsFileSystemImpl implements GcsFileSystem {
         GcsItemId parentId, Future<Optional<GcsItemInfo>> placeholderLookup) {
       this.parentId = parentId;
       this.placeholderLookup = placeholderLookup;
+    }
+  }
+
+  /** A non-directory path probed for a file conflicting with a trailing-slash directory target. */
+  private static final class ConflictingFileProbe {
+    private final GcsItemId nonDirId;
+    private final Future<Optional<GcsItemInfo>> lookup;
+
+    private ConflictingFileProbe(GcsItemId nonDirId, Future<Optional<GcsItemInfo>> lookup) {
+      this.nonDirId = nonDirId;
+      this.lookup = lookup;
+    }
+
+    private void cancel() {
+      lookup.cancel(true);
     }
   }
 

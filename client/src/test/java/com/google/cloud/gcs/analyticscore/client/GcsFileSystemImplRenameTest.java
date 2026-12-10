@@ -1258,6 +1258,29 @@ class GcsFileSystemImplRenameTest {
     assertThat(objects.keySet()).containsExactly("src/b.txt", "dst/src/a.txt");
   }
 
+  @Test
+  void rename_directory_resolvesBucketStrategyOnlyOnce() throws IOException {
+    stubRenameDefaults();
+    stubRenameFlatDirectory("src/", 10L);
+
+    runRename(renameItemId("src/"), renameItemId("dst/"));
+
+    verifyRenameMove("src/", 10L, "dst/");
+    verify(mockClient, times(1)).getBucketProperties(TEST_BUCKET);
+  }
+
+  @Test
+  void rename_fileIntoExistingDirectory_resolvesBucketStrategyOnlyOnce() throws IOException {
+    stubRenameDefaults();
+    stubRenameFile("src.txt", 7L);
+    stubRenameFlatDirectory("target/", 8L);
+
+    runRename(renameItemId("src.txt"), renameItemId("target/"));
+
+    verifyRenameMove("src.txt", 7L, "target/src.txt");
+    verify(mockClient, times(1)).getBucketProperties(TEST_BUCKET);
+  }
+
   private void stubStatefulFlatObjects(
       Map<String, GcsItemInfo> objects, String failOnceSrcName, AtomicBoolean failOnceFlag)
       throws IOException {
