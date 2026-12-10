@@ -788,6 +788,15 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   private GcsItemId resolveRenameDestination(
       GcsItemId srcId, boolean srcIsDir, RenameMetadata metadata) throws IOException {
     GcsItemId dstId = metadata.dstId;
+    if (srcIsDir) {
+      UriUtil.validateDirectoryItemId(srcId);
+      if (UriUtil.hasDotSegment(srcId.getObjectName().get())) {
+        throw new IOException(
+            String.format(
+                "Refusing to rename '%s' to '%s': source contains '.' or '..' path segment",
+                UriUtil.getStringPath(srcId), UriUtil.getStringPath(dstId)));
+      }
+    }
     if (!srcIsDir && dstId.isRoot()) {
       throw new IOException("A file cannot be created in root.");
     }

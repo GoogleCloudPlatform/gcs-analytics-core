@@ -26,6 +26,7 @@ import static org.mockito.Mockito.*;
 import com.google.cloud.gcs.analyticscore.client.auth.AuthType;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsAuthOptions;
 import com.google.common.base.Supplier;
+import com.google.common.util.concurrent.MoreExecutors;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -34,7 +35,9 @@ import java.net.URI;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CountDownLatch;
@@ -43,6 +46,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
@@ -1126,6 +1130,206 @@ class GcsFileSystemImplRenameTest {
 
     assertThat(thrown).isSameInstanceAs(denied);
     verifyNoRenameMoves();
+  }
+
+  @ParameterizedTest
+  @MethodSource("malformedDirectorySrcAndDstCases")
+  void rename_malformedDirectorySrc_throwsIllegalArgumentExceptionRegardlessOfDst(
+      String malformedSrc, String dst) throws IOException {
+    stubRenameDefaults();
+    stubRenameFlatDirectory(malformedSrc, 10L);
+    stubRenameFlatDirectory("existing-dir/", 11L);
+    stubRenameFile("existing-file", 12L);
+    stubRenameFile("conflicting-file", 13L);
+
+    // Use an eager status executor so an accidental startImplicitParentProbe call executes
+    // getGcsItemInfo synchronously instead of staying unstarted in LazyExecutorService.
+    try (GcsFileSystemImpl fs =
+        newRenameFsWithStatusExecutor(MoreExecutors.newDirectExecutorService())) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> fs.rename(renameItemId(malformedSrc), renameItemId(dst)));
+    }
+
+    verifyNoRenameMoves();
+    verify(mockClient, never()).listObjectsPage(any(), any());
+    verify(mockClient, never()).createEmptyObject(any());
+    if ("a//".equals(malformedSrc)) {
+      verify(mockClient, never()).getGcsItemInfo(renameItemId("a/"));
+    }
+  }
+
+  private static Stream<Arguments> malformedDirectorySrcAndDstCases() {
+    List<String> malformedSources = List.of("/", "/dir/", "a//", "a//b/");
+    List<String> destinations =
+        List.of("dst/", "existing-dir/", "existing-file", "conflicting-file/", "missing/dst/");
+    return malformedSources.stream()
+        .flatMap(src -> destinations.stream().map(dst -> Arguments.of(src, dst)));
+  }
+
+  @ParameterizedTest
+  @MethodSource("dotSegmentDirectorySrcAndDstCases")
+  void rename_dotSegmentDirectorySrc_throwsIOExceptionRegardlessOfDst(
+      String dotSegmentSrc, String dst) throws IOException {
+    stubRenameDefaults();
+    stubRenameFlatDirectory(dotSegmentSrc, 10L);
+    stubRenameFlatDirectory("existing-dir/", 11L);
+    stubRenameFile("existing-file", 12L);
+    stubRenameFile("conflicting-file", 13L);
+
+    // Use an eager status executor so an accidental startImplicitParentProbe call executes
+    // getGcsItemInfo synchronously instead of staying unstarted in LazyExecutorService.
+    IOException e;
+    try (GcsFileSystemImpl fs =
+        newRenameFsWithStatusExecutor(MoreExecutors.newDirectExecutorService())) {
+      e =
+          assertThrowsExactly(
+              IOException.class, () -> fs.rename(renameItemId(dotSegmentSrc), renameItemId(dst)));
+    }
+
+    assertThat(e).hasMessageThat().contains("source contains '.' or '..' path segment");
+    verifyNoRenameMoves();
+    verify(mockClient, never()).listObjectsPage(any(), any());
+    verify(mockClient, never()).createEmptyObject(any());
+    if ("parent/./".equals(dotSegmentSrc)) {
+      verify(mockClient, never()).getGcsItemInfo(renameItemId("parent/"));
+    }
+  }
+
+  private static Stream<Arguments> dotSegmentDirectorySrcAndDstCases() {
+    List<String> dotSegmentSources = List.of("./", "../", "parent/./", "a/../b/");
+    List<String> destinations =
+        List.of("dst/", "existing-dir/", "existing-file", "conflicting-file/", "missing/dst/");
+    return dotSegmentSources.stream()
+        .flatMap(src -> destinations.stream().map(dst -> Arguments.of(src, dst)));
+  }
+
+  @Test
+  void
+      rename_flatDirectoryRetryAfterPartialFailureIntoMissingDst_nestsRemainingObjectsUnderDstLeaf()
+          throws IOException {
+    Map<String, GcsItemInfo> objects = new LinkedHashMap<>();
+    objects.put("src/", renamePlaceholderInfo("src/", 1L));
+    objects.put("src/a.txt", renameObjectInfo("src/a.txt", 2L));
+    objects.put("src/b.txt", renameObjectInfo("src/b.txt", 3L));
+    objects.put("src/_SUCCESS", renameObjectInfo("src/_SUCCESS", 4L));
+    AtomicBoolean failFirstB = new AtomicBoolean(true);
+    stubStatefulFlatObjects(objects, "src/b.txt", failFirstB);
+
+    GcsFileSystemOptions options = renameOptions().setMarkerFilePattern("_SUCCESS").build();
+    try (GcsFileSystemImpl fs = newRenameFs(options)) {
+      IOException firstFailure =
+          assertThrows(
+              IOException.class, () -> fs.rename(renameItemId("src/"), renameItemId("dst/")));
+      assertThat(firstFailure).hasMessageThat().contains("transient move failure");
+      assertThat(objects.keySet())
+          .containsExactly("dst/", "dst/a.txt", "src/b.txt", "src/_SUCCESS");
+
+      // Retrying with the same (src, dst) sees dst/ as an existing directory and nests the
+      // remaining objects (including markers) under dst/src/.
+      fs.rename(renameItemId("src/"), renameItemId("dst/"));
+    }
+
+    assertThat(objects.keySet())
+        .containsExactly("dst/", "dst/a.txt", "dst/src/b.txt", "dst/src/_SUCCESS");
+  }
+
+  @Test
+  void
+      rename_flatDirectoryRetryAfterPartialFailureWhenChildNamedLikeSrcMoved_throwsFileAlreadyExists()
+          throws IOException {
+    Map<String, GcsItemInfo> objects = new LinkedHashMap<>();
+    objects.put("src/b.txt", renameObjectInfo("src/b.txt", 2L));
+    objects.put("src/src/a.txt", renameObjectInfo("src/src/a.txt", 3L));
+    AtomicBoolean failFirstB = new AtomicBoolean(true);
+    stubStatefulFlatObjects(objects, "src/b.txt", failFirstB);
+
+    try (GcsFileSystemImpl fs = newRenameFs(renameOptions().build())) {
+      assertThrows(IOException.class, () -> fs.rename(renameItemId("src/"), renameItemId("dst/")));
+      assertThat(objects.keySet()).containsExactly("src/b.txt", "dst/src/a.txt");
+
+      FileAlreadyExistsException retryFailure =
+          assertThrows(
+              FileAlreadyExistsException.class,
+              () -> fs.rename(renameItemId("src/"), renameItemId("dst/")));
+      assertThat(retryFailure.getFile()).isEqualTo(renamePath("dst/src/"));
+    }
+
+    assertThat(objects.keySet()).containsExactly("src/b.txt", "dst/src/a.txt");
+  }
+
+  private void stubStatefulFlatObjects(
+      Map<String, GcsItemInfo> objects, String failOnceSrcName, AtomicBoolean failOnceFlag)
+      throws IOException {
+    lenient()
+        .doAnswer(
+            inv -> {
+              GcsItemId id = inv.getArgument(0);
+              String name = id.getObjectName().orElse("");
+              GcsItemInfo info = objects.get(name);
+              if (info == null) {
+                throw GcsExceptionUtil.createFileNotFoundException(id);
+              }
+              return info;
+            })
+        .when(mockClient)
+        .getGcsItemInfo(any());
+    lenient()
+        .doAnswer(
+            inv -> {
+              GcsItemId dirId = inv.getArgument(0);
+              String prefix = dirId.getObjectName().orElse("");
+              return objects.entrySet().stream()
+                  .filter(e -> e.getKey().startsWith(prefix))
+                  .map(Map.Entry::getValue)
+                  .findFirst();
+            })
+        .when(mockClient)
+        .listFirstObjectWithPrefix(any());
+    lenient()
+        .doAnswer(
+            inv -> {
+              GcsItemId dirId = inv.getArgument(0);
+              String prefix = dirId.getObjectName().orElse("");
+              GcsItemInfo prefixObj = objects.get(prefix);
+              List<GcsItemInfo> items = new ArrayList<>();
+              for (Map.Entry<String, GcsItemInfo> entry : objects.entrySet()) {
+                if (entry.getKey().startsWith(prefix) && !entry.getKey().equals(prefix)) {
+                  items.add(entry.getValue());
+                }
+              }
+              GcsListPage.Builder<GcsItemInfo> page = GcsListPage.<GcsItemInfo>builder();
+              if (prefixObj != null) {
+                page.setPrefixObject(prefixObj);
+              }
+              return page.setItems(items).build();
+            })
+        .when(mockClient)
+        .listObjectsPage(any(), any());
+    lenient()
+        .doAnswer(
+            inv -> {
+              GcsItemId srcId = inv.getArgument(0);
+              GcsItemId dstId = inv.getArgument(1);
+              String srcName = srcId.getObjectName().orElseThrow();
+              String dstName = dstId.getObjectName().orElseThrow();
+              if (failOnceSrcName.equals(srcName) && failOnceFlag.compareAndSet(true, false)) {
+                throw new IOException("transient move failure for " + srcName);
+              }
+              GcsItemInfo existing = objects.remove(srcName);
+              if (existing == null) {
+                throw GcsExceptionUtil.createFileNotFoundException(srcId);
+              }
+              long movedGen = existing.getContentGeneration().orElse(0L) + 100L;
+              GcsItemInfo moved =
+                  existing.getItemType() == GcsItemInfo.ItemType.PLACEHOLDER_DIRECTORY
+                      ? renamePlaceholderInfo(dstName, movedGen)
+                      : renameObjectInfo(dstName, movedGen);
+              objects.put(dstName, moved);
+              return null;
+            })
+        .when(mockClient)
+        .moveObject(any(), any());
   }
 
   private static final byte[] RENAME_CRC_A = new byte[] {1, 2, 3, 4};

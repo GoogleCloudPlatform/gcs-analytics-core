@@ -421,7 +421,14 @@ public interface GcsFileSystem extends AutoCloseable {
    *       failed move does not stop the other moves of its phase: they are all attempted, and the
    *       first failure is then thrown with later failures suppressed. Marker files are not moved
    *       after such a failure. The directory is then left split between the source and the
-   *       destination.
+   *       destination. Do not retry a partially failed flat directory rename with the same {@code
+   *       (src, dst)} arguments: if {@code dst} was previously missing and any object moved into
+   *       it, a retry sees {@code dst} as an existing directory and resolves the target to {@code
+   *       dst/<src-leaf-name>/}, either moving the remaining objects (including markers) under
+   *       {@code dst/<src-leaf-name>/} and returning normally or throwing {@link
+   *       FileAlreadyExistsException} if a child named {@code <src-leaf-name>} already moved; if
+   *       {@code dst} already existed and any object moved into {@code dst/<src-leaf-name>/}, a
+   *       retry throws {@link FileAlreadyExistsException}.
    *   <li><b>HNS directory</b>: atomic server-side native folder rename via Storage Control when
    *       {@link GcsFileSystemOptions#isHnsApiEnabled()} is {@code true} and bucket metadata lookup
    *       ({@code storage.buckets.get}) succeeds; {@code 401}/{@code 403} falls back to flat, which
@@ -452,7 +459,8 @@ public interface GcsFileSystem extends AutoCloseable {
    *     ignored
    * @throws NullPointerException if {@code src} or {@code dst} is {@code null}
    * @throws IllegalArgumentException if {@code src} is {@link GcsItemId#ROOT}, either non-root ID
-   *     has an empty bucket name, or {@code dst} has a leading or consecutive {@code "/"}
+   *     has an empty bucket name, or {@code dst} or a directory {@code src} has a leading or
+   *     consecutive {@code "/"}
    * @throws UnsupportedOperationException if this implementation does not support renaming, if
    *     {@code src} and {@code dst} are in different buckets, if {@code src} is a bucket, or if
    *     renaming a directory into {@link GcsItemId#ROOT}

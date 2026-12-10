@@ -6805,6 +6805,57 @@ class GcsClientImplTest {
   }
 
   @Test
+  void deleteObjects_singleItemTailThrowsIOException_throwsTailFailure() {
+    StorageBatch batch = mock(StorageBatch.class);
+    Storage mockStorage = mockBatchStorage(batch, true, true);
+    when(mockStorage.delete(eq(BlobId.of(TEST_BUCKET, "c")), any(Storage.BlobSourceOption[].class)))
+        .thenThrow(new StorageException(403, "Forbidden"));
+
+    AccessDeniedException e =
+        assertThrows(
+            AccessDeniedException.class,
+            () ->
+                createClientWithMockStorage(
+                        mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build())
+                    .deleteObjects(
+                        List.of(moveObjectId("a"), moveObjectId("b"), moveObjectId("c"))));
+
+    assertThat(e.getFile()).isEqualTo("gs://" + TEST_BUCKET + "/c");
+    assertThat(e.getSuppressed()).isEmpty();
+    verify(mockStorage, times(1)).batch();
+    verify(batch, times(1)).submit();
+    verify(mockStorage)
+        .delete(eq(BlobId.of(TEST_BUCKET, "c")), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void
+      deleteObjects_nonRetryableChunkFailureAndSingleItemTailThrowsIOException_suppressesTailFailure() {
+    StorageBatch batch = mock(StorageBatch.class);
+    Storage mockStorage = mockBatchStorage(batch, new StorageException(403, "Forbidden"), true);
+    when(mockStorage.delete(eq(BlobId.of(TEST_BUCKET, "c")), any(Storage.BlobSourceOption[].class)))
+        .thenThrow(new StorageException(500, "Internal error"));
+
+    AccessDeniedException e =
+        assertThrows(
+            AccessDeniedException.class,
+            () ->
+                createClientWithMockStorage(
+                        mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build())
+                    .deleteObjects(
+                        List.of(moveObjectId("a"), moveObjectId("b"), moveObjectId("c"))));
+
+    assertThat(e.getFile()).isEqualTo("gs://" + TEST_BUCKET + "/a");
+    assertThat(e.getSuppressed()).hasLength(1);
+    assertThat(e.getSuppressed()[0]).isInstanceOf(IOException.class);
+    assertThat(e.getSuppressed()[0]).hasMessageThat().contains("gs://" + TEST_BUCKET + "/c");
+    verify(mockStorage, times(1)).batch();
+    verify(batch, times(1)).submit();
+    verify(mockStorage)
+        .delete(eq(BlobId.of(TEST_BUCKET, "c")), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
   void deleteObjects_interruptedBeforeFallbackOrNextChunk_stopsAndPreservesPriorFailure() {
     StorageBatch batch = mock(StorageBatch.class);
     Storage mockStorage =

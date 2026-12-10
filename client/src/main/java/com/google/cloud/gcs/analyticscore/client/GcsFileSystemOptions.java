@@ -118,8 +118,12 @@ public abstract class GcsFileSystemOptions {
    * Returns the compiled pattern identifying marker files (for example {@code _SUCCESS}) that must
    * be moved last, after all non-marker objects, during flat-namespace directory renames.
    *
-   * <p>When configured, the trimmed regex is compiled as {@code ^(.+/)?(?:<pattern>)$} and matched
-   * against the full relative path of non-directory objects under the renamed source directory.
+   * <p>When configured, the trimmed regex is validated on its own via {@link Pattern#compile}
+   * before being compiled as {@code ^(?:.+/)?(?:<pattern>)$} and matched against the full relative
+   * path of non-directory objects under the renamed source directory. Patterns ending with a {@code
+   * (?x)} {@code #} comment (since trailing whitespace, including newlines, is trimmed before
+   * {@code )$} is appended on the same line) or an unterminated {@code \Q} (which quotes the
+   * appended {@code )$}) fail compilation when wrapped.
    *
    * <p>Defaults to {@link Optional#empty()}. Ignored on hierarchical namespace (HNS) buckets.
    *
@@ -129,9 +133,12 @@ public abstract class GcsFileSystemOptions {
   @Memoized
   public Optional<Pattern> getMarkerFilePattern() {
     String rawPattern = getRawMarkerFilePattern();
-    return rawPattern == null
-        ? Optional.empty()
-        : Optional.of(Pattern.compile("^(.+/)?(?:" + rawPattern + ")$"));
+    if (rawPattern == null) {
+      return Optional.empty();
+    }
+    // Validate rawPattern on its own first so unbalanced parentheses cannot match the wrapper.
+    Pattern validatedRaw = Pattern.compile(rawPattern);
+    return Optional.of(Pattern.compile("^(?:.+/)?(?:" + validatedRaw.pattern() + ")$"));
   }
 
   public abstract Builder toBuilder();
@@ -259,9 +266,12 @@ public abstract class GcsFileSystemOptions {
      * be moved last during flat-namespace directory renames, or clears it when {@code
      * markerFilePattern} is {@code null} or blank.
      *
-     * <p>The trimmed regex is compiled as {@code ^(.+/)?(?:<pattern>)$} in {@link #build()} and
-     * matched against the full relative path of non-directory objects under the renamed source
-     * directory.
+     * <p>The trimmed regex is validated on its own via {@link Pattern#compile} and compiled as
+     * {@code ^(?:.+/)?(?:<pattern>)$} in {@link #build()}, then matched against the full relative
+     * path of non-directory objects under the renamed source directory. Patterns ending with a
+     * {@code (?x)} {@code #} comment (since trailing whitespace, including newlines, is trimmed
+     * before {@code )$} is appended on the same line) or an unterminated {@code \Q} (which quotes
+     * the appended {@code )$}) fail compilation when wrapped.
      */
     public Builder setMarkerFilePattern(@Nullable String markerFilePattern) {
       if (markerFilePattern == null) {

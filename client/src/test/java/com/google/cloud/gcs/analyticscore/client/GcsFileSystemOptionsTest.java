@@ -275,7 +275,7 @@ class GcsFileSystemOptionsTest {
             ImmutableMap.of(MARKER_FILE_PATTERN_KEY, " _SUCCESS "), "fs.gs.");
 
     assertThat(options.getMarkerFilePattern().orElseThrow().pattern())
-        .isEqualTo("^(.+/)?(?:_SUCCESS)$");
+        .isEqualTo("^(?:.+/)?(?:_SUCCESS)$");
   }
 
   @ParameterizedTest
@@ -290,14 +290,16 @@ class GcsFileSystemOptionsTest {
     assertThat(options.getMarkerFilePattern()).isEmpty();
   }
 
-  @Test
-  void createFromOptions_invalidMarkerFilePattern_throwsIllegalArgumentExceptionNamingKey() {
+  @ParameterizedTest
+  @ValueSource(strings = {"[unclosed", "_SUCCESS)(_DONE", "(?x)_SUCCESS # comment", "\\Q_SUCCESS"})
+  void createFromOptions_invalidMarkerFilePattern_throwsIllegalArgumentExceptionNamingKey(
+      String invalidPattern) {
     IllegalArgumentException e =
         assertThrows(
             IllegalArgumentException.class,
             () ->
                 GcsFileSystemOptions.createFromOptions(
-                    ImmutableMap.of(MARKER_FILE_PATTERN_KEY, "[unclosed"), "fs.gs."));
+                    ImmutableMap.of(MARKER_FILE_PATTERN_KEY, invalidPattern), "fs.gs."));
 
     assertThat(e).hasMessageThat().contains(MARKER_FILE_PATTERN_KEY);
     assertThat(e).hasCauseThat().isInstanceOf(PatternSyntaxException.class);
@@ -328,7 +330,21 @@ class GcsFileSystemOptionsTest {
         GcsFileSystemOptions.builder().setMarkerFilePattern("_SUCCESS|\\.done").build();
 
     assertThat(options.getMarkerFilePattern().orElseThrow().pattern())
-        .isEqualTo("^(.+/)?(?:_SUCCESS|\\.done)$");
+        .isEqualTo("^(?:.+/)?(?:_SUCCESS|\\.done)$");
+  }
+
+  @ParameterizedTest
+  @CsvSource({"_OK_OK, true", "sub/dir/_OK_OK, true", "_OK_NO, false", "sub/dir/_OK_NO, false"})
+  void getMarkerFilePattern_numberedBackreference_preservesUserGroupNumbering(
+      String relativePath, boolean expectedMatch) {
+    Pattern pattern =
+        GcsFileSystemOptions.builder()
+            .setMarkerFilePattern("(_[A-Z]+)\\1")
+            .build()
+            .getMarkerFilePattern()
+            .orElseThrow();
+
+    assertThat(pattern.matcher(relativePath).matches()).isEqualTo(expectedMatch);
   }
 
   @ParameterizedTest
@@ -382,10 +398,11 @@ class GcsFileSystemOptionsTest {
     assertThat(cleared.getMarkerFilePattern()).isEmpty();
   }
 
-  @Test
-  void builder_invalidMarkerFilePattern_throwsPatternSyntaxExceptionOnBuild() {
+  @ParameterizedTest
+  @ValueSource(strings = {"[unclosed", "_SUCCESS)(_DONE", "(?x)_SUCCESS # comment", "\\Q_SUCCESS"})
+  void builder_invalidMarkerFilePattern_throwsPatternSyntaxExceptionOnBuild(String invalidPattern) {
     GcsFileSystemOptions.Builder builder =
-        GcsFileSystemOptions.builder().setMarkerFilePattern("[unclosed");
+        GcsFileSystemOptions.builder().setMarkerFilePattern(invalidPattern);
 
     assertThrows(PatternSyntaxException.class, builder::build);
   }
