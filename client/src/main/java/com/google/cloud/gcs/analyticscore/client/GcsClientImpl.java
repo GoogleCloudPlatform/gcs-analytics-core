@@ -1447,7 +1447,11 @@ class GcsClientImpl implements GcsClient {
   // CensusHttpModule#getHttpRequestInitializer for batch requests (dropping HttpTransportOptions
   // timeouts and custom User-Agent on the outer POST /batch/storage/v1 envelope). Once fixed in
   // google-cloud-storage and cloud.libraries.bom.version in pom.xml is upgraded, remove the
-  // per-item retry fallback below and the Storage#batch() caveat in CONFIGURATION.md.
+  // per-item retry fallback below, the package-private deleteObjects(List,
+  // DeleteUtil.DeleteRetryBudget) overload, DeleteUtil.DeleteRetryBudget and its recursive-delete
+  // plumbing (DeleteUtil#queueObjectDeletes, FlatNamespaceStrategyImpl, and
+  // HierarchicalNamespaceStrategyImpl), and both the retry-budget fallback note and Storage#batch()
+  // caveat in CONFIGURATION.md.
   @Override
   public void deleteObjects(List<GcsItemId> itemIds) throws IOException {
     checkNotNull(itemIds, "itemIds must not be null");
@@ -1484,7 +1488,7 @@ class GcsClientImpl implements GcsClient {
         try {
           deleteObject(itemId);
         } catch (IOException e) {
-          fallback.recordSingleDeleteFailure(itemId, e);
+          fallback.recordRetryFailure(itemId, e);
           failures.record(e);
         }
         continue;
@@ -1534,14 +1538,14 @@ class GcsClientImpl implements GcsClient {
 
     /** Returns whether a retried delete has used up its retry budget on a retryable error. */
     boolean isRetryBudgetExhausted() {
-      return isRetryEnabled() && retryBudget.isExhausted();
+      return retryBudget.isExhausted();
     }
 
     void startChunk() {
       batchFailureRecorded = false;
     }
 
-    void recordSingleDeleteFailure(GcsItemId itemId, IOException e) {
+    void recordRetryFailure(GcsItemId itemId, IOException e) {
       if (!Thread.currentThread().isInterrupted()
           && itemId.getContentGeneration().isPresent()
           && isRetryEnabled()
@@ -1574,9 +1578,7 @@ class GcsClientImpl implements GcsClient {
           deleteObject(itemId);
           return;
         } catch (IOException e) {
-          if (!Thread.currentThread().isInterrupted() && isRetryableStorageFailure(e)) {
-            retryBudget.markExhausted();
-          }
+          recordRetryFailure(itemId, e);
           throw e;
         }
       }

@@ -122,6 +122,9 @@ final class DeleteUtil {
           List.copyOf(objectIds.subList(start, Math.min(start + batchSize, objectIds.size())));
       batchExecutor.queue(
           () -> {
+            // TODO(https://github.com/googleapis/google-cloud-java/issues/12629): Remove this
+            // GcsClientImpl dispatch and the retryBudget parameter once Storage#batch() applies
+            // retry settings upstream and GcsClientImpl's per-item fallback is removed.
             if (gcsClient instanceof GcsClientImpl) {
               ((GcsClientImpl) gcsClient).deleteObjects(batch, retryBudget);
             } else {
@@ -207,6 +210,8 @@ final class DeleteUtil {
    * they still attempt each object once in an HTTP batch without starting new per-object retry
    * loops.
    */
+  // TODO(https://github.com/googleapis/google-cloud-java/issues/12629): Remove DeleteRetryBudget
+  // and its recursive-delete plumbing once Storage#batch() applies retry settings upstream.
   static final class DeleteRetryBudget {
     private final AtomicBoolean exhausted = new AtomicBoolean();
 

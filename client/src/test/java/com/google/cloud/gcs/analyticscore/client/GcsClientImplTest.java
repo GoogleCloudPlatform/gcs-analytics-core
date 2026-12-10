@@ -6762,7 +6762,33 @@ class GcsClientImplTest {
   }
 
   @Test
-  void deleteObjects_sharedRetryBudget_nonRetryableOrMaxAttemptsOneDoesNotExhaustBudget() {
+  void deleteObjects_nullItemIds_throwsNullPointerException() {
+    Storage mockStorage = mock(Storage.class);
+    GcsClientImpl client =
+        createClientWithMockStorage(
+            mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
+
+    NullPointerException npe =
+        assertThrows(NullPointerException.class, () -> client.deleteObjects(null));
+
+    assertThat(npe).hasMessageThat().isEqualTo("itemIds must not be null");
+    verifyNoInteractions(mockStorage);
+  }
+
+  @Test
+  void deleteObjects_emptyItemIds_doesNotCallStorage() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    GcsClientImpl client =
+        createClientWithMockStorage(
+            mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
+
+    client.deleteObjects(List.of());
+
+    verifyNoInteractions(mockStorage);
+  }
+
+  @Test
+  void deleteObjects_sharedRetryBudget_nonRetryableSingleObjectFailureDoesNotExhaustBudget() {
     Storage mockStorage = mock(Storage.class);
     when(mockStorage.delete(eq(BlobId.of(TEST_BUCKET, "a")), any(Storage.BlobSourceOption[].class)))
         .thenThrow(new StorageException(403, "Forbidden"));
@@ -6771,44 +6797,41 @@ class GcsClientImplTest {
     GcsClientImpl client =
         createClientWithMockStorage(
             mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
-    DeleteUtil.DeleteRetryBudget nonRetryableBudget = new DeleteUtil.DeleteRetryBudget();
+    DeleteUtil.DeleteRetryBudget budget = new DeleteUtil.DeleteRetryBudget();
 
     assertThrows(
         AccessDeniedException.class,
-        () -> client.deleteObjects(List.of(moveObjectId("a", 31L)), nonRetryableBudget));
-    assertThat(nonRetryableBudget.isExhausted()).isFalse();
-    assertDoesNotThrow(
-        () -> client.deleteObjects(List.of(moveObjectId("b", 32L)), nonRetryableBudget));
+        () -> client.deleteObjects(List.of(moveObjectId("a", 31L)), budget));
+    assertThat(budget.isExhausted()).isFalse();
+    assertDoesNotThrow(() -> client.deleteObjects(List.of(moveObjectId("b", 32L)), budget));
     verify(mockStorage, never()).batch();
+  }
 
-    Storage maxOneStorage = mock(Storage.class);
-    when(maxOneStorage.delete(
-            eq(BlobId.of(TEST_BUCKET, "c")), any(Storage.BlobSourceOption[].class)))
+  @Test
+  void deleteObjects_sharedRetryBudget_maxAttemptsOneSingleObjectFailureDoesNotExhaustBudget() {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.delete(eq(BlobId.of(TEST_BUCKET, "c")), any(Storage.BlobSourceOption[].class)))
         .thenThrow(new StorageException(503, "Unavailable"));
-    when(maxOneStorage.delete(
-            eq(BlobId.of(TEST_BUCKET, "d")), any(Storage.BlobSourceOption[].class)))
+    when(mockStorage.delete(eq(BlobId.of(TEST_BUCKET, "d")), any(Storage.BlobSourceOption[].class)))
         .thenReturn(true);
-    GcsClientImpl maxOneClient =
+    GcsClientImpl client =
         createClientWithMockStorage(
-            maxOneStorage,
+            mockStorage,
             GcsClientOptions.builder()
                 .setMaxRequestsPerBatch(2)
                 .setGcsRetryOptions(GcsRetryOptions.builder().setMaxAttempts(1).build())
                 .build());
-    DeleteUtil.DeleteRetryBudget maxOneBudget = new DeleteUtil.DeleteRetryBudget();
+    DeleteUtil.DeleteRetryBudget budget = new DeleteUtil.DeleteRetryBudget();
 
     assertThrows(
-        IOException.class,
-        () -> maxOneClient.deleteObjects(List.of(moveObjectId("c", 33L)), maxOneBudget));
-    assertThat(maxOneBudget.isExhausted()).isFalse();
-    assertDoesNotThrow(
-        () -> maxOneClient.deleteObjects(List.of(moveObjectId("d", 34L)), maxOneBudget));
-    verify(maxOneStorage, never()).batch();
+        IOException.class, () -> client.deleteObjects(List.of(moveObjectId("c", 33L)), budget));
+    assertThat(budget.isExhausted()).isFalse();
+    assertDoesNotThrow(() -> client.deleteObjects(List.of(moveObjectId("d", 34L)), budget));
+    verify(mockStorage, never()).batch();
   }
 
   @Test
-  void deleteObjects_sharedRetryBudget_unversionedSingleObjectSliceDoesNotExhaustBudget()
-      throws IOException {
+  void deleteObjects_sharedRetryBudget_unversionedSingleObjectSliceDoesNotExhaustBudget() {
     Storage mockStorage = mock(Storage.class);
     when(mockStorage.delete(
             eq(BlobId.of(TEST_BUCKET, "u1")), any(Storage.BlobSourceOption[].class)))
@@ -6826,63 +6849,59 @@ class GcsClientImplTest {
     assertThat(budget.isExhausted()).isFalse();
     assertDoesNotThrow(() -> client.deleteObjects(List.of(moveObjectId("u2")), budget));
     verify(mockStorage, never()).batch();
-
-    NullPointerException npe =
-        assertThrows(NullPointerException.class, () -> client.deleteObjects(null));
-    assertThat(npe).hasMessageThat().isEqualTo("itemIds must not be null");
-    client.deleteObjects(List.of());
-    verify(mockStorage, never()).batch();
   }
 
   @Test
-  void deleteObjects_sharedRetryBudget_interruptedRetryDoesNotExhaustBudget() {
-    Storage singleStorage = mock(Storage.class);
-    when(singleStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+  void deleteObjects_sharedRetryBudget_interruptedSingleObjectSliceDoesNotExhaustBudget() {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
         .thenAnswer(
             inv -> {
               Thread.currentThread().interrupt();
               throw new StorageException(503, "Interrupted");
             });
-    GcsClientImpl singleClient =
+    GcsClientImpl client =
         createClientWithMockStorage(
-            singleStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
-    DeleteUtil.DeleteRetryBudget singleBudget = new DeleteUtil.DeleteRetryBudget();
-    boolean singleInterrupted;
+            mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
+    DeleteUtil.DeleteRetryBudget budget = new DeleteUtil.DeleteRetryBudget();
+    boolean interrupted;
     try {
       assertThrows(
-          IOException.class,
-          () -> singleClient.deleteObjects(List.of(moveObjectId("a", 41L)), singleBudget));
+          IOException.class, () -> client.deleteObjects(List.of(moveObjectId("a", 41L)), budget));
     } finally {
-      singleInterrupted = Thread.interrupted();
+      interrupted = Thread.interrupted();
     }
-    assertThat(singleInterrupted).isTrue();
-    assertThat(singleBudget.isExhausted()).isFalse();
+    assertThat(interrupted).isTrue();
+    assertThat(budget.isExhausted()).isFalse();
+  }
 
+  @Test
+  void deleteObjects_sharedRetryBudget_interruptedBatchFallbackDoesNotExhaustBudget() {
     StorageBatch batch = mock(StorageBatch.class);
-    Storage batchStorage = mockBatchStorage(batch, null, null);
+    Storage mockStorage = mockBatchStorage(batch, null, null);
     doThrow(new StorageException(503, "Unavailable")).when(batch).submit();
-    when(batchStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
         .thenAnswer(
             inv -> {
               Thread.currentThread().interrupt();
               throw new StorageException(503, "Interrupted");
             });
-    GcsClientImpl batchClient =
+    GcsClientImpl client =
         createClientWithMockStorage(
-            batchStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
-    DeleteUtil.DeleteRetryBudget batchBudget = new DeleteUtil.DeleteRetryBudget();
-    boolean batchInterrupted;
+            mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build());
+    DeleteUtil.DeleteRetryBudget budget = new DeleteUtil.DeleteRetryBudget();
+    boolean interrupted;
     try {
       assertThrows(
           IOException.class,
           () ->
-              batchClient.deleteObjects(
-                  List.of(moveObjectId("b", 42L), moveObjectId("c", 43L)), batchBudget));
+              client.deleteObjects(
+                  List.of(moveObjectId("b", 42L), moveObjectId("c", 43L)), budget));
     } finally {
-      batchInterrupted = Thread.interrupted();
+      interrupted = Thread.interrupted();
     }
-    assertThat(batchInterrupted).isTrue();
-    assertThat(batchBudget.isExhausted()).isFalse();
+    assertThat(interrupted).isTrue();
+    assertThat(budget.isExhausted()).isFalse();
   }
 
   @Test

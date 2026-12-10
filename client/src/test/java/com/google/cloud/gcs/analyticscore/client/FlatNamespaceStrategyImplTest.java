@@ -30,12 +30,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-import com.google.auth.Credentials;
-import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
-import com.google.cloud.storage.BlobId;
-import com.google.cloud.storage.Storage;
-import com.google.cloud.storage.StorageBatch;
-import com.google.cloud.storage.StorageBatchResult;
 import com.google.cloud.storage.StorageException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -61,6 +55,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 class FlatNamespaceStrategyImplTest {
 
@@ -722,75 +717,50 @@ class FlatNamespaceStrategyImplTest {
   }
 
   @Test
-  @SuppressWarnings("unchecked")
-  void deleteDirectory_recursiveHttpOutageAcrossPages_sharesRetryBudgetAcrossSlices() {
-    Storage mockStorage = mock(Storage.class);
-    StorageBatch batch = mock(StorageBatch.class);
-    StorageBatchResult<Boolean> unsetResult = mock(StorageBatchResult.class);
-    when(unsetResult.completed()).thenReturn(false);
-    when(mockStorage.batch()).thenReturn(batch);
-    when(batch.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
-        .thenReturn(unsetResult);
-    doThrow(new StorageException(503, "Unavailable")).when(batch).submit();
-    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
-        .thenThrow(new StorageException(503, "Still unavailable"));
-
+  void deleteDirectory_recursiveAcrossPagesAndNestedDirs_sharesRetryBudgetAcrossSlices()
+      throws IOException {
+    GcsClientImpl gcsClientImpl = mock(GcsClientImpl.class);
     GcsItemId rootDir = createGcsItemIdWithGen("root/", 1L);
     GcsItemInfo rootInfo = createPlaceholderInfo(rootDir);
+    GcsItemId fileA = createGcsItemIdWithGen("root/a.txt", 11L);
+    GcsItemId fileB = createGcsItemIdWithGen("root/b.txt", 12L);
+    GcsItemId fileC = createGcsItemIdWithGen("root/sub/c.txt", 13L);
+    GcsItemId nestedDir = createGcsItemIdWithGen("root/sub/", 14L);
+    when(gcsClientImpl.listObjectsPage(eq(createGcsItemId("root/")), any()))
+        .thenAnswer(
+            inv -> {
+              GcsListOptions listOptions = inv.getArgument(1);
+              if (listOptions.getPageToken().isEmpty()) {
+                return GcsListPage.<GcsItemInfo>builder()
+                    .setPrefixObject(rootInfo)
+                    .setItems(List.of(createObjectInfo(fileA), createObjectInfo(fileB)))
+                    .setNextPageToken("page-2")
+                    .build();
+              }
+              return GcsListPage.<GcsItemInfo>builder()
+                  .setItems(List.of(createObjectInfo(fileC), createPlaceholderInfo(nestedDir)))
+                  .build();
+            });
     GcsClientOptions clientOptions =
         GcsClientOptions.builder().setBatchThreads(0).setMaxRequestsPerBatch(2).build();
     GcsFileSystemOptions fsOptions =
         GcsFileSystemOptions.builder().setGcsClientOptions(clientOptions).build();
-    GcsClientImpl client =
-        new GcsClientImpl(
-            clientOptions,
-            Executors::newSingleThreadExecutor,
-            new Telemetry(Collections.emptyList()),
-            new AnalyticsCacheManager(GcsCacheOptions.builder().build())
-                .getBucketPropertiesCache()) {
-          @Override
-          protected Storage createStorage(Optional<Credentials> credentials) {
-            return mockStorage;
-          }
+    FlatNamespaceStrategyImpl strategyWithClientImpl =
+        new FlatNamespaceStrategyImpl(gcsClientImpl, fsOptions, Optional.empty());
 
-          @Override
-          protected Storage createGrpcStorage(Optional<Credentials> credentials) {
-            return mockStorage;
-          }
+    strategyWithClientImpl.deleteDirectory(rootInfo, true);
 
-          @Override
-          public GcsListPage<GcsItemInfo> listObjectsPage(
-              GcsItemId prefix, GcsListOptions listOptions) {
-            if (listOptions.getPageToken().isEmpty()) {
-              return GcsListPage.<GcsItemInfo>builder()
-                  .setPrefixObject(rootInfo)
-                  .setItems(
-                      List.of(
-                          createObjectInfo(createGcsItemIdWithGen("root/a.txt", 11L)),
-                          createObjectInfo(createGcsItemIdWithGen("root/b.txt", 12L))))
-                  .setNextPageToken("page-2")
-                  .build();
-            }
-            return GcsListPage.<GcsItemInfo>builder()
-                .setItems(
-                    List.of(
-                        createObjectInfo(createGcsItemIdWithGen("root/c.txt", 13L)),
-                        createObjectInfo(createGcsItemIdWithGen("root/d.txt", 14L))))
-                .build();
-          }
-        };
-    FlatNamespaceStrategyImpl realClientStrategy =
-        new FlatNamespaceStrategyImpl(client, fsOptions, Optional.empty());
-
-    try {
-      assertThrows(IOException.class, () -> realClientStrategy.deleteDirectory(rootInfo, true));
-    } finally {
-      client.close();
-    }
-
-    verify(mockStorage, times(2)).batch();
-    verify(batch, times(2)).submit();
-    verify(mockStorage, times(1)).delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
+    ArgumentCaptor<DeleteUtil.DeleteRetryBudget> budgetCaptor =
+        ArgumentCaptor.forClass(DeleteUtil.DeleteRetryBudget.class);
+    verify(gcsClientImpl, times(3)).deleteObjects(any(), budgetCaptor.capture());
+    verify(gcsClientImpl, never()).deleteObjects(any());
+    verify(gcsClientImpl).deleteObject(rootDir);
+    List<DeleteUtil.DeleteRetryBudget> capturedBudgets = budgetCaptor.getAllValues();
+    assertThat(capturedBudgets).hasSize(3);
+    DeleteUtil.DeleteRetryBudget firstBudget = capturedBudgets.get(0);
+    assertThat(firstBudget).isNotNull();
+    assertThat(capturedBudgets.get(1)).isSameInstanceAs(firstBudget);
+    assertThat(capturedBudgets.get(2)).isSameInstanceAs(firstBudget);
   }
 
   @Test
