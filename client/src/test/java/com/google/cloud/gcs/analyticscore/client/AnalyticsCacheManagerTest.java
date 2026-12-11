@@ -19,9 +19,12 @@ package com.google.cloud.gcs.analyticscore.client;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
+import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -32,6 +35,7 @@ class AnalyticsCacheManagerTest {
   private static final GcsItemId ITEM_ID =
       GcsItemId.builder().setBucketName(BUCKET_NAME).setObjectName("o").build();
   private static final ByteBuffer FOOTER = ByteBuffer.wrap(new byte[] {1, 2, 3});
+  private static final long PREFETCH_CACHE_MAX_SIZE_BYTES = 1024;
 
   private AnalyticsCacheManager manager;
 
@@ -263,5 +267,102 @@ class AnalyticsCacheManagerTest {
   @Test
   void getFooter_nullItemId_throwsNullPointerException() {
     assertThrows(NullPointerException.class, () -> manager.getFooter(null));
+  }
+
+  @Test
+  void getPrefetchBufferCache_prefetchDisabled_returnsEmpty() {
+    Optional<PrefetchBufferCache> bufferCache = manager.getPrefetchBufferCache();
+
+    assertThat(bufferCache).isEmpty();
+  }
+
+  @Test
+  void getSchemaAccessHistory_prefetchDisabled_returnsEmpty() {
+    Optional<SchemaAccessHistory> accessHistory = manager.getSchemaAccessHistory();
+
+    assertThat(accessHistory).isEmpty();
+  }
+
+  @Test
+  void getPrefetchBufferCache_prefetchEnabled_returnsCacheWithConfiguredSize() {
+    AnalyticsCacheManager prefetchManager = newPrefetchEnabledManager();
+
+    long maxSizeBytes = prefetchManager.getPrefetchBufferCache().get().getMaxSizeBytes();
+
+    assertThat(maxSizeBytes).isEqualTo(PREFETCH_CACHE_MAX_SIZE_BYTES);
+  }
+
+  @Test
+  void getSchemaAccessHistory_prefetchEnabled_returnsHistory() {
+    AnalyticsCacheManager prefetchManager = newPrefetchEnabledManager();
+
+    Optional<SchemaAccessHistory> accessHistory = prefetchManager.getSchemaAccessHistory();
+
+    assertThat(accessHistory).isPresent();
+  }
+
+  @Test
+  void getFooter_prefetchEnabledAndFooterCacheDisabled_cachesFooter() throws IOException {
+    AnalyticsCacheManager prefetchManager = newPrefetchEnabledManager();
+    ByteBuffer unusedFooter = prefetchManager.getFooter(ITEM_ID, itemId -> FOOTER.duplicate());
+
+    Optional<ByteBuffer> cachedFooter = prefetchManager.getFooter(ITEM_ID);
+
+    assertThat(cachedFooter).hasValue(FOOTER);
+  }
+
+  @Test
+  void constructor_prefetchEnabledWithZeroFooterCacheSize_throwsIllegalArgumentException() {
+    GcsCacheOptions cacheOptions =
+        GcsCacheOptions.builder()
+            .setFooterCacheEnabled(false)
+            .setFooterCacheMaxSizeBytes(0)
+            .build();
+    GcsPrefetchOptions prefetchOptions = GcsPrefetchOptions.builder().setEnabled(true).build();
+    Telemetry telemetry = new Telemetry(ImmutableList.of());
+
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new AnalyticsCacheManager(cacheOptions, prefetchOptions, telemetry));
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerCacheMaxSizeBytes must be positive when prefetch is enabled");
+  }
+
+  @Test
+  void invalidateAll_prefetchEnabled_clearsSchemaAccessHistory() {
+    AnalyticsCacheManager prefetchManager = newPrefetchEnabledManager();
+    SchemaAccessHistory accessHistory = prefetchManager.getSchemaAccessHistory().get();
+    accessHistory.recordDataAccess(/* schemaFingerprint= */ 1L, "column");
+
+    prefetchManager.invalidateAll();
+
+    assertThat(accessHistory.getDataColumns(/* schemaFingerprint= */ 1L)).isEmpty();
+  }
+
+  @Test
+  void invalidateAll_prefetchEnabled_clearsPrefetchedRanges() {
+    AnalyticsCacheManager prefetchManager = newPrefetchEnabledManager();
+    PrefetchBufferCache bufferCache = prefetchManager.getPrefetchBufferCache().get();
+    PrefetchBufferCache.RegisteredStream stream = bufferCache.registerStream(ITEM_ID);
+    boolean unusedRegistered =
+        stream.registerRange(
+            /* startOffset= */ 0, /* length= */ 4, new CompletableFuture<>(), () -> {});
+
+    prefetchManager.invalidateAll();
+
+    assertThat(stream.isCovered(/* offset= */ 0, /* length= */ 4)).isFalse();
+  }
+
+  private static AnalyticsCacheManager newPrefetchEnabledManager() {
+    return new AnalyticsCacheManager(
+        GcsCacheOptions.builder().setFooterCacheEnabled(false).build(),
+        GcsPrefetchOptions.builder()
+            .setEnabled(true)
+            .setBufferCacheMaxSizeBytes(PREFETCH_CACHE_MAX_SIZE_BYTES)
+            .build(),
+        new Telemetry(ImmutableList.of()));
   }
 }

@@ -1146,6 +1146,49 @@ class GcsFileSystemImplTest {
   }
 
   @Test
+  void constructor_prefetchEnabled_createsPrefetchBufferCache() {
+    try (GcsFileSystemImpl fileSystemImpl =
+        new GcsFileSystemImpl(mock(GcsClient.class), prefetchEnabledOptions())) {
+
+      Optional<PrefetchBufferCache> bufferCache =
+          fileSystemImpl.getCacheManager().getPrefetchBufferCache();
+
+      assertThat(bufferCache).isPresent();
+    }
+  }
+
+  @Test
+  void constructor_prefetchDisabled_createsNoPrefetchBufferCache() {
+    try (GcsFileSystemImpl fileSystemImpl =
+        new GcsFileSystemImpl(mock(GcsClient.class), TEST_GCS_FILESYSTEM_OPTIONS)) {
+
+      Optional<PrefetchBufferCache> bufferCache =
+          fileSystemImpl.getCacheManager().getPrefetchBufferCache();
+
+      assertThat(bufferCache).isEmpty();
+    }
+  }
+
+  @Test
+  void close_prefetchEnabled_clearsSchemaAccessHistory() {
+    GcsFileSystemImpl fileSystemImpl =
+        new GcsFileSystemImpl(mock(GcsClient.class), prefetchEnabledOptions());
+    SchemaAccessHistory accessHistory =
+        fileSystemImpl.getCacheManager().getSchemaAccessHistory().get();
+    accessHistory.recordDataAccess(/* schemaFingerprint= */ 1L, "column");
+
+    fileSystemImpl.close();
+
+    assertThat(accessHistory.getDataColumns(/* schemaFingerprint= */ 1L)).isEmpty();
+  }
+
+  private static GcsFileSystemOptions prefetchEnabledOptions() {
+    return testOptionsBuilder()
+        .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build())
+        .build();
+  }
+
+  @Test
   void close_whenTerminationSucceeds_shutsDownGracefully() throws InterruptedException {
     ExecutorService mockReadExecutorService = mock(ExecutorService.class);
     ExecutorService mockStatusExecutorService = mock(ExecutorService.class);

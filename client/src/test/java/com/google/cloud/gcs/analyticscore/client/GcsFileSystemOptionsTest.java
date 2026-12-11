@@ -103,6 +103,129 @@ class GcsFileSystemOptionsTest {
     assertThat(cacheOptions.getFooterCacheMaxSizeBytes()).isEqualTo(100 * MB);
     assertThat(cacheOptions.isSmallObjectCacheEnabled()).isFalse();
     assertThat(cacheOptions.getSmallObjectCacheMaxSizeBytes()).isEqualTo(200 * MB);
+    assertThat(options.getGcsPrefetchOptions()).isEqualTo(GcsPrefetchOptions.builder().build());
+  }
+
+  @Test
+  void createFromOptions_prefetchProperties_createsCorrectOptions() {
+    ImmutableMap<String, String> properties =
+        ImmutableMap.of(
+            "fs.gs.analytics-core.prefetch.enabled",
+            "true",
+            "fs.gs.analytics-core.prefetch.buffer.cache.max-size-bytes",
+            String.valueOf(64 * MB),
+            "fs.gs.analytics-core.prefetch.buffer.cache.ttl-seconds",
+            "30");
+
+    GcsFileSystemOptions options = GcsFileSystemOptions.createFromOptions(properties, "fs.gs.");
+
+    assertThat(options.getGcsPrefetchOptions())
+        .isEqualTo(
+            GcsPrefetchOptions.builder()
+                .setEnabled(true)
+                .setBufferCacheMaxSizeBytes(64 * MB)
+                .setBufferCacheTtlSeconds(30)
+                .build());
+  }
+
+  @Test
+  void build_prefetchEnabledWithZeroFooterCacheSize_throwsIllegalArgumentException() {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder()
+            .setGcsCacheOptions(
+                GcsCacheOptions.builder()
+                    .setFooterCacheEnabled(false)
+                    .setFooterCacheMaxSizeBytes(0)
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build());
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerCacheMaxSizeBytes must be positive when prefetch is enabled");
+  }
+
+  @Test
+  void build_prefetchEnabledWithFooterPrefetchDisabled_throwsIllegalArgumentException() {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder()
+            .setGcsClientOptions(
+                GcsClientOptions.builder()
+                    .setGcsReadOptions(
+                        GcsReadOptions.builder().setFooterPrefetchEnabled(false).build())
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build());
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerPrefetchEnabled must be true when prefetch is enabled");
+  }
+
+  @Test
+  void build_prefetchEnabledWithNonPositiveSmallFileFooterPrefetchSize_throwsIllegalArgument() {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder()
+            .setGcsClientOptions(
+                GcsClientOptions.builder()
+                    .setGcsReadOptions(
+                        GcsReadOptions.builder().setFooterPrefetchSizeSmallFile(0).build())
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build());
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerPrefetchSizeSmallFile must be positive when prefetch is enabled");
+  }
+
+  @Test
+  void build_prefetchEnabledWithNonPositiveLargeFileFooterPrefetchSize_throwsIllegalArgument() {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder()
+            .setGcsClientOptions(
+                GcsClientOptions.builder()
+                    .setGcsReadOptions(
+                        GcsReadOptions.builder().setFooterPrefetchSizeLargeFile(0).build())
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build());
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerPrefetchSizeLargeFile must be positive when prefetch is enabled");
+  }
+
+  @Test
+  void build_prefetchDisabledWithFooterPrefetchDisabledAndZeroSizes_succeeds() {
+    GcsFileSystemOptions options =
+        GcsFileSystemOptions.builder()
+            .setGcsCacheOptions(
+                GcsCacheOptions.builder()
+                    .setFooterCacheEnabled(false)
+                    .setFooterCacheMaxSizeBytes(0)
+                    .build())
+            .setGcsClientOptions(
+                GcsClientOptions.builder()
+                    .setGcsReadOptions(
+                        GcsReadOptions.builder()
+                            .setFooterPrefetchEnabled(false)
+                            .setFooterPrefetchSizeSmallFile(0)
+                            .setFooterPrefetchSizeLargeFile(0)
+                            .build())
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(false).build())
+            .build();
+
+    assertThat(options.getGcsPrefetchOptions().isEnabled()).isFalse();
   }
 
   @Test
