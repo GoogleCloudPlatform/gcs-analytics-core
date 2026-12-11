@@ -15,6 +15,8 @@
  */
 package com.google.cloud.gcs.analyticscore.client;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
 import com.google.auto.value.AutoValue;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsAuthOptions;
 import com.google.cloud.gcs.analyticscore.common.ConfigurationUtil;
@@ -33,6 +35,11 @@ public abstract class GcsFileSystemOptions {
       "analytics-core.metadata.lookup.parallel.enable";
   private static final String CREATE_ITEMS_CONFLICT_CHECK_ENABLE_KEY =
       "analytics-core.create.items.conflict.check.enable";
+  private static final String AUTO_REPAIR_IMPLICIT_DIRECTORIES_ENABLE_KEY =
+      "analytics-core.implicit.dir.repair.enable";
+  private static final String BUCKET_DELETE_ENABLE_KEY = "analytics-core.bucket.delete.enable";
+  private static final String HNS_RECURSIVE_DELETE_ENABLE_KEY =
+      "analytics-core.hierarchical.namespace.recursive-delete.enable";
 
   /**
    * Cloud Storage client to use.
@@ -61,6 +68,9 @@ public abstract class GcsFileSystemOptions {
   /** Returns the configuration options for the GCS caching layer. */
   public abstract GcsCacheOptions getGcsCacheOptions();
 
+  /** Returns the predictive prefetching options. */
+  public abstract GcsPrefetchOptions getGcsPrefetchOptions();
+
   public abstract TelemetryOptions getAnalyticsCoreTelemetryOptions();
 
   public abstract boolean isHnsApiEnabled();
@@ -77,6 +87,29 @@ public abstract class GcsFileSystemOptions {
    */
   public abstract boolean isCreateItemsConflictCheckEnabled();
 
+  /**
+   * Returns whether deleting an item on a flat-namespace bucket performs a best-effort repair of an
+   * implicit parent directory by creating a 0-byte placeholder marker (default {@code true}). Only
+   * the immediate parent directory is repaired. Ignored on HNS buckets.
+   *
+   * <p>This option and its key, {@code analytics-core.implicit.dir.repair.enable}, are named after
+   * {@code isAutoRepairImplicitDirectoriesEnabled} and {@code fs.gs.implicit.dir.repair.enable} in
+   * hadoop-connectors.
+   */
+  public abstract boolean isAutoRepairImplicitDirectoriesEnabled();
+
+  /**
+   * Returns whether {@link GcsFileSystem#delete} deletes the bucket resource itself after checking
+   * or clearing its contents (default {@code false}).
+   */
+  public abstract boolean isBucketDeleteEnabled();
+
+  /**
+   * Returns whether recursive directory deletes on HNS buckets use the Storage Control {@code
+   * DeleteFolderRecursive} operation (default {@code true}) rather than client-side deletion.
+   */
+  public abstract boolean isHnsRecursiveDeleteEnabled();
+
   public abstract Builder toBuilder();
 
   @SuppressWarnings("deprecation")
@@ -87,9 +120,13 @@ public abstract class GcsFileSystemOptions {
         .setHnsApiEnabled(true)
         .setMetadataLookupParallelEnabled(true)
         .setCreateItemsConflictCheckEnabled(true)
+        .setAutoRepairImplicitDirectoriesEnabled(true)
+        .setBucketDeleteEnabled(false)
+        .setHnsRecursiveDeleteEnabled(true)
         .setGcsAuthOptions(GcsAuthOptions.builder().build())
         .setGcsClientOptions(GcsClientOptions.builder().build())
         .setGcsCacheOptions(GcsCacheOptions.builder().build())
+        .setGcsPrefetchOptions(GcsPrefetchOptions.builder().build())
         .setAnalyticsCoreTelemetryOptions(TelemetryOptions.builder().build());
   }
 
@@ -128,6 +165,17 @@ public abstract class GcsFileSystemOptions {
       optionsBuilder.setCreateItemsConflictCheckEnabled(
           Boolean.parseBoolean(createItemsConflictCheckEnabled.get()));
     }
+    ConfigurationUtil.getTrimmedValue(
+            analyticsCoreOptions, prefix + AUTO_REPAIR_IMPLICIT_DIRECTORIES_ENABLE_KEY)
+        .map(Boolean::parseBoolean)
+        .ifPresent(optionsBuilder::setAutoRepairImplicitDirectoriesEnabled);
+    ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + BUCKET_DELETE_ENABLE_KEY)
+        .map(Boolean::parseBoolean)
+        .ifPresent(optionsBuilder::setBucketDeleteEnabled);
+    ConfigurationUtil.getTrimmedValue(
+            analyticsCoreOptions, prefix + HNS_RECURSIVE_DELETE_ENABLE_KEY)
+        .map(Boolean::parseBoolean)
+        .ifPresent(optionsBuilder::setHnsRecursiveDeleteEnabled);
 
     optionsBuilder.setGcsAuthOptions(
         GcsAuthOptions.createFromOptions(analyticsCoreOptions, prefix));
@@ -135,11 +183,13 @@ public abstract class GcsFileSystemOptions {
         GcsClientOptions.createFromOptions(analyticsCoreOptions, prefix));
     optionsBuilder.setGcsCacheOptions(
         GcsCacheOptions.createFromOptions(analyticsCoreOptions, prefix));
+    optionsBuilder.setGcsPrefetchOptions(
+        GcsPrefetchOptions.createFromOptions(analyticsCoreOptions, prefix));
     // Analytics Core telemetry options are prefixed with "analytics-core."
     optionsBuilder.setAnalyticsCoreTelemetryOptions(
         TelemetryOptions.createFromOptions(analyticsCoreOptions, prefix + "analytics-core."));
 
-    return optionsBuilder.build();
+    return optionsBuilder.build(prefix);
   }
 
   /** Builder for {@link GcsFileSystemOptions}. */
@@ -160,6 +210,13 @@ public abstract class GcsFileSystemOptions {
     public abstract Builder setCreateItemsConflictCheckEnabled(
         boolean isCreateItemsConflictCheckEnabled);
 
+    public abstract Builder setAutoRepairImplicitDirectoriesEnabled(
+        boolean isAutoRepairImplicitDirectoriesEnabled);
+
+    public abstract Builder setBucketDeleteEnabled(boolean isBucketDeleteEnabled);
+
+    public abstract Builder setHnsRecursiveDeleteEnabled(boolean isHnsRecursiveDeleteEnabled);
+
     public abstract Builder setMetadataLookupParallelEnabled(
         boolean isMetadataLookupParallelEnabled);
 
@@ -170,8 +227,50 @@ public abstract class GcsFileSystemOptions {
     /** Sets the configuration options for the GCS caching layer. */
     public abstract Builder setGcsCacheOptions(GcsCacheOptions gcsCacheOptions);
 
+    /** Sets the predictive prefetching options. */
+    public abstract Builder setGcsPrefetchOptions(GcsPrefetchOptions gcsPrefetchOptions);
+
     public abstract Builder setAnalyticsCoreTelemetryOptions(TelemetryOptions telemetryOptions);
 
-    public abstract GcsFileSystemOptions build();
+    abstract GcsFileSystemOptions autoBuild();
+
+    /**
+     * Builds and validates the file system options.
+     *
+     * @throws IllegalArgumentException If the read thread count is not positive or prefetch options
+     *     are invalid.
+     */
+    public GcsFileSystemOptions build() {
+      return build("");
+    }
+
+    /**
+     * Builds and validates the file system options, reporting violations against the prefixed
+     * configuration key that caused them.
+     */
+    private GcsFileSystemOptions build(String prefix) {
+      GcsFileSystemOptions options = autoBuild();
+      checkArgument(
+          options.getReadThreadCount() > 0,
+          "%s=%s must be positive",
+          prefix + READ_THREAD_COUNT_KEY,
+          options.getReadThreadCount());
+      if (options.getGcsPrefetchOptions().isEnabled()) {
+        GcsReadOptions readOptions = options.getGcsClientOptions().getGcsReadOptions();
+        checkArgument(
+            options.getGcsCacheOptions().getFooterCacheMaxSizeBytes() > 0,
+            "footerCacheMaxSizeBytes must be positive when prefetch is enabled");
+        checkArgument(
+            readOptions.isFooterPrefetchEnabled(),
+            "footerPrefetchEnabled must be true when prefetch is enabled");
+        checkArgument(
+            readOptions.getFooterPrefetchSizeSmallFile() > 0,
+            "footerPrefetchSizeSmallFile must be positive when prefetch is enabled");
+        checkArgument(
+            readOptions.getFooterPrefetchSizeLargeFile() > 0,
+            "footerPrefetchSizeLargeFile must be positive when prefetch is enabled");
+      }
+      return options;
+    }
   }
 }

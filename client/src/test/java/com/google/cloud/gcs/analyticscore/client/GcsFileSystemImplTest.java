@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
@@ -69,11 +70,13 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
 import java.net.Authenticator;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.time.Duration;
 import java.util.Collections;
@@ -139,6 +142,7 @@ class GcsFileSystemImplTest {
     lenient()
         .when(mockClient.getBucketProperties(anyString()))
         .thenReturn(BucketProperties.create(false, false));
+    lenient().doCallRealMethod().when(mockClient).deleteObjects(any());
     gcsFileSystem = new GcsFileSystemImpl(mockClient, TEST_GCS_FILESYSTEM_OPTIONS);
   }
 
@@ -1158,6 +1162,49 @@ class GcsFileSystemImplTest {
   }
 
   @Test
+  void constructor_prefetchEnabled_createsPrefetchBufferCache() {
+    try (GcsFileSystemImpl fileSystemImpl =
+        new GcsFileSystemImpl(mock(GcsClient.class), prefetchEnabledOptions())) {
+
+      Optional<PrefetchBufferCache> bufferCache =
+          fileSystemImpl.getCacheManager().getPrefetchBufferCache();
+
+      assertThat(bufferCache).isPresent();
+    }
+  }
+
+  @Test
+  void constructor_prefetchDisabled_createsNoPrefetchBufferCache() {
+    try (GcsFileSystemImpl fileSystemImpl =
+        new GcsFileSystemImpl(mock(GcsClient.class), TEST_GCS_FILESYSTEM_OPTIONS)) {
+
+      Optional<PrefetchBufferCache> bufferCache =
+          fileSystemImpl.getCacheManager().getPrefetchBufferCache();
+
+      assertThat(bufferCache).isEmpty();
+    }
+  }
+
+  @Test
+  void close_prefetchEnabled_clearsSchemaAccessHistory() {
+    GcsFileSystemImpl fileSystemImpl =
+        new GcsFileSystemImpl(mock(GcsClient.class), prefetchEnabledOptions());
+    SchemaAccessHistory accessHistory =
+        fileSystemImpl.getCacheManager().getSchemaAccessHistory().get();
+    accessHistory.recordDataAccess(/* schemaFingerprint= */ 1L, "column");
+
+    fileSystemImpl.close();
+
+    assertThat(accessHistory.getDataColumns(/* schemaFingerprint= */ 1L)).isEmpty();
+  }
+
+  private static GcsFileSystemOptions prefetchEnabledOptions() {
+    return testOptionsBuilder()
+        .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build())
+        .build();
+  }
+
+  @Test
   void close_whenTerminationSucceeds_shutsDownGracefully() throws InterruptedException {
     ExecutorService mockReadExecutorService = mock(ExecutorService.class);
     ExecutorService mockStatusExecutorService = mock(ExecutorService.class);
@@ -1742,6 +1789,32 @@ class GcsFileSystemImplTest {
     assertThat(thrown).isSameInstanceAs(sharedFailure);
     assertThat(thrown.getSuppressed()).isEmpty();
     verify(failingListener).close();
+  }
+
+  @Test
+  void close_whenCacheManagerInvalidateAllThrows_stillClosesClientAndTelemetry() {
+    AnalyticsCacheManager failingCacheManager = mock(AnalyticsCacheManager.class);
+    IllegalStateException cacheFailure = new IllegalStateException("cache invalidation failed");
+    doThrow(cacheFailure).when(failingCacheManager).invalidateAll();
+    GcsClient failingCloseClient = mock(GcsClient.class);
+    IllegalStateException clientFailure = new IllegalStateException("client close failed");
+    doThrow(clientFailure).when(failingCloseClient).close();
+    Telemetry failingTelemetry = mock(Telemetry.class);
+    IllegalStateException telemetryFailure = new IllegalStateException("telemetry close failed");
+    doThrow(telemetryFailure).when(failingTelemetry).close();
+
+    GcsFileSystemImpl fileSystem =
+        new GcsFileSystemImpl(
+            failingCloseClient, TEST_GCS_FILESYSTEM_OPTIONS, failingTelemetry, failingCacheManager);
+
+    IllegalStateException thrown = assertThrows(IllegalStateException.class, fileSystem::close);
+
+    assertThat(thrown).isSameInstanceAs(cacheFailure);
+    assertThat(thrown.getSuppressed()).asList().containsExactly(clientFailure, telemetryFailure);
+    InOrder order = inOrder(failingCacheManager, failingCloseClient, failingTelemetry);
+    order.verify(failingCacheManager).invalidateAll();
+    order.verify(failingCloseClient).close();
+    order.verify(failingTelemetry).close();
   }
 
   @Test
@@ -3747,6 +3820,483 @@ class GcsFileSystemImplTest {
         assertThrows(UncheckedIOException.class, () -> new GcsFileSystemImpl(options));
 
     assertThat(exception).hasCauseThat().isInstanceOf(IOException.class);
+  }
+
+  @Test
+  void delete_invalidInputsAndUris_throwExpectedExceptions() {
+    GcsItemId emptyBucket = GcsItemId.builder().setBucketName("").setObjectName("dir/file").build();
+
+    assertThrows(NullPointerException.class, () -> gcsFileSystem.delete((GcsItemId) null, false));
+    assertThat(
+            assertThrows(
+                IllegalArgumentException.class, () -> gcsFileSystem.delete(GcsItemId.ROOT, true)))
+        .hasMessageThat()
+        .contains("Cannot delete root path");
+    assertThrows(
+        IllegalArgumentException.class, () -> gcsFileSystem.delete(URI.create("gs:/"), false));
+    assertThrows(IllegalArgumentException.class, () -> gcsFileSystem.delete(emptyBucket, false));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> gcsFileSystem.delete(URI.create("gs://test-bucket/a?b"), false));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> gcsFileSystem.delete(URI.create("gs://test-bucket/a#b"), false));
+    verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  void delete_singleObjectAndMissingPath_stripsInputGenerationAndUsesLiveGeneration()
+      throws IOException {
+    GcsItemId missingWithGen = deleteItemIdWithGen(TEST_BUCKET, "missing.txt", 111L);
+    GcsItemId missingStripped = deleteItemId(TEST_BUCKET, "missing.txt");
+    when(mockClient.getGcsItemInfo(missingStripped))
+        .thenThrow(GcsExceptionUtil.createFileNotFoundException(missingStripped));
+    when(mockClient.listFirstObjectWithPrefix(missingStripped.toDirectoryId()))
+        .thenReturn(Optional.empty());
+
+    GcsItemId fileWithGen = deleteItemIdWithGen(TEST_BUCKET, "file.txt", 111L);
+    GcsItemId fileStripped = deleteItemId(TEST_BUCKET, "file.txt");
+    GcsItemId fileResolved = deleteItemIdWithGen(TEST_BUCKET, "file.txt", 222L);
+    when(mockClient.getGcsItemInfo(fileStripped)).thenReturn(deleteObjectInfo(fileResolved));
+
+    try (GcsFileSystemImpl fs = new GcsFileSystemImpl(mockClient, syncDeleteOptions().build())) {
+      FileNotFoundException e =
+          assertThrows(FileNotFoundException.class, () -> fs.delete(missingWithGen, false));
+      assertThat(e).hasMessageThat().doesNotContain("#111");
+      assertThat(e).hasMessageThat().contains("gs://" + TEST_BUCKET + "/missing.txt");
+
+      fs.delete(fileWithGen, false);
+    }
+    verify(mockClient).deleteObject(fileResolved);
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  @Test
+  void delete_specialCharsAndEncodedUri_deletesObjects() throws IOException {
+    GcsItemId rawLookup = deleteItemId(TEST_BUCKET, "my dir/file %100#?[v1].txt");
+    GcsItemId rawResolved = deleteItemIdWithGen(TEST_BUCKET, "my dir/file %100#?[v1].txt", 31L);
+    GcsItemId decodedLookup = deleteItemId(TEST_BUCKET, "my dir/a%b?c#d.txt");
+    GcsItemId decodedResolved = deleteItemIdWithGen(TEST_BUCKET, "my dir/a%b?c#d.txt", 44L);
+    GcsItemId parentDir = deleteItemId(TEST_BUCKET, "my dir/");
+    when(mockClient.getGcsItemInfo(rawLookup)).thenReturn(deleteObjectInfo(rawResolved));
+    when(mockClient.getGcsItemInfo(decodedLookup)).thenReturn(deleteObjectInfo(decodedResolved));
+    when(mockClient.getGcsItemInfo(parentDir)).thenReturn(deletePlaceholderInfo(parentDir));
+
+    try (GcsFileSystemImpl fs = new GcsFileSystemImpl(mockClient, syncDeleteOptions().build())) {
+      fs.delete(rawLookup, false);
+      fs.delete(URI.create("gs://" + TEST_BUCKET + "/my%20dir/a%25b%3Fc%23d.txt"), false);
+    }
+    verify(mockClient).deleteObject(rawResolved);
+    verify(mockClient).deleteObject(decodedResolved);
+  }
+
+  @Test
+  void delete_flatDirectory_rejectsNonEmptyAndRepairsImplicitParentWhenEmpty() throws IOException {
+    GcsItemId childDir = deleteItemId(TEST_BUCKET, "parent/child/");
+    GcsItemId childResolved = deleteItemIdWithGen(TEST_BUCKET, "parent/child/", 11L);
+    GcsItemId parentDir = deleteItemId(TEST_BUCKET, "parent/");
+    GcsItemInfo childInfo = deletePlaceholderInfo(childResolved);
+    when(mockClient.listFirstObjectWithPrefix(childDir)).thenReturn(Optional.of(childInfo));
+    when(mockClient.listObjectsPage(childDir, GcsListOptions.EMPTINESS_CHECK_FLAT))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(
+                    List.of(
+                        deleteObjectInfo(deleteItemIdWithGen(TEST_BUCKET, "parent/child/a", 6L))))
+                .build(),
+            GcsListPage.<GcsItemInfo>builder().setPrefixObject(childInfo).build());
+    when(mockClient.getGcsItemInfo(parentDir))
+        .thenThrow(GcsExceptionUtil.createFileNotFoundException(parentDir));
+
+    try (GcsFileSystemImpl fs = new GcsFileSystemImpl(mockClient, syncDeleteOptions().build())) {
+      assertThrows(DirectoryNotEmptyException.class, () -> fs.delete(childDir, false));
+      verify(mockClient, never()).createEmptyObject(any());
+
+      fs.delete(childDir, false);
+    }
+
+    InOrder order = inOrder(mockClient);
+    order.verify(mockClient).deleteObject(childResolved);
+    order.verify(mockClient).createEmptyObject(parentDir);
+  }
+
+  @Test
+  void delete_sameNameFileAndDir_trailingSlashDisambiguatesOnFlat() throws IOException {
+    GcsItemId flatFile = deleteItemId(TEST_BUCKET, "foo");
+    GcsItemId flatFileResolved = deleteItemIdWithGen(TEST_BUCKET, "foo", 61L);
+    GcsItemId flatDirResolved = stubEmptyFlatDir(TEST_BUCKET, "foo/", 62L);
+    when(mockClient.getGcsItemInfo(flatFile)).thenReturn(deleteObjectInfo(flatFileResolved));
+
+    try (GcsFileSystemImpl fs = new GcsFileSystemImpl(mockClient, syncDeleteOptions().build())) {
+      fs.delete(flatFile, true);
+      fs.delete(deleteItemId(TEST_BUCKET, "foo/"), false);
+    }
+
+    verify(mockClient).deleteObject(flatFileResolved);
+    verify(mockClient).deleteObject(flatDirResolved);
+  }
+
+  @Test
+  void delete_hns_resolvesNoTrailingSlashAndSkipsParentRepair() throws IOException {
+    String hnsBucket = stubHnsBucket();
+    GcsItemId hnsFile = deleteItemId(hnsBucket, "a/foo");
+    GcsItemId hnsFileResolved = deleteItemIdWithGen(hnsBucket, "a/foo", 71L);
+    GcsItemId hnsNoSlash = deleteItemId(hnsBucket, " space dir ");
+    GcsItemId hnsSpaceDir = stubEmptyHnsFolder(hnsBucket, " space dir /");
+    GcsItemId hnsRecFolder = deleteItemId(hnsBucket, "parent/child/");
+    when(mockClient.getGcsItemInfo(hnsFile)).thenReturn(deleteObjectInfo(hnsFileResolved));
+    when(mockClient.getGcsItemInfo(hnsNoSlash))
+        .thenThrow(GcsExceptionUtil.createFileNotFoundException(hnsNoSlash));
+    when(mockClient.getFolderInfo(hnsNoSlash))
+        .thenReturn(GcsItemInfo.createFolder(hnsSpaceDir, 0L, 0L, 1L));
+    when(mockClient.getFolderInfo(hnsRecFolder))
+        .thenReturn(GcsItemInfo.createFolder(hnsRecFolder, 0L, 0L, 1L));
+
+    try (GcsFileSystemImpl fs = new GcsFileSystemImpl(mockClient, syncDeleteOptions().build())) {
+      fs.delete(hnsFile, true);
+      fs.delete(hnsNoSlash, false);
+      fs.delete(hnsRecFolder, true);
+    }
+
+    verify(mockClient).deleteObject(hnsFileResolved);
+    verify(mockClient).deleteFolder(hnsSpaceDir);
+    verify(mockClient).deleteFolderRecursive(hnsRecFolder);
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  @Test
+  void delete_bucketDeleteDisabled_clearsContentsWithoutDeletingBucket() throws IOException {
+    GcsItemId flatBucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    when(mockClient.getBucketInfo(flatBucketId)).thenReturn(GcsItemInfo.createBucket(flatBucketId));
+    when(mockClient.listObjectsPage(flatBucketId, GcsListOptions.EMPTINESS_CHECK_FLAT))
+        .thenReturn(GcsListPage.<GcsItemInfo>builder().build());
+
+    String hnsBucket = stubHnsBucket();
+    GcsItemId hnsBucketId = GcsItemId.builder().setBucketName(hnsBucket).build();
+    GcsItemId fileId = deleteItemIdWithGen(hnsBucket, "a/file.txt", 3L);
+    GcsItemId folderA = deleteItemId(hnsBucket, "a/");
+    when(mockClient.getBucketInfo(hnsBucketId)).thenReturn(GcsItemInfo.createBucket(hnsBucketId));
+    when(mockClient.listObjectsPage(hnsBucketId, DeleteUtil.DELETE_LIST_OPTIONS))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder().setItems(List.of(deleteObjectInfo(fileId))).build());
+    when(mockClient.listFolders(hnsBucketId))
+        .thenReturn(List.of(GcsItemInfo.createFolder(folderA, 0L, 0L, 1L)));
+
+    try (GcsFileSystemImpl fs = new GcsFileSystemImpl(mockClient, syncDeleteOptions().build())) {
+      fs.delete(flatBucketId, false);
+      fs.delete(hnsBucketId, true);
+    }
+
+    verify(mockClient).deleteObject(fileId);
+    verify(mockClient).deleteFolder(folderA);
+    verify(mockClient, never()).deleteBucket(any());
+  }
+
+  @Test
+  void delete_bucketDeleteEnabled_deletesEmptyFlatAndRecursiveHnsBuckets() throws IOException {
+    GcsItemId flatBucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    when(mockClient.getBucketInfo(flatBucketId)).thenReturn(GcsItemInfo.createBucket(flatBucketId));
+    when(mockClient.listObjectsPage(flatBucketId, GcsListOptions.EMPTINESS_CHECK_FLAT))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder().build(),
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(List.of(deleteObjectInfo(deleteItemIdWithGen(TEST_BUCKET, "f.txt", 1L))))
+                .build());
+
+    String hnsBucket = stubHnsBucket();
+    GcsItemId hnsBucketId = GcsItemId.builder().setBucketName(hnsBucket).build();
+    GcsItemId fileId = deleteItemIdWithGen(hnsBucket, "a/file.txt", 3L);
+    GcsItemId folderA = deleteItemId(hnsBucket, "a/");
+    when(mockClient.getBucketInfo(hnsBucketId)).thenReturn(GcsItemInfo.createBucket(hnsBucketId));
+    when(mockClient.listObjectsPage(hnsBucketId, DeleteUtil.DELETE_LIST_OPTIONS))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder().setItems(List.of(deleteObjectInfo(fileId))).build());
+    when(mockClient.listFolders(hnsBucketId))
+        .thenReturn(List.of(GcsItemInfo.createFolder(folderA, 0L, 0L, 1L)));
+
+    try (GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(
+            mockClient, syncDeleteOptions().setBucketDeleteEnabled(true).build())) {
+      fs.delete(flatBucketId, false);
+      assertThrows(DirectoryNotEmptyException.class, () -> fs.delete(flatBucketId, false));
+      fs.delete(hnsBucketId, true);
+    }
+
+    verify(mockClient, never()).deleteFolderRecursive(any());
+    verify(mockClient).deleteBucket(flatBucketId);
+    InOrder order = inOrder(mockClient);
+    order.verify(mockClient).deleteObject(fileId);
+    order.verify(mockClient).deleteFolder(folderA);
+    order.verify(mockClient).deleteBucket(hnsBucketId);
+  }
+
+  @Test
+  void delete_flatParentRepair_respectsImplicitExplicitDisabledAndParallelModes()
+      throws IOException {
+    GcsItemId fileLookup = deleteItemId(TEST_BUCKET, "a/b/file.txt");
+    GcsItemId fileResolved = deleteItemIdWithGen(TEST_BUCKET, "a/b/file.txt", 7L);
+    GcsItemId parentDir = deleteItemId(TEST_BUCKET, "a/b/");
+    when(mockClient.getGcsItemInfo(fileLookup)).thenReturn(deleteObjectInfo(fileResolved));
+    when(mockClient.getGcsItemInfo(parentDir))
+        .thenThrow(GcsExceptionUtil.createFileNotFoundException(parentDir))
+        .thenReturn(deletePlaceholderInfo(parentDir))
+        .thenThrow(GcsExceptionUtil.createFileNotFoundException(parentDir));
+
+    try (GcsFileSystemImpl syncFs = new GcsFileSystemImpl(mockClient, syncDeleteOptions().build());
+        GcsFileSystemImpl noRepairFs =
+            new GcsFileSystemImpl(
+                mockClient,
+                syncDeleteOptions().setAutoRepairImplicitDirectoriesEnabled(false).build());
+        GcsFileSystemImpl parallelFs =
+            new GcsFileSystemImpl(
+                mockClient,
+                testOptionsBuilder()
+                    .setMetadataLookupParallelEnabled(true)
+                    .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(2).build())
+                    .build())) {
+      syncFs.delete(fileLookup, false);
+      syncFs.delete(fileLookup, false);
+      noRepairFs.delete(fileLookup, false);
+      parallelFs.delete(fileLookup, false);
+    }
+
+    verify(mockClient, times(2)).createEmptyObject(parentDir);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"a/../b", "a/./b", "./b", "../b", "/a/b", "a//b"})
+  void delete_flatParentRepair_skipsMalformedAndDotSegmentParents(String objectName)
+      throws IOException {
+    GcsItemId lookup = deleteItemId(TEST_BUCKET, objectName);
+    GcsItemId resolved = deleteItemIdWithGen(TEST_BUCKET, objectName, 55L);
+    when(mockClient.getGcsItemInfo(lookup)).thenReturn(deleteObjectInfo(resolved));
+
+    try (GcsFileSystemImpl fs = new GcsFileSystemImpl(mockClient, syncDeleteOptions().build())) {
+      fs.delete(lookup, false);
+    }
+
+    verify(mockClient).deleteObject(resolved);
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  @Test
+  void delete_flatParentRepair_executorShutDown_completesDeleteAndSkipsRepair() throws IOException {
+    GcsFileSystemImpl closedFs =
+        new GcsFileSystemImpl(
+            mockClient,
+            testOptionsBuilder()
+                .setMetadataLookupParallelEnabled(true)
+                .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(0).build())
+                .build());
+    closedFs.close();
+    GcsItemId dirResolved = stubEmptyFlatDir(TEST_BUCKET, "parent/child/", 91L);
+
+    closedFs.delete(deleteItemId(TEST_BUCKET, "parent/child/"), false);
+
+    verify(mockClient).deleteObject(dirResolved);
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  @Test
+  void delete_flatParentRepair_swallowsIoAndTimeoutExceptionsWithoutSettingInterruptFlag()
+      throws IOException {
+    GcsItemId fileLookup = deleteItemId(TEST_BUCKET, "a/file.txt");
+    GcsItemId fileResolved = deleteItemIdWithGen(TEST_BUCKET, "a/file.txt", 7L);
+    GcsItemId parentDir = deleteItemId(TEST_BUCKET, "a/");
+    when(mockClient.getGcsItemInfo(fileLookup)).thenReturn(deleteObjectInfo(fileResolved));
+
+    try (GcsFileSystemImpl fs = new GcsFileSystemImpl(mockClient, syncDeleteOptions().build())) {
+      for (IOException probeFailure :
+          List.of(
+              new AccessDeniedException("gs://" + TEST_BUCKET + "/a/"),
+              new SocketTimeoutException("read timed out"),
+              new InterruptedIOException("background probe interrupted"))) {
+        doThrow(probeFailure).when(mockClient).getGcsItemInfo(parentDir);
+        fs.delete(fileLookup, false);
+        assertThat(Thread.currentThread().isInterrupted()).isFalse();
+      }
+      doThrow(GcsExceptionUtil.createFileNotFoundException(parentDir))
+          .when(mockClient)
+          .getGcsItemInfo(parentDir);
+      doThrow(new IOException("repair failed")).when(mockClient).createEmptyObject(parentDir);
+      fs.delete(fileLookup, false);
+    }
+  }
+
+  @Test
+  void delete_flatParentRepair_rethrowsFatalErrors() throws IOException {
+    GcsItemId fileLookup = deleteItemId(TEST_BUCKET, "a/file.txt");
+    GcsItemId fileResolved = deleteItemIdWithGen(TEST_BUCKET, "a/file.txt", 7L);
+    GcsItemId parentDir = deleteItemId(TEST_BUCKET, "a/");
+    when(mockClient.getGcsItemInfo(fileLookup)).thenReturn(deleteObjectInfo(fileResolved));
+
+    try (GcsFileSystemImpl fs = new GcsFileSystemImpl(mockClient, syncDeleteOptions().build())) {
+      AssertionError probeError = new AssertionError("fatal probe error");
+      doThrow(probeError).when(mockClient).getGcsItemInfo(parentDir);
+      assertThat(assertThrows(AssertionError.class, () -> fs.delete(fileLookup, false)))
+          .isSameInstanceAs(probeError);
+
+      OutOfMemoryError createError = new OutOfMemoryError("fatal repair error");
+      doThrow(GcsExceptionUtil.createFileNotFoundException(parentDir))
+          .when(mockClient)
+          .getGcsItemInfo(parentDir);
+      doThrow(createError).when(mockClient).createEmptyObject(parentDir);
+      assertThat(assertThrows(OutOfMemoryError.class, () -> fs.delete(fileLookup, false)))
+          .isSameInstanceAs(createError);
+    }
+  }
+
+  @Test
+  void delete_flatParentRepair_preservesGenuineCallerInterrupt() throws IOException {
+    GcsItemId fileLookup = deleteItemId(TEST_BUCKET, "a/file.txt");
+    GcsItemId fileResolved = deleteItemIdWithGen(TEST_BUCKET, "a/file.txt", 7L);
+    GcsItemId parentDir = deleteItemId(TEST_BUCKET, "a/");
+    when(mockClient.getGcsItemInfo(fileLookup)).thenReturn(deleteObjectInfo(fileResolved));
+    CountDownLatch probeStarted = new CountDownLatch(1);
+    CountDownLatch releaseProbe = new CountDownLatch(1);
+    doAnswer(
+            inv -> {
+              probeStarted.countDown();
+              assertThat(releaseProbe.await(5, TimeUnit.SECONDS)).isTrue();
+              return deletePlaceholderInfo(parentDir);
+            })
+        .when(mockClient)
+        .getGcsItemInfo(parentDir);
+    doAnswer(
+            inv -> {
+              assertThat(probeStarted.await(5, TimeUnit.SECONDS)).isTrue();
+              Thread.currentThread().interrupt();
+              return null;
+            })
+        .when(mockClient)
+        .deleteObject(fileResolved);
+
+    boolean stillInterrupted;
+    try (GcsFileSystemImpl parallelFs =
+        new GcsFileSystemImpl(
+            mockClient,
+            testOptionsBuilder()
+                .setMetadataLookupParallelEnabled(true)
+                .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(2).build())
+                .build())) {
+      try {
+        parallelFs.delete(fileLookup, false);
+      } finally {
+        stillInterrupted = Thread.interrupted();
+        releaseProbe.countDown();
+      }
+    }
+    assertThat(stillInterrupted).isTrue();
+  }
+
+  @Test
+  void delete_interruptedBeforeLookup_throwsWithoutCallingClient() throws IOException {
+    GcsItemId fileLookup = deleteItemId(TEST_BUCKET, "file.txt");
+
+    try (GcsFileSystemImpl fs = new GcsFileSystemImpl(mockClient, syncDeleteOptions().build())) {
+      Thread.currentThread().interrupt();
+      assertDeleteInterrupted(() -> fs.delete(fileLookup, false));
+      verifyNoInteractions(mockClient);
+    }
+  }
+
+  @Test
+  void delete_interruptedBeforeObjectOrBucketDelete_throwsWithoutDeleting() throws IOException {
+    GcsItemId fileLookup = deleteItemId(TEST_BUCKET, "file.txt");
+    GcsItemId fileResolved = deleteItemIdWithGen(TEST_BUCKET, "file.txt", 12L);
+    GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    when(mockClient.getGcsItemInfo(fileLookup))
+        .thenAnswer(
+            inv -> {
+              Thread.currentThread().interrupt();
+              return deleteObjectInfo(fileResolved);
+            });
+    when(mockClient.getBucketInfo(bucketId)).thenReturn(GcsItemInfo.createBucket(bucketId));
+    when(mockClient.listObjectsPage(bucketId, GcsListOptions.EMPTINESS_CHECK_FLAT))
+        .thenAnswer(
+            inv -> {
+              Thread.currentThread().interrupt();
+              return GcsListPage.<GcsItemInfo>builder().build();
+            });
+
+    try (GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(
+            mockClient, syncDeleteOptions().setBucketDeleteEnabled(true).build())) {
+      assertDeleteInterrupted(() -> fs.delete(fileLookup, false));
+      assertDeleteInterrupted(() -> fs.delete(bucketId, false));
+    }
+    verify(mockClient, never()).deleteObject(any());
+    verify(mockClient, never()).deleteBucket(any());
+  }
+
+  private GcsFileSystemOptions.Builder syncDeleteOptions() {
+    return testOptionsBuilder()
+        .setMetadataLookupParallelEnabled(false)
+        .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(0).build());
+  }
+
+  private GcsItemId stubEmptyFlatDir(String bucket, String dirName, long gen) throws IOException {
+    GcsItemId dir = deleteItemId(bucket, dirName);
+    GcsItemId resolved = deleteItemIdWithGen(bucket, dirName, gen);
+    GcsItemInfo info = deletePlaceholderInfo(resolved);
+    when(mockClient.listFirstObjectWithPrefix(dir)).thenReturn(Optional.of(info));
+    when(mockClient.listObjectsPage(dir, GcsListOptions.EMPTINESS_CHECK_FLAT))
+        .thenReturn(GcsListPage.<GcsItemInfo>builder().setPrefixObject(info).build());
+    return resolved;
+  }
+
+  private GcsItemId stubEmptyHnsFolder(String bucket, String folderName) throws IOException {
+    GcsItemId folder = deleteItemId(bucket, folderName);
+    when(mockClient.listObjectsPage(eq(folder), any(GcsListOptions.class)))
+        .thenReturn(GcsListPage.<GcsItemInfo>builder().build());
+    return folder;
+  }
+
+  private String stubHnsBucket() throws IOException {
+    String hnsBucket = "hns-bucket";
+    when(mockClient.getBucketProperties(hnsBucket))
+        .thenReturn(BucketProperties.create(/* hnsEnabled= */ true, /* isRapid= */ false));
+    return hnsBucket;
+  }
+
+  private static GcsItemId deleteItemId(String bucket, String objectName) {
+    return GcsItemId.builder().setBucketName(bucket).setObjectName(objectName).build();
+  }
+
+  private static GcsItemId deleteItemIdWithGen(String bucket, String objectName, long gen) {
+    return GcsItemId.builder()
+        .setBucketName(bucket)
+        .setObjectName(objectName)
+        .setContentGeneration(gen)
+        .build();
+  }
+
+  private static GcsItemInfo deleteObjectInfo(GcsItemId itemId) {
+    return GcsItemInfo.builder()
+        .setItemId(itemId)
+        .setSize(10L)
+        .setContentGeneration(itemId.getContentGeneration().orElse(1L))
+        .setItemType(GcsItemInfo.ItemType.OBJECT)
+        .build();
+  }
+
+  private static GcsItemInfo deletePlaceholderInfo(GcsItemId itemId) {
+    return GcsItemInfo.builder()
+        .setItemId(itemId)
+        .setSize(0L)
+        .setContentGeneration(itemId.getContentGeneration().orElse(1L))
+        .setItemType(GcsItemInfo.ItemType.PLACEHOLDER_DIRECTORY)
+        .build();
+  }
+
+  private static void assertDeleteInterrupted(org.junit.jupiter.api.function.Executable action) {
+    boolean stillInterrupted;
+    try {
+      assertThrows(InterruptedIOException.class, action);
+    } finally {
+      stillInterrupted = Thread.interrupted();
+    }
+    assertThat(stillInterrupted).isTrue();
   }
 
   @SuppressWarnings("unchecked")

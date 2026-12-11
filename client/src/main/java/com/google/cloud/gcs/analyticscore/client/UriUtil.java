@@ -21,6 +21,7 @@ import static com.google.common.base.Strings.isNullOrEmpty;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.Optional;
 
 /**
  * Utility class for parsing and formatting GCS URIs.
@@ -220,5 +221,96 @@ final class UriUtil {
 
   static String toDirectoryPath(String path) {
     return isNullOrEmpty(path) || path.endsWith(PATH_DELIMITER) ? path : path + PATH_DELIMITER;
+  }
+
+  /** Returns the immediate parent ID of {@code itemId} with any content generation stripped. */
+  static Optional<GcsItemId> getParentId(GcsItemId itemId) {
+    checkNotNull(itemId, "itemId should not be null");
+    if (itemId.isRoot()) {
+      return Optional.empty();
+    }
+    if (itemId.isBucket()) {
+      return Optional.of(GcsItemId.ROOT);
+    }
+    checkArgument(itemId.isGcsObject(), "Invalid itemId: %s", itemId);
+    String trimmed = removeTrailingSlash(itemId.getObjectName().get());
+    int lastSlash = trimmed.lastIndexOf('/');
+    GcsItemId.Builder parent = GcsItemId.builder().setBucketName(itemId.getBucketName());
+    if (lastSlash > 0) {
+      parent.setObjectName(trimmed.substring(0, lastSlash + 1));
+    }
+    return Optional.of(parent.build());
+  }
+
+  /** Returns {@code itemId} without any {@link GcsItemId#getContentGeneration()}. */
+  static GcsItemId withoutContentGeneration(GcsItemId itemId) {
+    checkNotNull(itemId, "itemId should not be null");
+    if (itemId.getContentGeneration().isEmpty()) {
+      return itemId;
+    }
+    GcsItemId.Builder builder = GcsItemId.builder().setBucketName(itemId.getBucketName());
+    itemId.getObjectName().ifPresent(builder::setObjectName);
+    return builder.build();
+  }
+
+  /**
+   * Returns {@code true} if any {@code '/'} segment in {@code objectName} is {@code "."} or {@code
+   * ".."}.
+   */
+  static boolean hasDotSegment(String objectName) {
+    if (isNullOrEmpty(objectName)) {
+      return false;
+    }
+    for (int start = 0, len = objectName.length(); start < len; ) {
+      int end = objectName.indexOf('/', start);
+      int segEnd = end < 0 ? len : end;
+      int segLen = segEnd - start;
+      if ((segLen == 1 && objectName.charAt(start) == '.')
+          || (segLen == 2
+              && objectName.charAt(start) == '.'
+              && objectName.charAt(start + 1) == '.')) {
+        return true;
+      }
+      start = segEnd + 1;
+    }
+    return false;
+  }
+
+  /**
+   * Returns the nesting depth of a directory path (slashes remaining after stripping trailing '/').
+   */
+  static int directoryDepth(GcsItemId dirId) {
+    checkNotNull(dirId, "dirId should not be null");
+    String path = removeTrailingSlash(dirId.getObjectName().orElse(""));
+    int depth = 0;
+    for (int i = 0; i < path.length(); i++) {
+      if (path.charAt(i) == '/') {
+        depth++;
+      }
+    }
+    return depth;
+  }
+
+  /**
+   * Returns {@code true} if {@code dst} is in the same bucket and strictly inside {@code srcDir}.
+   */
+  static boolean isSubdirectory(GcsItemId srcDir, GcsItemId dst) {
+    checkNotNull(srcDir, "srcDir should not be null");
+    checkNotNull(dst, "dst should not be null");
+    if (srcDir.isRoot() || dst.isRoot()) {
+      return false;
+    }
+    if (!srcDir.getBucketName().equals(dst.getBucketName())) {
+      return false;
+    }
+    if (srcDir.isBucket()) {
+      return !dst.isBucket();
+    }
+    if (dst.isBucket()) {
+      return false;
+    }
+    String srcPrefix = toDirectoryPath(srcDir.getObjectName().orElse(""));
+    String dstPrefix = toDirectoryPath(dst.getObjectName().orElse(""));
+    return !srcPrefix.equals(dstPrefix) && dstPrefix.startsWith(srcPrefix);
   }
 }

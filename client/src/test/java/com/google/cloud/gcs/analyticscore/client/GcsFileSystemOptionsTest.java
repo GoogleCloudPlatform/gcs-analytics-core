@@ -85,12 +85,138 @@ class GcsFileSystemOptionsTest {
     assertThat(options.getReadThreadCount()).isEqualTo(16);
     assertThat(options.isHnsApiEnabled()).isTrue();
     assertThat(options.isCreateItemsConflictCheckEnabled()).isTrue();
+    assertThat(options.isAutoRepairImplicitDirectoriesEnabled()).isTrue();
+    assertThat(options.isBucketDeleteEnabled()).isFalse();
+    assertThat(options.isHnsRecursiveDeleteEnabled()).isTrue();
 
     GcsCacheOptions cacheOptions = options.getGcsCacheOptions();
     assertThat(cacheOptions.isFooterCacheEnabled()).isFalse();
     assertThat(cacheOptions.getFooterCacheMaxSizeBytes()).isEqualTo(100 * MB);
     assertThat(cacheOptions.isSmallObjectCacheEnabled()).isFalse();
     assertThat(cacheOptions.getSmallObjectCacheMaxSizeBytes()).isEqualTo(200 * MB);
+    assertThat(options.getGcsPrefetchOptions()).isEqualTo(GcsPrefetchOptions.builder().build());
+  }
+
+  @Test
+  void createFromOptions_prefetchProperties_createsCorrectOptions() {
+    ImmutableMap<String, String> properties =
+        ImmutableMap.of(
+            "fs.gs.analytics-core.prefetch.enabled",
+            "true",
+            "fs.gs.analytics-core.prefetch.buffer.cache.max-size-bytes",
+            String.valueOf(64 * MB),
+            "fs.gs.analytics-core.prefetch.buffer.cache.ttl-seconds",
+            "30");
+
+    GcsFileSystemOptions options = GcsFileSystemOptions.createFromOptions(properties, "fs.gs.");
+
+    assertThat(options.getGcsPrefetchOptions())
+        .isEqualTo(
+            GcsPrefetchOptions.builder()
+                .setEnabled(true)
+                .setBufferCacheMaxSizeBytes(64 * MB)
+                .setBufferCacheTtlSeconds(30)
+                .build());
+  }
+
+  @Test
+  void build_prefetchEnabledWithZeroFooterCacheSize_throwsIllegalArgumentException() {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder()
+            .setGcsCacheOptions(
+                GcsCacheOptions.builder()
+                    .setFooterCacheEnabled(false)
+                    .setFooterCacheMaxSizeBytes(0)
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build());
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerCacheMaxSizeBytes must be positive when prefetch is enabled");
+  }
+
+  @Test
+  void build_prefetchEnabledWithFooterPrefetchDisabled_throwsIllegalArgumentException() {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder()
+            .setGcsClientOptions(
+                GcsClientOptions.builder()
+                    .setGcsReadOptions(
+                        GcsReadOptions.builder().setFooterPrefetchEnabled(false).build())
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build());
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerPrefetchEnabled must be true when prefetch is enabled");
+  }
+
+  @Test
+  void build_prefetchEnabledWithNonPositiveSmallFileFooterPrefetchSize_throwsIllegalArgument() {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder()
+            .setGcsClientOptions(
+                GcsClientOptions.builder()
+                    .setGcsReadOptions(
+                        GcsReadOptions.builder().setFooterPrefetchSizeSmallFile(0).build())
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build());
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerPrefetchSizeSmallFile must be positive when prefetch is enabled");
+  }
+
+  @Test
+  void build_prefetchEnabledWithNonPositiveLargeFileFooterPrefetchSize_throwsIllegalArgument() {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder()
+            .setGcsClientOptions(
+                GcsClientOptions.builder()
+                    .setGcsReadOptions(
+                        GcsReadOptions.builder().setFooterPrefetchSizeLargeFile(0).build())
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build());
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("footerPrefetchSizeLargeFile must be positive when prefetch is enabled");
+  }
+
+  @Test
+  void build_prefetchDisabledWithFooterPrefetchDisabledAndZeroSizes_succeeds() {
+    GcsFileSystemOptions options =
+        GcsFileSystemOptions.builder()
+            .setGcsCacheOptions(
+                GcsCacheOptions.builder()
+                    .setFooterCacheEnabled(false)
+                    .setFooterCacheMaxSizeBytes(0)
+                    .build())
+            .setGcsClientOptions(
+                GcsClientOptions.builder()
+                    .setGcsReadOptions(
+                        GcsReadOptions.builder()
+                            .setFooterPrefetchEnabled(false)
+                            .setFooterPrefetchSizeSmallFile(0)
+                            .setFooterPrefetchSizeLargeFile(0)
+                            .build())
+                    .build())
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(false).build())
+            .build();
+
+    assertThat(options.getGcsPrefetchOptions().isEnabled()).isFalse();
   }
 
   @Test
@@ -162,6 +288,9 @@ class GcsFileSystemOptionsTest {
     properties.put("fs.gs.analytics-core.hierarchical.namespace.enable", null);
     properties.put("fs.gs.analytics-core.metadata.lookup.parallel.enable", "  ");
     properties.put("fs.gs.analytics-core.create.items.conflict.check.enable", "");
+    properties.put("fs.gs.analytics-core.implicit.dir.repair.enable", "  ");
+    properties.put("fs.gs.analytics-core.bucket.delete.enable", null);
+    properties.put("fs.gs.analytics-core.hierarchical.namespace.recursive-delete.enable", "");
 
     // Act
     GcsFileSystemOptions options = GcsFileSystemOptions.createFromOptions(properties, "fs.gs.");
@@ -172,6 +301,24 @@ class GcsFileSystemOptionsTest {
     assertThat(options.isHnsApiEnabled()).isTrue();
     assertThat(options.isMetadataLookupParallelEnabled()).isTrue();
     assertThat(options.isCreateItemsConflictCheckEnabled()).isTrue();
+    assertThat(options.isAutoRepairImplicitDirectoriesEnabled()).isTrue();
+    assertThat(options.isBucketDeleteEnabled()).isFalse();
+    assertThat(options.isHnsRecursiveDeleteEnabled()).isTrue();
+  }
+
+  @Test
+  void createFromOptions_withDeleteOptionsSet_parsesExplicitValues() {
+    ImmutableMap<String, String> properties =
+        ImmutableMap.of(
+            "fs.gs.analytics-core.implicit.dir.repair.enable", " false ",
+            "fs.gs.analytics-core.bucket.delete.enable", " TRUE ",
+            "fs.gs.analytics-core.hierarchical.namespace.recursive-delete.enable", " false ");
+
+    GcsFileSystemOptions options = GcsFileSystemOptions.createFromOptions(properties, "fs.gs.");
+
+    assertThat(options.isAutoRepairImplicitDirectoriesEnabled()).isFalse();
+    assertThat(options.isBucketDeleteEnabled()).isTrue();
+    assertThat(options.isHnsRecursiveDeleteEnabled()).isFalse();
   }
 
   @Test
@@ -233,5 +380,86 @@ class GcsFileSystemOptionsTest {
 
     // Assert
     assertThat(options.getClientType()).isEqualTo(GcsFileSystemOptions.ClientType.HTTP_CLIENT);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"0", "-1", " -5 ", "-2147483648"})
+  void createFromOptions_withNonPositiveReadThreadCount_throwsIllegalArgumentException(
+      String readThreadCount) {
+    // Arrange
+    ImmutableMap<String, String> properties =
+        ImmutableMap.of("fs.gs.analytics-core.read.thread.count", readThreadCount);
+
+    // Act
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> GcsFileSystemOptions.createFromOptions(properties, "fs.gs."));
+
+    // Assert
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo(
+            "fs.gs.analytics-core.read.thread.count="
+                + readThreadCount.trim()
+                + " must be positive");
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, -1, Integer.MIN_VALUE})
+  void build_withNonPositiveReadThreadCount_throwsIllegalArgumentException(int readThreadCount) {
+    // Arrange
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder().setReadThreadCount(readThreadCount);
+
+    // Act
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    // Assert
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("analytics-core.read.thread.count=" + readThreadCount + " must be positive");
+  }
+
+  @Test
+  void toBuilder_withNonPositiveReadThreadCount_throwsIllegalArgumentException() {
+    // Arrange
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder().build().toBuilder().setReadThreadCount(0);
+
+    // Act
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    // Assert
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("analytics-core.read.thread.count=0 must be positive");
+  }
+
+  @Test
+  void build_withMinimumReadThreadCount_returnsOptions() {
+    // Arrange
+    GcsFileSystemOptions.Builder builder = GcsFileSystemOptions.builder().setReadThreadCount(1);
+
+    // Act
+    GcsFileSystemOptions options = builder.build();
+
+    // Assert
+    assertThat(options.getReadThreadCount()).isEqualTo(1);
+  }
+
+  @Test
+  void createFromOptions_withMinimumReadThreadCount_returnsOptions() {
+    // Arrange
+    ImmutableMap<String, String> properties =
+        ImmutableMap.of("fs.gs.analytics-core.read.thread.count", "1");
+
+    // Act
+    GcsFileSystemOptions options = GcsFileSystemOptions.createFromOptions(properties, "fs.gs.");
+
+    // Assert
+    assertThat(options.getReadThreadCount()).isEqualTo(1);
   }
 }
