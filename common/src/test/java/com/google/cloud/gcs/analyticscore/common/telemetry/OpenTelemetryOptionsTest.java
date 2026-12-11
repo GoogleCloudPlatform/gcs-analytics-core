@@ -16,6 +16,7 @@
 package com.google.cloud.gcs.analyticscore.common.telemetry;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.OpenTelemetry;
@@ -26,6 +27,8 @@ import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class OpenTelemetryOptionsTest {
 
@@ -34,6 +37,7 @@ class OpenTelemetryOptionsTest {
     OpenTelemetryOptions options = OpenTelemetryOptions.builder().build();
     assertThat(options.isEnabled()).isFalse();
     assertThat(options.getProviderType()).isEqualTo(OpenTelemetryOptions.ProviderType.GLOBAL);
+    assertThat(options.getExportIntervalSeconds()).isEqualTo(60);
   }
 
   @Test
@@ -259,5 +263,58 @@ class OpenTelemetryOptionsTest {
     } finally {
       Locale.setDefault(previousLocale);
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, -1, Integer.MIN_VALUE})
+  void build_nonPositiveExportIntervalSeconds_throws(int interval) {
+    OpenTelemetryOptions.Builder builder =
+        OpenTelemetryOptions.builder().setExportIntervalSeconds(interval);
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("exportIntervalSeconds must be positive, but was " + interval);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, Integer.MAX_VALUE})
+  void build_positiveBoundaryExportIntervalSeconds_succeeds(int interval) {
+    OpenTelemetryOptions.Builder builder =
+        OpenTelemetryOptions.builder().setExportIntervalSeconds(interval);
+
+    OpenTelemetryOptions options = builder.build();
+
+    assertThat(options.getExportIntervalSeconds()).isEqualTo(interval);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"0", "-0", "-1", "-2147483648"})
+  void createFromOptions_nonPositiveExportInterval_fallsBackToDefault(String interval) {
+    Map<String, String> options = new HashMap<>();
+    options.put("prefix.telemetry.opentelemetry.enabled", "true");
+    options.put("prefix.telemetry.opentelemetry.export-interval-seconds", interval);
+
+    Optional<OpenTelemetryOptions> telemetryOptions =
+        OpenTelemetryOptions.createFromOptions(options, "prefix.");
+
+    assertThat(telemetryOptions).isPresent();
+    assertThat(telemetryOptions.get().getExportIntervalSeconds()).isEqualTo(60);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"1", "2147483647"})
+  void createFromOptions_positiveBoundaryExportInterval_parsesValue(String interval) {
+    Map<String, String> options = new HashMap<>();
+    options.put("prefix.telemetry.opentelemetry.export-interval-seconds", interval);
+
+    Optional<OpenTelemetryOptions> telemetryOptions =
+        OpenTelemetryOptions.createFromOptions(options, "prefix.");
+
+    assertThat(telemetryOptions).isPresent();
+    assertThat(telemetryOptions.get().getExportIntervalSeconds())
+        .isEqualTo(Integer.parseInt(interval));
   }
 }
