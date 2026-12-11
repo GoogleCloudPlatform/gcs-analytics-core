@@ -16,12 +16,15 @@
 
 package com.google.cloud.gcs.analyticscore.client;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.github.benmanes.caffeine.cache.Weigher;
 import com.google.cloud.gcs.analyticscore.common.cache.AnalyticsCache;
 import com.google.cloud.gcs.analyticscore.common.cache.AnalyticsCacheCaffeineImpl;
 import com.google.cloud.gcs.analyticscore.common.cache.AnalyticsCacheNoOpImpl;
+import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
+import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Optional;
@@ -43,17 +46,39 @@ public class AnalyticsCacheManager {
   private final AnalyticsCache<GcsItemId, ByteBuffer> footerCache;
   private final AnalyticsCache<GcsItemId, ByteBuffer> smallObjectCache;
   private final AnalyticsCache<String, BucketProperties> bucketPropertiesCache;
+  private final Optional<PrefetchBufferCache> prefetchBufferCache;
+  private final Optional<SchemaAccessHistory> schemaAccessHistory;
 
   /**
-   * Creates a new {@link AnalyticsCacheManager} with the specified options.
+   * Creates a new {@link AnalyticsCacheManager} with the specified options and prefetching turned
+   * off.
    *
    * @param options The configuration options for the caching layer.
    */
   public AnalyticsCacheManager(GcsCacheOptions options) {
+    this(options, GcsPrefetchOptions.builder().build(), new Telemetry(ImmutableList.of()));
+  }
+
+  /**
+   * Creates a new {@link AnalyticsCacheManager}. When prefetching is enabled, it also holds the
+   * prefetched bytes and the columns read per Parquet schema, and keeps the footer cache on because
+   * prefetching reads the file layout from it.
+   *
+   * @param options The configuration options for the caching layer.
+   * @param prefetchOptions The configuration options for predictive prefetching.
+   * @param telemetry The telemetry that records prefetch cache metrics.
+   */
+  public AnalyticsCacheManager(
+      GcsCacheOptions options, GcsPrefetchOptions prefetchOptions, Telemetry telemetry) {
     checkNotNull(options, "options cannot be null");
+    checkNotNull(prefetchOptions, "prefetchOptions cannot be null");
+    checkNotNull(telemetry, "telemetry cannot be null");
+    checkArgument(
+        !prefetchOptions.isEnabled() || options.getFooterCacheMaxSizeBytes() > 0,
+        "footerCacheMaxSizeBytes must be positive when prefetch is enabled");
     Weigher<GcsItemId, ByteBuffer> weigher = (key, value) -> value.remaining();
     this.footerCache =
-        options.isFooterCacheEnabled()
+        options.isFooterCacheEnabled() || prefetchOptions.isEnabled()
             ? AnalyticsCacheCaffeineImpl.create(options.getFooterCacheMaxSizeBytes(), weigher)
             : AnalyticsCacheNoOpImpl.getInstance();
     this.smallObjectCache =
@@ -63,6 +88,26 @@ public class AnalyticsCacheManager {
     this.bucketPropertiesCache =
         AnalyticsCacheCaffeineImpl.createWithTtlOnly(
             BUCKET_PROPERTIES_CACHE_TTL_MINUTES, TimeUnit.MINUTES);
+    this.prefetchBufferCache =
+        prefetchOptions.isEnabled()
+            ? Optional.of(
+                new PrefetchBufferCache(
+                    prefetchOptions.getBufferCacheMaxSizeBytes(),
+                    prefetchOptions.getBufferCacheTtlSeconds(),
+                    telemetry))
+            : Optional.empty();
+    this.schemaAccessHistory =
+        prefetchOptions.isEnabled() ? Optional.of(new SchemaAccessHistory()) : Optional.empty();
+  }
+
+  /** Returns the cache of prefetched bytes, or empty if prefetching is disabled. */
+  public Optional<PrefetchBufferCache> getPrefetchBufferCache() {
+    return prefetchBufferCache;
+  }
+
+  /** Returns the columns read per Parquet schema, or empty if prefetching is disabled. */
+  public Optional<SchemaAccessHistory> getSchemaAccessHistory() {
+    return schemaAccessHistory;
   }
 
   /** Returns the cached footer for {@code itemId}, or empty if not cached. */
@@ -148,6 +193,8 @@ public class AnalyticsCacheManager {
     footerCache.invalidateAll();
     smallObjectCache.invalidateAll();
     bucketPropertiesCache.invalidateAll();
+    prefetchBufferCache.ifPresent(PrefetchBufferCache::invalidateAll);
+    schemaAccessHistory.ifPresent(SchemaAccessHistory::invalidateAll);
   }
 
   /** A loader for GCS object footers. */

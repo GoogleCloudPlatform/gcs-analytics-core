@@ -16,7 +16,6 @@
 
 package com.google.cloud.gcs.analyticscore.core.prefetch;
 
-import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.cloud.gcs.analyticscore.client.AnalyticsCacheManager;
@@ -74,13 +73,12 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
 
   /**
    * Creates an optimizer backed by {@code bufferCache} and {@code accessHistory}, merging touching
-   * prefetched column chunks up to {@code maxMergeBytes}.
+   * prefetched column chunks up to {@code maxMergeBytes}. Non-positive values disable merging.
    */
   public PredictivePrefetchOptimizer(
       PrefetchBufferCache bufferCache, SchemaAccessHistory accessHistory, long maxMergeBytes) {
     this.bufferCache = checkNotNull(bufferCache, "bufferCache cannot be null");
     this.accessHistory = checkNotNull(accessHistory, "accessHistory cannot be null");
-    checkArgument(maxMergeBytes > 0, "maxMergeBytes %s must be positive", maxMergeBytes);
     this.maxMergeBytes = maxMergeBytes;
   }
 
