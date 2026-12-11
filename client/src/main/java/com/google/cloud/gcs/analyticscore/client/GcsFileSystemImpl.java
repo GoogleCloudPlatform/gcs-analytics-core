@@ -501,21 +501,32 @@ public class GcsFileSystemImpl implements GcsFileSystem {
       // First, wait for the read executor service to terminate.
       if (!readExecutorService.awaitTermination(
           EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-        readExecutorService.shutdownNow();
+        shutdownNowAndAbortPending(readExecutorService);
       }
       // Then, wait for the status executor service to terminate, with the remaining time.
       if (!statusExecutorService.awaitTermination(
           Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
-        statusExecutorService.shutdownNow();
+        shutdownNowAndAbortPending(statusExecutorService);
       }
     } catch (InterruptedException e) {
-      readExecutorService.shutdownNow();
-      statusExecutorService.shutdownNow();
+      shutdownNowAndAbortPending(readExecutorService);
+      shutdownNowAndAbortPending(statusExecutorService);
       Thread.currentThread().interrupt();
     }
     cacheManager.invalidateAll();
     gcsClient.close();
     telemetry.close();
+  }
+
+  private static void shutdownNowAndAbortPending(ExecutorService executorService) {
+    for (Runnable task : executorService.shutdownNow()) {
+      if (task instanceof AbortableTask) {
+        ((AbortableTask) task)
+            .abort(new IOException("Read cancelled because GcsFileSystem is closed"));
+      } else if (task instanceof Future<?>) {
+        ((Future<?>) task).cancel(false);
+      }
+    }
   }
 
   @Override

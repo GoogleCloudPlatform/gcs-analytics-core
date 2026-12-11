@@ -43,7 +43,10 @@ import com.google.cloud.gcs.analyticscore.common.telemetry.OperationListener;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.cloud.gcs.analyticscore.common.telemetry.TelemetryOptions;
 import com.google.cloud.http.HttpTransportOptions;
+import com.google.cloud.storage.BlobId;
+import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageException;
+import com.google.cloud.storage.contrib.nio.testing.LocalStorageHelper;
 import com.google.common.base.Supplier;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -56,6 +59,7 @@ import java.net.Authenticator;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.ByteBuffer;
 import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
@@ -66,14 +70,17 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -87,6 +94,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.MockedConstruction;
@@ -1283,6 +1291,126 @@ class GcsFileSystemImplTest {
     inOrder.verify(mockClient).close();
     assertThat(Thread.currentThread().isInterrupted()).isTrue();
     Thread.interrupted(); // Clear interrupted status to not affect other tests
+  }
+
+  @Test
+  void close_whenInterruptedWithQueuedVectoredRead_failsQueuedRange() throws Exception {
+    CountDownLatch workerStarted = new CountDownLatch(1);
+    CountDownLatch releaseWorker = new CountDownLatch(1);
+    ThreadPoolExecutor readExecutor =
+        new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>());
+    ExecutorService statusExecutor = new LazyExecutorService();
+    GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(mockClient, TEST_GCS_FILESYSTEM_OPTIONS) {
+          @Override
+          Supplier<ExecutorService> initializeReadExecutionServiceSupplier() {
+            return () -> readExecutor;
+          }
+
+          @Override
+          Supplier<ExecutorService> initializeStatusExecutionServiceSupplier() {
+            return () -> statusExecutor;
+          }
+        };
+    GcsItemId itemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
+    Storage fakeStorage = LocalStorageHelper.getOptions().getService();
+    StorageTestUtils.createBlobInStorage(
+        fakeStorage, BlobId.of(TEST_BUCKET, TEST_OBJECT), "hello world");
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(11L).build();
+    GcsObjectRange queuedRange =
+        GcsObjectRange.builder()
+            .setOffset(0L)
+            .setLength(4)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+    boolean wasInterrupted;
+
+    try (GcsReadChannel channel =
+        new GcsReadChannel(
+            fakeStorage,
+            itemInfo,
+            GcsReadOptions.builder().build(),
+            () -> readExecutor,
+            fs.getTelemetry())) {
+      readExecutor.execute(
+          () -> {
+            workerStarted.countDown();
+            try {
+              releaseWorker.await();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          });
+      assertThat(workerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      channel.readVectored(ImmutableList.of(queuedRange), ByteBuffer::allocate);
+
+      Thread.currentThread().interrupt();
+      try {
+        fs.close();
+      } finally {
+        wasInterrupted = Thread.interrupted();
+      }
+    } finally {
+      releaseWorker.countDown();
+      readExecutor.shutdownNow();
+      readExecutor.awaitTermination(5, TimeUnit.SECONDS);
+    }
+
+    assertThat(wasInterrupted).isTrue();
+    ExecutionException exception =
+        assertThrows(
+            ExecutionException.class,
+            () -> queuedRange.getByteBufferFuture().get(5, TimeUnit.SECONDS));
+    assertThat(exception).hasCauseThat().isInstanceOf(IOException.class);
+    assertThat(exception.getCause()).hasCauseThat().isInstanceOf(IOException.class);
+    assertThat(exception.getCause().getCause())
+        .hasMessageThat()
+        .isEqualTo("Read cancelled because GcsFileSystem is closed");
+  }
+
+  @Test
+  void close_whenTerminationTimesOutWithPendingTasks_abortsAndCancels()
+      throws InterruptedException {
+    ExecutorService mockReadExecutorService = mock(ExecutorService.class);
+    ExecutorService mockStatusExecutorService = mock(ExecutorService.class);
+    AbortableTask mockAbortable = mock(AbortableTask.class);
+    FutureTask<Void> readFutureTask = new FutureTask<>(() -> null);
+    AtomicBoolean plainRunnableExecuted = new AtomicBoolean(false);
+    Runnable plainRunnable = () -> plainRunnableExecuted.set(true);
+    FutureTask<Void> statusFutureTask = new FutureTask<>(() -> null);
+    when(mockReadExecutorService.awaitTermination(anyLong(), any(TimeUnit.class)))
+        .thenReturn(false);
+    when(mockStatusExecutorService.awaitTermination(anyLong(), any(TimeUnit.class)))
+        .thenReturn(false);
+    ImmutableList<Runnable> pendingReadTasks =
+        ImmutableList.of(mockAbortable, readFutureTask, plainRunnable);
+    ImmutableList<Runnable> pendingStatusTasks = ImmutableList.of(statusFutureTask);
+    when(mockReadExecutorService.shutdownNow()).thenReturn(pendingReadTasks);
+    when(mockStatusExecutorService.shutdownNow()).thenReturn(pendingStatusTasks);
+    GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(mockClient, TEST_GCS_FILESYSTEM_OPTIONS) {
+          @Override
+          Supplier<ExecutorService> initializeReadExecutionServiceSupplier() {
+            return () -> mockReadExecutorService;
+          }
+
+          @Override
+          Supplier<ExecutorService> initializeStatusExecutionServiceSupplier() {
+            return () -> mockStatusExecutorService;
+          }
+        };
+
+    fs.close();
+
+    ArgumentCaptor<IOException> causeCaptor = ArgumentCaptor.forClass(IOException.class);
+    verify(mockAbortable).abort(causeCaptor.capture());
+    assertThat(causeCaptor.getValue())
+        .hasMessageThat()
+        .isEqualTo("Read cancelled because GcsFileSystem is closed");
+    assertThat(readFutureTask.isCancelled()).isTrue();
+    assertThat(statusFutureTask.isCancelled()).isTrue();
+    assertThat(plainRunnableExecuted.get()).isFalse();
   }
 
   @Test
