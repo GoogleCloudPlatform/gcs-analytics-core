@@ -54,8 +54,8 @@ final class GcsHttpTransportFactory {
   /**
    * Creates an {@link HttpTransport} configured according to the provided {@link GcsAuthOptions}.
    *
-   * <p>The proxy is always reached over plain HTTP. An {@code https://} scheme in the proxy address
-   * is checked but otherwise ignored.
+   * <p>The proxy is always reached over plain HTTP. Only plain HTTP ({@code http://}) or schemeless
+   * ({@code hostname:port}) proxy addresses are accepted.
    *
    * <p>Does not set the proxy username and password; see {@link
    * GcsCredentialsFactory#installProxyCredentialsIfConfigured(GcsAuthOptions)}.
@@ -132,13 +132,31 @@ final class GcsHttpTransportFactory {
    *
    * @param proxyUri The parsed proxy address, or {@code null} to connect directly.
    * @return The HTTP proxy, or {@code null} if {@code proxyUri} is null.
+   * @throws IllegalArgumentException If {@code proxyUri} has a scheme other than {@code http}, a
+   *     missing host, or an invalid port outside {@code 1}–{@code 65535}.
    */
   @VisibleForTesting
   @Nullable
   static Proxy createProxy(@Nullable URI proxyUri) {
-    return proxyUri == null
-        ? null
-        : new Proxy(Proxy.Type.HTTP, new InetSocketAddress(proxyUri.getHost(), proxyUri.getPort()));
+    if (proxyUri == null) {
+      return null;
+    }
+    checkArgument(
+        proxyUri.getScheme() == null || "http".equalsIgnoreCase(proxyUri.getScheme()),
+        "HTTP proxy URI '%s' has invalid scheme '%s'. Only plain HTTP ('http://') is supported.",
+        proxyUri,
+        proxyUri.getScheme());
+    checkArgument(
+        proxyUri.getHost() != null
+            && !proxyUri.getHost().isEmpty()
+            && proxyUri.getPort() >= GcsAuthOptions.MIN_PROXY_PORT
+            && proxyUri.getPort() <= GcsAuthOptions.MAX_PROXY_PORT,
+        "HTTP proxy URI '%s' must specify a host and a port between %s and %s.",
+        proxyUri,
+        GcsAuthOptions.MIN_PROXY_PORT,
+        GcsAuthOptions.MAX_PROXY_PORT);
+    return new Proxy(
+        Proxy.Type.HTTP, new InetSocketAddress(proxyUri.getHost(), proxyUri.getPort()));
   }
 
   /**

@@ -65,8 +65,8 @@ public abstract class GcsAuthOptions {
   private static final Duration DEFAULT_HTTP_READ_TIMEOUT = Duration.ofSeconds(5);
   private static final long MAX_HTTP_TIMEOUT_MILLIS = Integer.MAX_VALUE;
   static final Duration MAX_HTTP_TIMEOUT = Duration.ofMillis(MAX_HTTP_TIMEOUT_MILLIS);
-  private static final int MIN_PROXY_PORT = 1;
-  private static final int MAX_PROXY_PORT = 65535;
+  static final int MIN_PROXY_PORT = 1;
+  static final int MAX_PROXY_PORT = 65535;
 
   /**
    * Returns the configured authentication type, or empty if not explicitly set (in which case
@@ -231,12 +231,12 @@ public abstract class GcsAuthOptions {
   }
 
   /**
-   * Parses and validates a proxy address of the form {@code [https?://]hostname:port}.
+   * Parses and validates a proxy address of the form {@code [http://]hostname:port}.
    *
    * @param proxyAddress The proxy address string to validate, or {@code null}.
    * @return The parsed {@link URI}, or {@code null} if {@code proxyAddress} is null or empty.
    * @throws IllegalArgumentException If the proxy address does not match {@code
-   *     [https?://]hostname:port} with a port between 1 and 65535.
+   *     [http://]hostname:port} with a port between 1 and 65535.
    */
   @Nullable
   static URI parseProxyAddress(@Nullable String proxyAddress) {
@@ -250,8 +250,9 @@ public abstract class GcsAuthOptions {
       String host = uri.getHost();
       int port = uri.getPort();
       checkArgument(
-          isNullOrEmpty(scheme) || scheme.matches("https?"),
-          "HTTP proxy address '%s' has invalid scheme '%s'.",
+          isNullOrEmpty(scheme) || "http".equalsIgnoreCase(scheme),
+          "HTTP proxy address '%s' has invalid scheme '%s'. Only plain HTTP ('http://') is"
+              + " supported.",
           proxyAddress,
           scheme);
       checkArgument(!isNullOrEmpty(host), "Proxy address '%s' has no host.", proxyAddress);
@@ -311,12 +312,15 @@ public abstract class GcsAuthOptions {
 
     abstract Optional<String> getImpersonationServiceAccount();
 
+    abstract Optional<String> getProxyAddress();
+
     public GcsAuthOptions build() {
       return build("");
     }
 
     GcsAuthOptions build(String prefix) {
       normalizeImpersonationServiceAccount();
+      normalizeProxyAddress();
       GcsAuthOptions options = autoBuild();
       validateRequiredFields(options, prefix);
       validateTypeSpecificFieldsRequireAuthType(options, prefix);
@@ -334,6 +338,10 @@ public abstract class GcsAuthOptions {
               .map(String::trim)
               .filter(serviceAccount -> !serviceAccount.isEmpty())
               .orElse(null));
+    }
+
+    private void normalizeProxyAddress() {
+      getProxyAddress().map(String::trim).ifPresent(this::setProxyAddress);
     }
 
     /**
@@ -355,7 +363,7 @@ public abstract class GcsAuthOptions {
           prefix + PROXY_PASSWORD_KEY);
       if (options.getProxyAddress().isPresent()) {
         String address = options.getProxyAddress().get();
-        checkArgument(!address.trim().isEmpty(), "%s cannot be blank", prefix + PROXY_ADDRESS_KEY);
+        checkArgument(!address.isEmpty(), "%s cannot be blank", prefix + PROXY_ADDRESS_KEY);
         parseProxyAddress(address);
       }
     }
