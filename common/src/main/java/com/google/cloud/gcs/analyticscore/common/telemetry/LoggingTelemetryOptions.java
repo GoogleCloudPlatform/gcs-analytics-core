@@ -15,6 +15,8 @@
  */
 package com.google.cloud.gcs.analyticscore.common.telemetry;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+
 import com.google.auto.value.AutoValue;
 import com.google.cloud.gcs.analyticscore.common.ConfigurationUtil;
 import java.util.Locale;
@@ -49,8 +51,19 @@ public abstract class LoggingTelemetryOptions {
         .setLogLevel(LogLevel.DEBUG);
   }
 
+  /**
+   * Creates {@link LoggingTelemetryOptions} from the given configuration options map.
+   *
+   * @param analyticsCoreOptions map of configuration properties.
+   * @param prefix key prefix used to look up logging telemetry properties.
+   * @return an {@link Optional} containing the parsed options if any logging telemetry property is
+   *     present and non-blank, or {@link Optional#empty()} otherwise.
+   * @throws NullPointerException if {@code analyticsCoreOptions} or {@code prefix} is {@code null}.
+   */
   public static Optional<LoggingTelemetryOptions> createFromOptions(
       Map<String, String> analyticsCoreOptions, String prefix) {
+    checkNotNull(analyticsCoreOptions, "analyticsCoreOptions cannot be null");
+    checkNotNull(prefix, "prefix cannot be null");
     Optional<String> enabled =
         ConfigurationUtil.getTrimmedValue(
             analyticsCoreOptions, prefix + LOGGING_TELEMETRY_ENABLED_KEY);

@@ -16,6 +16,7 @@
 package com.google.cloud.gcs.analyticscore.common.telemetry;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.HashMap;
 import java.util.Locale;
@@ -148,5 +149,28 @@ class LoggingTelemetryOptionsTest {
     } finally {
       Locale.setDefault(previousLocale);
     }
+  }
+
+  @Test
+  void createFromOptions_nullOptions_throwsNullPointerException() {
+    NullPointerException exception =
+        assertThrows(
+            NullPointerException.class,
+            () -> LoggingTelemetryOptions.createFromOptions(null, "prefix."));
+
+    assertThat(exception).hasMessageThat().isEqualTo("analyticsCoreOptions cannot be null");
+  }
+
+  @Test
+  void createFromOptions_nullPrefix_throwsNullPointerException() {
+    Map<String, String> options = new HashMap<>();
+    options.put("nulltelemetry.logging.enabled", "true");
+
+    NullPointerException exception =
+        assertThrows(
+            NullPointerException.class,
+            () -> LoggingTelemetryOptions.createFromOptions(options, null));
+
+    assertThat(exception).hasMessageThat().isEqualTo("prefix cannot be null");
   }
 }
