@@ -207,6 +207,7 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
       throws IOException {
     GcsItemId selfPlaceholder = initialSelfPlaceholder;
     GcsClientOptions clientOptions = fileSystemOptions.getGcsClientOptions();
+    DeleteUtil.DeleteRetryBudget retryBudget = new DeleteUtil.DeleteRetryBudget();
     try (BatchExecutor batchExecutor = new BatchExecutor(clientOptions.getBatchThreads())) {
       List<GcsItemId> nestedDirPlaceholders = new ArrayList<>();
       GcsListOptions listOptions = DeleteUtil.DELETE_LIST_OPTIONS;
@@ -221,7 +222,8 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
           GcsItemId targetId = DeleteUtil.itemIdWithPositiveGeneration(item);
           (targetId.isDirectory() ? nestedDirPlaceholders : fileIds).add(targetId);
         }
-        DeleteUtil.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, prefixId, fileIds);
+        DeleteUtil.queueObjectDeletes(
+            gcsClient, clientOptions, batchExecutor, prefixId, fileIds, retryBudget);
         if (!page.hasNextPage()) {
           break;
         }
@@ -234,7 +236,8 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
 
       for (List<GcsItemId> level : DeleteUtil.groupByDepthDescending(nestedDirPlaceholders)) {
         DeleteUtil.checkNotInterrupted(prefixId);
-        DeleteUtil.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, prefixId, level);
+        DeleteUtil.queueObjectDeletes(
+            gcsClient, clientOptions, batchExecutor, prefixId, level, retryBudget);
         batchExecutor.awaitRequestsCompletion();
       }
     }

@@ -113,6 +113,26 @@ class GcsPrefetchOptionsTest {
   }
 
   @Test
+  void createFromOptions_nullOptions_throwsNullPointerException() {
+    NullPointerException exception =
+        assertThrows(
+            NullPointerException.class, () -> GcsPrefetchOptions.createFromOptions(null, "gcs."));
+
+    assertThat(exception).hasMessageThat().isEqualTo("analyticsCoreOptions cannot be null");
+  }
+
+  @Test
+  void createFromOptions_nullPrefix_throwsNullPointerException() {
+    Map<String, String> options = Map.of(GcsPrefetchOptions.ENABLED_KEY, "true");
+
+    NullPointerException exception =
+        assertThrows(
+            NullPointerException.class, () -> GcsPrefetchOptions.createFromOptions(options, null));
+
+    assertThat(exception).hasMessageThat().isEqualTo("prefix cannot be null");
+  }
+
+  @Test
   void signatures_doNotExposeGuavaTypes() {
     ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(
         GcsPrefetchOptions.class, GcsPrefetchOptions.Builder.class);
