@@ -71,6 +71,8 @@ class GcsFileSystemImplRenameTest {
       GcsClientOptions.builder().setProjectId(TEST_PROJECT).build();
   private static final GcsFileSystemOptions TEST_GCS_FILESYSTEM_OPTIONS =
       testOptionsBuilder().build();
+  private static final GcsRenameOptions MOVE_INTO_EXISTING_DIRECTORY =
+      GcsRenameOptions.builder().setMoveIntoExistingDirectory(true).build();
 
   private static GcsFileSystemOptions.Builder testOptionsBuilder() {
     return GcsFileSystemOptions.builder()
@@ -111,6 +113,29 @@ class GcsFileSystemImplRenameTest {
     assertThrows(
         NullPointerException.class,
         () -> gcsFileSystem.rename(renameItemId("src.txt"), (GcsItemId) null));
+
+    verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  void rename_nullOptions_throwsNullPointerException() {
+    assertThrows(
+        NullPointerException.class,
+        () -> gcsFileSystem.rename(renameItemId("src.txt"), renameItemId("dst.txt"), null));
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            gcsFileSystem.rename(
+                URI.create("gs://" + TEST_BUCKET + "/src.txt"),
+                URI.create("gs://" + TEST_BUCKET + "/dst.txt"),
+                null));
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            gcsFileSystem.rename(
+                URI.create("gs://" + TEST_BUCKET + "/a?b.txt"),
+                URI.create("gs://" + TEST_BUCKET + "/dst.txt"),
+                null));
 
     verifyNoInteractions(mockClient);
   }
@@ -295,16 +320,38 @@ class GcsFileSystemImplRenameTest {
     verifyNoRenameMoves();
   }
 
-  @Test
-  void rename_directoryToRoot_throwsUnsupportedOperationException() throws IOException {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void rename_directoryToRoot_throwsUnsupportedOperationException(boolean moveIntoExistingDirectory)
+      throws IOException {
     stubRenameDefaults();
     stubRenameFlatDirectory("dir/", 1L);
+    GcsRenameOptions gcsRenameOptions =
+        GcsRenameOptions.builder().setMoveIntoExistingDirectory(moveIntoExistingDirectory).build();
 
     UnsupportedOperationException e =
         assertRenameThrows(
-            UnsupportedOperationException.class, renameItemId("dir/"), GcsItemId.ROOT);
+            UnsupportedOperationException.class,
+            renameItemId("dir/"),
+            GcsItemId.ROOT,
+            gcsRenameOptions);
 
     assertThat(e).hasMessageThat().contains("Cannot rename directory into root");
+    verifyNoRenameMoves();
+  }
+
+  @Test
+  void rename_dotSegmentLeafOntoExistingDirectory_defaultOptions_throwsFileAlreadyExists()
+      throws IOException {
+    stubRenameDefaults();
+    stubRenameFile("a/..", 2L);
+    stubRenameFlatDirectory("target/", 3L);
+
+    FileAlreadyExistsException e =
+        assertRenameThrows(
+            FileAlreadyExistsException.class, renameItemId("a/.."), renameItemId("target/"));
+
+    assertThat(e.getFile()).isEqualTo(renamePath("target/"));
     verifyNoRenameMoves();
   }
 
@@ -315,7 +362,11 @@ class GcsFileSystemImplRenameTest {
     stubRenameFlatDirectory("target/", 3L);
 
     IOException e =
-        assertRenameThrowsExactly(IOException.class, renameItemId("a/.."), renameItemId("target/"));
+        assertRenameThrowsExactly(
+            IOException.class,
+            renameItemId("a/.."),
+            renameItemId("target/"),
+            MOVE_INTO_EXISTING_DIRECTORY);
 
     assertThat(e).hasMessageThat().contains("invalid relative path");
     verifyNoRenameMoves();
@@ -328,9 +379,58 @@ class GcsFileSystemImplRenameTest {
     stubRenameFile("src.txt", 7L);
     stubRenameFlatDirectory("target/", 8L);
 
-    runRename(renameItemId("src.txt"), renameItemId(dst));
+    runRename(renameItemId("src.txt"), renameItemId(dst), MOVE_INTO_EXISTING_DIRECTORY);
 
     verifyRenameMove("src.txt", 7L, "target/src.txt");
+  }
+
+  @Test
+  void rename_fileOntoExistingDirectoryWithTrailingSlash_defaultOptions_throwsFileAlreadyExists()
+      throws IOException {
+    stubRenameDefaults();
+    stubRenameFile("src.txt", 7L);
+    stubRenameFlatDirectory("target/", 8L);
+
+    FileAlreadyExistsException e =
+        assertRenameThrows(
+            FileAlreadyExistsException.class, renameItemId("src.txt"), renameItemId("target/"));
+
+    assertThat(e.getFile()).isEqualTo(renamePath("target/"));
+    assertThat(e.getOtherFile()).isNull();
+    verifyNoRenameMoves();
+    verify(mockClient, never()).getGcsItemInfo(renameItemId("target/src.txt"));
+  }
+
+  @Test
+  void rename_fileOntoExistingDirectoryWithoutTrailingSlash_defaultOptions_throwsFileAlreadyExists()
+      throws IOException {
+    stubRenameDefaults();
+    stubRenameFile("src.txt", 7L);
+    stubRenameFlatDirectory("target/", 8L);
+
+    FileAlreadyExistsException e =
+        assertRenameThrows(
+            FileAlreadyExistsException.class, renameItemId("src.txt"), renameItemId("target"));
+
+    assertThat(e.getFile()).isEqualTo(renamePath("target"));
+    assertThat(e.getOtherFile()).isEqualTo(renamePath("target/"));
+    verifyNoRenameMoves();
+    verify(mockClient, never()).getGcsItemInfo(renameItemId("target/src.txt"));
+  }
+
+  @Test
+  void rename_fileOntoBucket_defaultOptions_throwsFileAlreadyExists() throws IOException {
+    stubRenameDefaults();
+    stubRenameFile("sub/nested.txt", 2L);
+
+    FileAlreadyExistsException e =
+        assertRenameThrows(
+            FileAlreadyExistsException.class, renameItemId("sub/nested.txt"), renameBucketId());
+
+    assertThat(e.getFile()).isEqualTo("gs://" + TEST_BUCKET);
+    assertThat(e.getOtherFile()).isNull();
+    verifyNoRenameMoves();
+    verify(mockClient, never()).getBucketInfo(any());
   }
 
   @Test
@@ -339,9 +439,60 @@ class GcsFileSystemImplRenameTest {
     stubRenameFlatDirectory("dir/", 10L);
     stubRenameFlatDirectory("target/", 11L);
 
-    runRename(renameItemId("dir/"), renameItemId("target/"));
+    runRename(renameItemId("dir/"), renameItemId("target/"), MOVE_INTO_EXISTING_DIRECTORY);
 
     verifyRenameMove("dir/", 10L, "target/dir/");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"target", "target/"})
+  void rename_directoryOntoExistingDirectory_defaultOptions_throwsFileAlreadyExists(String dst)
+      throws IOException {
+    stubRenameDefaults();
+    stubRenameFlatDirectory("dir/", 10L);
+    stubRenameFlatDirectory("target/", 11L);
+
+    FileAlreadyExistsException e =
+        assertRenameThrows(
+            FileAlreadyExistsException.class, renameItemId("dir/"), renameItemId(dst));
+
+    assertThat(e.getFile()).isEqualTo(renamePath("target/"));
+    assertThat(e.getOtherFile()).isNull();
+    verifyNoRenameMoves();
+    verify(mockClient, never()).listObjectsPage(any(), any());
+    verify(mockClient, never()).listFirstObjectWithPrefix(renameItemId("target/dir/"));
+  }
+
+  @Test
+  void rename_directoryOntoImplicitDirectory_defaultOptions_throwsFileAlreadyExists()
+      throws IOException {
+    stubRenameDefaults();
+    stubRenameFlatDirectory("dir/", 10L);
+    doReturn(Optional.of(renameObjectInfo("target/other.txt", 12L)))
+        .when(mockClient)
+        .listFirstObjectWithPrefix(renameItemId("target/"));
+
+    FileAlreadyExistsException e =
+        assertRenameThrows(
+            FileAlreadyExistsException.class, renameItemId("dir/"), renameItemId("target/"));
+
+    assertThat(e.getFile()).isEqualTo(renamePath("target/"));
+    verifyNoRenameMoves();
+    verify(mockClient, never()).listFirstObjectWithPrefix(renameItemId("target/dir/"));
+  }
+
+  @Test
+  void rename_directoryOntoBucket_defaultOptions_throwsFileAlreadyExists() throws IOException {
+    stubRenameDefaults();
+    stubRenameFlatDirectory("sub/final/", 10L);
+
+    FileAlreadyExistsException e =
+        assertRenameThrows(
+            FileAlreadyExistsException.class, renameItemId("sub/final/"), renameBucketId());
+
+    assertThat(e.getFile()).isEqualTo("gs://" + TEST_BUCKET);
+    verifyNoRenameMoves();
+    verify(mockClient, never()).getBucketInfo(any());
   }
 
   @Test
@@ -353,7 +504,7 @@ class GcsFileSystemImplRenameTest {
         .when(mockClient)
         .listFirstObjectWithPrefix(renameItemId("target/"));
 
-    runRename(renameItemId("dir/"), renameItemId("target/"));
+    runRename(renameItemId("dir/"), renameItemId("target/"), MOVE_INTO_EXISTING_DIRECTORY);
 
     // The only move goes to the child target/dir/, so nothing is moved onto target/ itself.
     verifyRenameMove("dir/", 10L, "target/dir/");
@@ -379,7 +530,7 @@ class GcsFileSystemImplRenameTest {
         .when(mockClient)
         .getBucketInfo(any());
 
-    runRename(renameItemId("sub/nested.txt"), renameBucketId());
+    runRename(renameItemId("sub/nested.txt"), renameBucketId(), MOVE_INTO_EXISTING_DIRECTORY);
 
     verifyRenameMove("sub/nested.txt", 2L, "nested.txt");
     verify(mockClient, never()).getBucketInfo(any());
@@ -390,7 +541,7 @@ class GcsFileSystemImplRenameTest {
     stubRenameDefaults();
     stubRenameFlatDirectory("sub/final/", 10L);
 
-    runRename(renameItemId("sub/final/"), renameBucketId());
+    runRename(renameItemId("sub/final/"), renameBucketId(), MOVE_INTO_EXISTING_DIRECTORY);
 
     verifyRenameMove("sub/final/", 10L, "final/");
   }
@@ -403,6 +554,45 @@ class GcsFileSystemImplRenameTest {
     runRename(renameItemId("src.txt"), renameItemId("dst.txt"));
 
     verify(mockClient, never()).getBucketInfo(any());
+  }
+
+  @Test
+  void rename_fileToItself_defaultOptions_isNoOp() throws IOException {
+    stubRenameDefaults();
+    stubRenameFile("a/f.txt", 4L);
+
+    runRename(renameItemId("a/f.txt"), renameItemId("a/f.txt"));
+
+    verifyNoRenameMoves();
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  @ParameterizedTest
+  @MethodSource("renameOntoOwnParentPaths")
+  void rename_itemOntoOwnParent_defaultOptions_throwsFileAlreadyExists(GcsItemId src, GcsItemId dst)
+      throws IOException {
+    stubRenameDefaults();
+    stubRenameFile("f.txt", 3L);
+    stubRenameFile("a/f.txt", 4L);
+    stubRenameFlatDirectory("a/d/", 5L);
+    lenient()
+        .doReturn(Optional.of(renamePlaceholderInfo("a/d/", 5L)))
+        .when(mockClient)
+        .listFirstObjectWithPrefix(renameItemId("a/"));
+
+    assertRenameThrows(FileAlreadyExistsException.class, src, dst);
+
+    verifyNoRenameMoves();
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  private static Stream<Arguments> renameOntoOwnParentPaths() {
+    return Stream.of(
+        Arguments.of(renameItemId("a/f.txt"), renameItemId("a")),
+        Arguments.of(renameItemId("a/f.txt"), renameItemId("a/")),
+        Arguments.of(renameItemId("f.txt"), renameBucketId()),
+        Arguments.of(renameItemId("a/d/"), renameItemId("a")),
+        Arguments.of(renameItemId("a/d/"), renameItemId("a/")));
   }
 
   @ParameterizedTest
@@ -419,7 +609,7 @@ class GcsFileSystemImplRenameTest {
         .when(mockClient)
         .listFirstObjectWithPrefix(renameItemId("a/"));
 
-    runRename(src, dst);
+    runRename(src, dst, MOVE_INTO_EXISTING_DIRECTORY);
 
     verifyNoRenameMoves();
     verify(mockClient, never()).createEmptyObject(any());
@@ -437,26 +627,41 @@ class GcsFileSystemImplRenameTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"dir, dir", "dir, dir/", "dir/, dir", "dir/, dir/"})
-  void rename_directoryToItself_throwsIOException(String src, String dst) throws IOException {
+  @CsvSource({
+    "dir, dir, false",
+    "dir, dir/, false",
+    "dir/, dir, false",
+    "dir/, dir/, false",
+    "dir/, dir/, true"
+  })
+  void rename_directoryToItself_throwsIOException(
+      String src, String dst, boolean moveIntoExistingDirectory) throws IOException {
     stubRenameDefaults();
     stubRenameFlatDirectory("dir/", 10L);
+    GcsRenameOptions gcsRenameOptions =
+        GcsRenameOptions.builder().setMoveIntoExistingDirectory(moveIntoExistingDirectory).build();
 
     IOException e =
-        assertRenameThrowsExactly(IOException.class, renameItemId(src), renameItemId(dst));
+        assertRenameThrowsExactly(
+            IOException.class, renameItemId(src), renameItemId(dst), gcsRenameOptions);
 
     assertThat(e).hasMessageThat().contains("Rename dir to self is forbidden");
     verifyNoRenameMoves();
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"dir/sub", "dir/sub/"})
-  void rename_directoryIntoItsOwnSubdirectory_throwsIOException(String dst) throws IOException {
+  @CsvSource({"dir/sub, false", "dir/sub/, false", "dir/sub/, true"})
+  void rename_directoryIntoItsOwnSubdirectory_throwsIOException(
+      String dst, boolean moveIntoExistingDirectory) throws IOException {
     stubRenameDefaults();
     stubRenameFlatDirectory("dir/", 10L);
+    stubRenameFlatDirectory("dir/sub/", 11L);
+    GcsRenameOptions gcsRenameOptions =
+        GcsRenameOptions.builder().setMoveIntoExistingDirectory(moveIntoExistingDirectory).build();
 
     IOException e =
-        assertRenameThrowsExactly(IOException.class, renameItemId("dir/"), renameItemId(dst));
+        assertRenameThrowsExactly(
+            IOException.class, renameItemId("dir/"), renameItemId(dst), gcsRenameOptions);
 
     assertThat(e).hasMessageThat().contains("Rename to subdir is forbidden");
     verifyNoRenameMoves();
@@ -500,7 +705,10 @@ class GcsFileSystemImplRenameTest {
 
     FileAlreadyExistsException e =
         assertRenameThrows(
-            FileAlreadyExistsException.class, renameItemId("src.txt"), renameItemId("dst/"));
+            FileAlreadyExistsException.class,
+            renameItemId("src.txt"),
+            renameItemId("dst/"),
+            MOVE_INTO_EXISTING_DIRECTORY);
 
     assertThat(e.getFile()).isEqualTo(renamePath("dst/src.txt"));
     verifyNoRenameMoves();
@@ -516,7 +724,10 @@ class GcsFileSystemImplRenameTest {
 
     FileAlreadyExistsException e =
         assertRenameThrows(
-            FileAlreadyExistsException.class, renameItemId("item"), renameItemId("dst/"));
+            FileAlreadyExistsException.class,
+            renameItemId("item"),
+            renameItemId("dst/"),
+            MOVE_INTO_EXISTING_DIRECTORY);
 
     assertThat(e.getFile()).isEqualTo(renamePath("dst/item"));
     assertThat(e.getOtherFile()).isEqualTo(renamePath("dst/item/"));
@@ -533,7 +744,10 @@ class GcsFileSystemImplRenameTest {
 
     FileAlreadyExistsException e =
         assertRenameThrows(
-            FileAlreadyExistsException.class, renameItemId("src/"), renameItemId("dst/"));
+            FileAlreadyExistsException.class,
+            renameItemId("src/"),
+            renameItemId("dst/"),
+            MOVE_INTO_EXISTING_DIRECTORY);
 
     assertThat(e.getFile()).isEqualTo(renamePath("dst/src/"));
     verifyNoRenameMoves();
@@ -550,7 +764,10 @@ class GcsFileSystemImplRenameTest {
 
     FileAlreadyExistsException e =
         assertRenameThrows(
-            FileAlreadyExistsException.class, renameItemId("src/"), renameItemId("dst/"));
+            FileAlreadyExistsException.class,
+            renameItemId("src/"),
+            renameItemId("dst/"),
+            MOVE_INTO_EXISTING_DIRECTORY);
 
     assertThat(e.getFile()).isEqualTo(renamePath("dst/src/"));
     assertThat(e.getOtherFile()).isEqualTo(renamePath("dst/src"));
@@ -582,7 +799,7 @@ class GcsFileSystemImplRenameTest {
     stubRenameFlatDirectory("foo/", 21L);
     stubRenameFile("foo", 20L);
 
-    runRename(renameItemId("srcDir/"), renameItemId("foo/"));
+    runRename(renameItemId("srcDir/"), renameItemId("foo/"), MOVE_INTO_EXISTING_DIRECTORY);
 
     verifyRenameMove("srcDir/", 10L, "foo/srcDir/");
   }
@@ -694,9 +911,87 @@ class GcsFileSystemImplRenameTest {
     stubRenameHnsFolder("src/");
     stubRenameHnsFolder("target/");
 
-    runRename(renameHnsItemId("src/"), renameHnsItemId("target/"));
+    runRename(renameHnsItemId("src/"), renameHnsItemId("target/"), MOVE_INTO_EXISTING_DIRECTORY);
 
     verify(mockClient).renameFolder(renameHnsItemId("src/"), renameHnsItemId("target/src/"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"target", "target/"})
+  void rename_hnsDirectoryOntoExistingFolder_defaultOptions_throwsFileAlreadyExists(String dst)
+      throws IOException {
+    stubRenameDefaults();
+    stubRenameHnsBucket();
+    stubRenameHnsFolder("src/");
+    stubRenameHnsFolder("target");
+    stubRenameHnsFolder("target/");
+
+    FileAlreadyExistsException e =
+        assertRenameThrows(
+            FileAlreadyExistsException.class, renameHnsItemId("src/"), renameHnsItemId(dst));
+
+    assertThat(e.getFile()).isEqualTo(renameHnsPath("target/"));
+    assertThat(e.getOtherFile()).isNull();
+    verifyNoRenameMoves();
+    verify(mockClient, never()).getFolderInfo(renameHnsItemId("target/src/"));
+  }
+
+  @Test
+  void rename_hnsFileOntoExistingFolderWithTrailingSlash_defaultOptions_throwsFileAlreadyExists()
+      throws IOException {
+    stubRenameDefaults();
+    stubRenameHnsBucket();
+    lenient()
+        .doReturn(
+            GcsItemInfo.builder()
+                .setItemId(renameItemIdWithGen(HNS_RENAME_BUCKET, "src.txt", 7L))
+                .setSize(16L)
+                .setContentGeneration(7L)
+                .setItemType(GcsItemInfo.ItemType.OBJECT)
+                .build())
+        .when(mockClient)
+        .getGcsItemInfo(renameHnsItemId("src.txt"));
+    stubRenameHnsFolder("target/");
+
+    FileAlreadyExistsException e =
+        assertRenameThrows(
+            FileAlreadyExistsException.class,
+            renameHnsItemId("src.txt"),
+            renameHnsItemId("target/"));
+
+    assertThat(e.getFile()).isEqualTo(renameHnsPath("target/"));
+    assertThat(e.getOtherFile()).isNull();
+    verifyNoRenameMoves();
+    verify(mockClient, never()).getGcsItemInfo(renameHnsItemId("target/src.txt"));
+  }
+
+  @Test
+  void rename_hnsFileOntoExistingFolderWithoutTrailingSlash_defaultOptions_throwsFileAlreadyExists()
+      throws IOException {
+    stubRenameDefaults();
+    stubRenameHnsBucket();
+    lenient()
+        .doReturn(
+            GcsItemInfo.builder()
+                .setItemId(renameItemIdWithGen(HNS_RENAME_BUCKET, "src.txt", 7L))
+                .setSize(16L)
+                .setContentGeneration(7L)
+                .setItemType(GcsItemInfo.ItemType.OBJECT)
+                .build())
+        .when(mockClient)
+        .getGcsItemInfo(renameHnsItemId("src.txt"));
+    stubRenameHnsFolder("target");
+
+    FileAlreadyExistsException e =
+        assertRenameThrows(
+            FileAlreadyExistsException.class,
+            renameHnsItemId("src.txt"),
+            renameHnsItemId("target"));
+
+    assertThat(e.getFile()).isEqualTo(renameHnsPath("target"));
+    assertThat(e.getOtherFile()).isEqualTo(renameHnsPath("target/"));
+    verifyNoRenameMoves();
+    verify(mockClient, never()).getGcsItemInfo(renameHnsItemId("target/src.txt"));
   }
 
   @Test
@@ -710,7 +1005,10 @@ class GcsFileSystemImplRenameTest {
 
     FileAlreadyExistsException e =
         assertRenameThrows(
-            FileAlreadyExistsException.class, renameHnsItemId("src/"), renameHnsItemId("target/"));
+            FileAlreadyExistsException.class,
+            renameHnsItemId("src/"),
+            renameHnsItemId("target/"),
+            MOVE_INTO_EXISTING_DIRECTORY);
 
     assertThat(e.getFile()).isEqualTo(renameHnsPath("target/src/"));
     verifyNoRenameMoves();
@@ -1079,7 +1377,7 @@ class GcsFileSystemImplRenameTest {
         .when(mockClient)
         .getGcsItemInfo(renameItemId("target/staging"));
 
-    runRename(renameItemId("staging/"), renameItemId("target/"));
+    runRename(renameItemId("staging/"), renameItemId("target/"), MOVE_INTO_EXISTING_DIRECTORY);
 
     verifyRenameMove("staging/", 10L, "target/staging/");
   }
@@ -1126,7 +1424,10 @@ class GcsFileSystemImplRenameTest {
 
     AccessDeniedException thrown =
         assertRenameThrows(
-            AccessDeniedException.class, renameItemId("staging/"), renameItemId("target/"));
+            AccessDeniedException.class,
+            renameItemId("staging/"),
+            renameItemId("target/"),
+            MOVE_INTO_EXISTING_DIRECTORY);
 
     assertThat(thrown).isSameInstanceAs(denied);
     verifyNoRenameMoves();
@@ -1206,7 +1507,7 @@ class GcsFileSystemImplRenameTest {
 
   @Test
   void
-      rename_flatDirectoryRetryAfterPartialFailureIntoMissingDst_nestsRemainingObjectsUnderDstLeaf()
+      rename_flatDirectoryRetryAfterPartialFailureIntoMissingDst_defaultOptions_throwsFileAlreadyExists()
           throws IOException {
     Map<String, GcsItemInfo> objects = new LinkedHashMap<>();
     objects.put("src/", renamePlaceholderInfo("src/", 1L));
@@ -1225,9 +1526,45 @@ class GcsFileSystemImplRenameTest {
       assertThat(objects.keySet())
           .containsExactly("dst/", "dst/a.txt", "src/b.txt", "src/_SUCCESS");
 
-      // Retrying with the same (src, dst) sees dst/ as an existing directory and nests the
-      // remaining objects (including markers) under dst/src/.
-      fs.rename(renameItemId("src/"), renameItemId("dst/"));
+      // With default exact-target semantics, retrying sees dst/ already exists and fails fast
+      // before moving any remaining objects or markers.
+      FileAlreadyExistsException retryFailure =
+          assertThrows(
+              FileAlreadyExistsException.class,
+              () -> fs.rename(renameItemId("src/"), renameItemId("dst/")));
+      assertThat(retryFailure.getFile()).isEqualTo(renamePath("dst/"));
+    }
+
+    assertThat(objects.keySet()).containsExactly("dst/", "dst/a.txt", "src/b.txt", "src/_SUCCESS");
+  }
+
+  @Test
+  void
+      rename_flatDirectoryRetryAfterPartialFailureIntoMissingDst_nestsRemainingObjectsUnderDstLeaf()
+          throws IOException {
+    Map<String, GcsItemInfo> objects = new LinkedHashMap<>();
+    objects.put("src/", renamePlaceholderInfo("src/", 1L));
+    objects.put("src/a.txt", renameObjectInfo("src/a.txt", 2L));
+    objects.put("src/b.txt", renameObjectInfo("src/b.txt", 3L));
+    objects.put("src/_SUCCESS", renameObjectInfo("src/_SUCCESS", 4L));
+    AtomicBoolean failFirstB = new AtomicBoolean(true);
+    stubStatefulFlatObjects(objects, "src/b.txt", failFirstB);
+
+    GcsFileSystemOptions options = renameOptions().setMarkerFilePattern("_SUCCESS").build();
+    try (GcsFileSystemImpl fs = newRenameFs(options)) {
+      IOException firstFailure =
+          assertThrows(
+              IOException.class,
+              () ->
+                  fs.rename(
+                      renameItemId("src/"), renameItemId("dst/"), MOVE_INTO_EXISTING_DIRECTORY));
+      assertThat(firstFailure).hasMessageThat().contains("transient move failure");
+      assertThat(objects.keySet())
+          .containsExactly("dst/", "dst/a.txt", "src/b.txt", "src/_SUCCESS");
+
+      // With moveIntoExistingDirectory enabled, retrying with the same (src, dst) sees dst/ as an
+      // existing directory and nests the remaining objects (including markers) under dst/src/.
+      fs.rename(renameItemId("src/"), renameItemId("dst/"), MOVE_INTO_EXISTING_DIRECTORY);
     }
 
     assertThat(objects.keySet())
@@ -1245,13 +1582,18 @@ class GcsFileSystemImplRenameTest {
     stubStatefulFlatObjects(objects, "src/b.txt", failFirstB);
 
     try (GcsFileSystemImpl fs = newRenameFs(renameOptions().build())) {
-      assertThrows(IOException.class, () -> fs.rename(renameItemId("src/"), renameItemId("dst/")));
+      assertThrows(
+          IOException.class,
+          () ->
+              fs.rename(renameItemId("src/"), renameItemId("dst/"), MOVE_INTO_EXISTING_DIRECTORY));
       assertThat(objects.keySet()).containsExactly("src/b.txt", "dst/src/a.txt");
 
       FileAlreadyExistsException retryFailure =
           assertThrows(
               FileAlreadyExistsException.class,
-              () -> fs.rename(renameItemId("src/"), renameItemId("dst/")));
+              () ->
+                  fs.rename(
+                      renameItemId("src/"), renameItemId("dst/"), MOVE_INTO_EXISTING_DIRECTORY));
       assertThat(retryFailure.getFile()).isEqualTo(renamePath("dst/src/"));
     }
 
@@ -1275,7 +1617,7 @@ class GcsFileSystemImplRenameTest {
     stubRenameFile("src.txt", 7L);
     stubRenameFlatDirectory("target/", 8L);
 
-    runRename(renameItemId("src.txt"), renameItemId("target/"));
+    runRename(renameItemId("src.txt"), renameItemId("target/"), MOVE_INTO_EXISTING_DIRECTORY);
 
     verifyRenameMove("src.txt", 7L, "target/src.txt");
     verify(mockClient, times(1)).getBucketProperties(TEST_BUCKET);
@@ -1481,6 +1823,13 @@ class GcsFileSystemImplRenameTest {
     runRename(renameOptions().build(), src, dst);
   }
 
+  private void runRename(GcsItemId src, GcsItemId dst, GcsRenameOptions gcsRenameOptions)
+      throws IOException {
+    try (GcsFileSystemImpl fs = newRenameFs(renameOptions().build())) {
+      fs.rename(src, dst, gcsRenameOptions);
+    }
+  }
+
   private void runRename(GcsFileSystemOptions options, GcsItemId src, GcsItemId dst)
       throws IOException {
     try (GcsFileSystemImpl fs = newRenameFs(options)) {
@@ -1496,11 +1845,25 @@ class GcsFileSystemImplRenameTest {
     }
   }
 
+  private <T extends Throwable> T assertRenameThrows(
+      Class<T> expectedType, GcsItemId src, GcsItemId dst, GcsRenameOptions gcsRenameOptions) {
+    try (GcsFileSystemImpl fs = newRenameFs(renameOptions().build())) {
+      return assertThrows(expectedType, () -> fs.rename(src, dst, gcsRenameOptions));
+    }
+  }
+
   /** Like {@link #assertRenameThrows}, but a subclass of {@code expectedType} does not pass. */
   private <T extends Throwable> T assertRenameThrowsExactly(
       Class<T> expectedType, GcsItemId src, GcsItemId dst) {
     try (GcsFileSystemImpl fs = newRenameFs(renameOptions().build())) {
       return assertThrowsExactly(expectedType, () -> fs.rename(src, dst));
+    }
+  }
+
+  private <T extends Throwable> T assertRenameThrowsExactly(
+      Class<T> expectedType, GcsItemId src, GcsItemId dst, GcsRenameOptions gcsRenameOptions) {
+    try (GcsFileSystemImpl fs = newRenameFs(renameOptions().build())) {
+      return assertThrowsExactly(expectedType, () -> fs.rename(src, dst, gcsRenameOptions));
     }
   }
 

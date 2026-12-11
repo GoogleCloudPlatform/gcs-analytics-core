@@ -1716,9 +1716,18 @@ class GcsFileSystemImplIntegrationTest {
         assertThat(storage.get(BlobId.of(bucket, src))).isNull();
         assertThat(storage.readAllBytes(BlobId.of(bucket, renamed))).isEqualTo(TEST_FILE_CONTENT);
 
+        GcsRenameOptions moveIntoExistingDir =
+                GcsRenameOptions.builder().setMoveIntoExistingDirectory(true).build();
+        assertThrows(
+                FileAlreadyExistsException.class,
+                () ->
+                        gcsFileSystem.rename(
+                                URI.create("gs://" + bucket + "/" + renamed),
+                                URI.create("gs://" + bucket + "/" + targetDir)));
         gcsFileSystem.rename(
                 URI.create("gs://" + bucket + "/" + renamed),
-                URI.create("gs://" + bucket + "/" + targetDir));
+                URI.create("gs://" + bucket + "/" + targetDir),
+                moveIntoExistingDir);
         assertThat(storage.get(BlobId.of(bucket, renamed))).isNull();
         assertThat(storage.readAllBytes(BlobId.of(bucket, movedInDir)))
                 .isEqualTo(TEST_FILE_CONTENT);
@@ -1850,9 +1859,18 @@ class GcsFileSystemImplIntegrationTest {
         assertThat(storage.readAllBytes(BlobId.of(bucket, renamedFile)))
                 .isEqualTo(TEST_FILE_CONTENT);
 
+        GcsRenameOptions moveIntoExistingDir =
+                GcsRenameOptions.builder().setMoveIntoExistingDirectory(true).build();
+        assertThrows(
+                FileAlreadyExistsException.class,
+                () ->
+                        gcsFileSystem.rename(
+                                URI.create("gs://" + bucket + "/" + renamedFile),
+                                URI.create("gs://" + bucket + "/" + targetFolder)));
         gcsFileSystem.rename(
                 URI.create("gs://" + bucket + "/" + renamedFile),
-                URI.create("gs://" + bucket + "/" + targetFolder));
+                URI.create("gs://" + bucket + "/" + targetFolder),
+                moveIntoExistingDir);
         assertThat(storage.readAllBytes(BlobId.of(bucket, targetFolder + "file-renamed.txt")))
                 .isEqualTo(TEST_FILE_CONTENT);
 

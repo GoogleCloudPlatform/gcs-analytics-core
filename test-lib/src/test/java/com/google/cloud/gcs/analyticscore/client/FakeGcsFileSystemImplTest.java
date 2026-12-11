@@ -167,9 +167,21 @@ class FakeGcsFileSystemImplTest {
     putBlob(bucket, "target/");
     putBlob(bucket, "target/b.txt");
 
+    GcsRenameOptions moveIntoExistingDir =
+        GcsRenameOptions.builder().setMoveIntoExistingDirectory(true).build();
     try (FakeGcsFileSystemImpl fakeFileSystem = newFakeFileSystem()) {
+      assertThrows(
+          FileAlreadyExistsException.class,
+          () ->
+              fakeFileSystem.rename(
+                  URI.create("gs://" + bucket + "/a.txt"),
+                  URI.create("gs://" + bucket + "/target/")));
+      assertThat(FakeGcsClientImpl.storage.get(BlobId.of(bucket, "a.txt"))).isNotNull();
+
       fakeFileSystem.rename(
-          URI.create("gs://" + bucket + "/a.txt"), URI.create("gs://" + bucket + "/target/"));
+          URI.create("gs://" + bucket + "/a.txt"),
+          URI.create("gs://" + bucket + "/target/"),
+          moveIntoExistingDir);
       assertThat(FakeGcsClientImpl.storage.get(BlobId.of(bucket, "a.txt"))).isNull();
       assertThat(FakeGcsClientImpl.storage.get(BlobId.of(bucket, "target/a.txt"))).isNotNull();
 
@@ -178,7 +190,8 @@ class FakeGcsFileSystemImplTest {
           () ->
               fakeFileSystem.rename(
                   URI.create("gs://" + bucket + "/b.txt"),
-                  URI.create("gs://" + bucket + "/target/")));
+                  URI.create("gs://" + bucket + "/target/"),
+                  moveIntoExistingDir));
       assertThat(FakeGcsClientImpl.storage.get(BlobId.of(bucket, "b.txt"))).isNotNull();
     }
   }
@@ -238,8 +251,18 @@ class FakeGcsFileSystemImplTest {
       hnsFs.mkdirs(URI.create("gs://" + bucket + "/target/"));
       putBlob(bucket, "src/nested/data.txt");
 
+      GcsRenameOptions moveIntoExistingDir =
+          GcsRenameOptions.builder().setMoveIntoExistingDirectory(true).build();
+      assertThrows(
+          FileAlreadyExistsException.class,
+          () ->
+              hnsFs.rename(
+                  URI.create("gs://" + bucket + "/src/"),
+                  URI.create("gs://" + bucket + "/target/")));
       hnsFs.rename(
-          URI.create("gs://" + bucket + "/src/"), URI.create("gs://" + bucket + "/target/"));
+          URI.create("gs://" + bucket + "/src/"),
+          URI.create("gs://" + bucket + "/target/"),
+          moveIntoExistingDir);
 
       assertThrows(
           FileNotFoundException.class,

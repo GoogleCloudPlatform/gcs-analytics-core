@@ -511,16 +511,6 @@ class GcsFileSystemOptionsTest {
     assertThat(cleared.getMarkerFilePattern()).isEmpty();
   }
 
-  @Test
-  void toBuilder_clearMarkerFilePattern_clearsPattern() {
-    GcsFileSystemOptions options =
-        GcsFileSystemOptions.builder().setMarkerFilePattern("_SUCCESS").build();
-
-    GcsFileSystemOptions cleared = options.toBuilder().clearMarkerFilePattern().build();
-
-    assertThat(cleared.getMarkerFilePattern()).isEmpty();
-  }
-
   @ParameterizedTest
   @ValueSource(strings = {"[unclosed", "_SUCCESS)(_DONE", "(?x)_SUCCESS # comment", "\\Q_SUCCESS"})
   void builder_invalidMarkerFilePattern_throwsPatternSyntaxExceptionOnBuild(String invalidPattern) {

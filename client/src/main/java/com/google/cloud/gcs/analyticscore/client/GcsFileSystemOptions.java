@@ -289,11 +289,6 @@ public abstract class GcsFileSystemOptions {
       return setRawMarkerFilePattern(trimmed.isEmpty() ? null : trimmed);
     }
 
-    /** Clears any configured marker file pattern. */
-    public Builder clearMarkerFilePattern() {
-      return setRawMarkerFilePattern(null);
-    }
-
     public abstract Builder setMetadataLookupParallelEnabled(
         boolean isMetadataLookupParallelEnabled);
 

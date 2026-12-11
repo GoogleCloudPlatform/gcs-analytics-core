@@ -597,9 +597,10 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   }
 
   @Override
-  public void rename(GcsItemId src, GcsItemId dst) throws IOException {
+  public void rename(GcsItemId src, GcsItemId dst, GcsRenameOptions options) throws IOException {
     checkNotNull(src, "src should not be null");
     checkNotNull(dst, "dst should not be null");
+    checkNotNull(options, "options should not be null");
     validateRenameArguments(src, dst);
 
     GcsItemId srcLookupId = UriUtil.withoutContentGeneration(src);
@@ -614,7 +615,8 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
     GcsItemId srcId = UriUtil.withoutContentGeneration(metadata.srcInfo.getItemInfo().getItemId());
     boolean srcIsDir = isDirectory(metadata.srcInfo.getItemInfo());
-    GcsItemId resolvedDst = resolveRenameDestination(srcId, srcIsDir, metadata);
+    GcsItemId resolvedDst =
+        resolveRenameDestination(srcId, srcIsDir, dstLookupId, metadata, options);
 
     if (srcId.equals(resolvedDst)) {
       return;
@@ -640,8 +642,8 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   }
 
   /**
-   * Checks the arguments of {@link #rename(GcsItemId, GcsItemId)} that can be checked without a
-   * request.
+   * Checks the arguments of {@link #rename(GcsItemId, GcsItemId, GcsRenameOptions)} that can be
+   * checked without a request.
    */
   private static void validateRenameArguments(GcsItemId src, GcsItemId dst) throws IOException {
     checkArgument(!src.isRoot(), "Root path cannot be renamed.");
@@ -786,8 +788,14 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   }
 
   private GcsItemId resolveRenameDestination(
-      GcsItemId srcId, boolean srcIsDir, RenameMetadata metadata) throws IOException {
+      GcsItemId srcId,
+      boolean srcIsDir,
+      GcsItemId requestedDstId,
+      RenameMetadata metadata,
+      GcsRenameOptions options)
+      throws IOException {
     GcsItemId dstId = metadata.dstId;
+    boolean moveIntoExistingDirectory = options.isMoveIntoExistingDirectory();
     if (srcIsDir) {
       UriUtil.validateDirectoryItemId(srcId);
       if (UriUtil.hasDotSegment(srcId.getObjectName().get())) {
@@ -833,6 +841,12 @@ public class GcsFileSystemImpl implements GcsFileSystem {
           throw new UnsupportedOperationException(
               "Cannot rename directory into root: " + UriUtil.getStringPath(srcId));
         }
+        if (!moveIntoExistingDirectory) {
+          throw new FileAlreadyExistsException(
+              UriUtil.getStringPath(dstDirId),
+              null,
+              "Cannot rename because destination already exists");
+        }
         return RenameUtil.resolveChildId(dstDirId, srcLeafName, srcId, /* isDirectory= */ true);
       }
       return dstDirId;
@@ -842,6 +856,16 @@ public class GcsFileSystemImpl implements GcsFileSystem {
       if (!metadata.dstExists) {
         throw new FileNotFoundException(
             "Cannot rename because path does not exist: " + UriUtil.getStringPath(dstId));
+      }
+      if (!moveIntoExistingDirectory) {
+        if (requestedDstId.equals(dstId)) {
+          throw new FileAlreadyExistsException(
+              UriUtil.getStringPath(dstId),
+              null,
+              "Cannot rename because destination already exists");
+        }
+        throw GcsExceptionUtil.createFileAlreadyExistsException(
+            requestedDstId, dstId, "Cannot rename because destination already exists");
       }
       return RenameUtil.resolveChildId(dstId, srcLeafName, srcId, /* isDirectory= */ false);
     }
