@@ -89,20 +89,6 @@ public final class GcsCredentialsFactory {
   }
 
   /**
-   * Deprecated alias for {@link #enableBasicProxyTunnelingIfConfigured(GcsAuthOptions)}.
-   *
-   * <p>This method no longer installs a JVM-wide default {@link java.net.Authenticator}; proxy
-   * credentials are scoped per {@link HttpTransport} instance in {@link GcsHttpTransportFactory}.
-   *
-   * @param options The authentication options that may hold proxy credentials.
-   * @deprecated Use {@link #enableBasicProxyTunnelingIfConfigured(GcsAuthOptions)} instead.
-   */
-  @Deprecated
-  public static void installProxyCredentialsIfConfigured(GcsAuthOptions options) {
-    enableBasicProxyTunnelingIfConfigured(options);
-  }
-
-  /**
    * Creates a {@link Credentials} instance according to the specified {@link GcsAuthOptions}.
    *
    * <p>First enables Basic HTTPS proxy tunneling if proxy credentials are configured; see {@link

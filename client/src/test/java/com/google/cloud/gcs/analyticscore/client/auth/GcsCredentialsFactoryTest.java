@@ -504,17 +504,6 @@ class GcsCredentialsFactoryTest {
 
   @Test
   void
-      enableBasicProxyTunnelingIfConfigured_withProxyCredentials_leavesDefaultAuthenticatorUnchanged() {
-    Authenticator sentinelAuthenticator = new Authenticator() {};
-    Authenticator.setDefault(sentinelAuthenticator);
-
-    GcsCredentialsFactory.enableBasicProxyTunnelingIfConfigured(proxyCredentialsOptions());
-
-    assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
-  }
-
-  @Test
-  void
       enableBasicProxyTunnelingIfConfigured_withoutProxyCredentials_leavesBasicTunnelingDisabled() {
     System.setProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY, "Basic");
 
@@ -524,35 +513,10 @@ class GcsCredentialsFactoryTest {
   }
 
   @Test
-  void
-      enableBasicProxyTunnelingIfConfigured_withoutProxyCredentials_leavesAuthenticatorUnchanged() {
-    Authenticator sentinelAuthenticator = new Authenticator() {};
-    Authenticator.setDefault(sentinelAuthenticator);
-
-    GcsCredentialsFactory.enableBasicProxyTunnelingIfConfigured(proxyWithoutCredentialsOptions());
-
-    assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
-  }
-
-  @Test
   void enableBasicProxyTunnelingIfConfigured_nullOptions_throwsNullPointerException() {
     assertThrows(
         NullPointerException.class,
         () -> GcsCredentialsFactory.enableBasicProxyTunnelingIfConfigured(null));
-  }
-
-  @Test
-  @SuppressWarnings("deprecation")
-  void
-      installProxyCredentialsIfConfigured_withProxyCredentials_enablesBasicTunnelingWithoutChangingDefaultAuthenticator() {
-    Authenticator sentinelAuthenticator = new Authenticator() {};
-    Authenticator.setDefault(sentinelAuthenticator);
-    System.setProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY, "Basic");
-
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(proxyCredentialsOptions());
-
-    assertThat(System.getProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY)).isEmpty();
-    assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
   }
 
   @Test
