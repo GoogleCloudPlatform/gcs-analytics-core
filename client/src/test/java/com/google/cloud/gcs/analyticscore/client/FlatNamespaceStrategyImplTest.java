@@ -55,6 +55,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 class FlatNamespaceStrategyImplTest {
 
@@ -666,7 +667,12 @@ class FlatNamespaceStrategyImplTest {
 
     try (BatchExecutor batchExecutor = new BatchExecutor(batchThreads)) {
       DeleteUtil.queueObjectDeletes(
-          mockClient, clientOptions, batchExecutor, createGcsItemId("dir/"), objectIds);
+          mockClient,
+          clientOptions,
+          batchExecutor,
+          createGcsItemId("dir/"),
+          objectIds,
+          new DeleteUtil.DeleteRetryBudget());
     }
 
     assertThat(batches).hasSize((objectCount + expectedBatchSize - 1) / expectedBatchSize);
@@ -699,10 +705,62 @@ class FlatNamespaceStrategyImplTest {
         () -> {
           try (BatchExecutor batchExecutor = new BatchExecutor(0)) {
             DeleteUtil.queueObjectDeletes(
-                mockClient, clientOptions, batchExecutor, createGcsItemId("dir/"), objectIds);
+                mockClient,
+                clientOptions,
+                batchExecutor,
+                createGcsItemId("dir/"),
+                objectIds,
+                new DeleteUtil.DeleteRetryBudget());
           }
         });
     assertThat(batches).hasSize(1);
+  }
+
+  @Test
+  void deleteDirectory_recursiveAcrossPagesAndNestedDirs_sharesRetryBudgetAcrossSlices()
+      throws IOException {
+    GcsClientImpl gcsClientImpl = mock(GcsClientImpl.class);
+    GcsItemId rootDir = createGcsItemIdWithGen("root/", 1L);
+    GcsItemInfo rootInfo = createPlaceholderInfo(rootDir);
+    GcsItemId fileA = createGcsItemIdWithGen("root/a.txt", 11L);
+    GcsItemId fileB = createGcsItemIdWithGen("root/b.txt", 12L);
+    GcsItemId fileC = createGcsItemIdWithGen("root/sub/c.txt", 13L);
+    GcsItemId nestedDir = createGcsItemIdWithGen("root/sub/", 14L);
+    when(gcsClientImpl.listObjectsPage(eq(createGcsItemId("root/")), any()))
+        .thenAnswer(
+            inv -> {
+              GcsListOptions listOptions = inv.getArgument(1);
+              if (listOptions.getPageToken().isEmpty()) {
+                return GcsListPage.<GcsItemInfo>builder()
+                    .setPrefixObject(rootInfo)
+                    .setItems(List.of(createObjectInfo(fileA), createObjectInfo(fileB)))
+                    .setNextPageToken("page-2")
+                    .build();
+              }
+              return GcsListPage.<GcsItemInfo>builder()
+                  .setItems(List.of(createObjectInfo(fileC), createPlaceholderInfo(nestedDir)))
+                  .build();
+            });
+    GcsClientOptions clientOptions =
+        GcsClientOptions.builder().setBatchThreads(0).setMaxRequestsPerBatch(2).build();
+    GcsFileSystemOptions fsOptions =
+        GcsFileSystemOptions.builder().setGcsClientOptions(clientOptions).build();
+    FlatNamespaceStrategyImpl strategyWithClientImpl =
+        new FlatNamespaceStrategyImpl(gcsClientImpl, fsOptions, Optional.empty());
+
+    strategyWithClientImpl.deleteDirectory(rootInfo, true);
+
+    ArgumentCaptor<DeleteUtil.DeleteRetryBudget> budgetCaptor =
+        ArgumentCaptor.forClass(DeleteUtil.DeleteRetryBudget.class);
+    verify(gcsClientImpl, times(3)).deleteObjects(any(), budgetCaptor.capture());
+    verify(gcsClientImpl, never()).deleteObjects(any());
+    verify(gcsClientImpl).deleteObject(rootDir);
+    List<DeleteUtil.DeleteRetryBudget> capturedBudgets = budgetCaptor.getAllValues();
+    assertThat(capturedBudgets).hasSize(3);
+    DeleteUtil.DeleteRetryBudget firstBudget = capturedBudgets.get(0);
+    assertThat(firstBudget).isNotNull();
+    assertThat(capturedBudgets.get(1)).isSameInstanceAs(firstBudget);
+    assertThat(capturedBudgets.get(2)).isSameInstanceAs(firstBudget);
   }
 
   @Test

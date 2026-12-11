@@ -17,8 +17,17 @@
 package com.google.cloud.gcs.analyticscore.client;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
+import java.io.IOException;
+import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 class DeleteUtilTest {
 
@@ -64,6 +73,50 @@ class DeleteUtilTest {
 
     assertThat(result).isEqualTo(itemId("dir/c.txt"));
     assertThat(result.getContentGeneration()).isEmpty();
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void queueObjectDeletes_withGcsClientImpl_sharesRetryBudgetAcrossSlices() throws IOException {
+    GcsClientImpl mockClient = mock(GcsClientImpl.class);
+    GcsClientOptions clientOptions =
+        GcsClientOptions.builder().setBatchThreads(0).setMaxRequestsPerBatch(2).build();
+    DeleteUtil.DeleteRetryBudget retryBudget = new DeleteUtil.DeleteRetryBudget();
+    GcsItemId f1 = itemId("dir/f1.txt", 11L);
+    GcsItemId f2 = itemId("dir/f2.txt", 12L);
+    GcsItemId f3 = itemId("dir/f3.txt", 13L);
+    GcsItemId f4 = itemId("dir/f4.txt", 14L);
+    List<GcsItemId> objectIds = List.of(f1, f2, f3, f4);
+
+    try (BatchExecutor batchExecutor = new BatchExecutor(0)) {
+      DeleteUtil.queueObjectDeletes(
+          mockClient, clientOptions, batchExecutor, itemId("dir/"), objectIds, retryBudget);
+      batchExecutor.awaitRequestsCompletion();
+    }
+
+    ArgumentCaptor<List<GcsItemId>> batchCaptor = ArgumentCaptor.forClass(List.class);
+    ArgumentCaptor<DeleteUtil.DeleteRetryBudget> budgetCaptor =
+        ArgumentCaptor.forClass(DeleteUtil.DeleteRetryBudget.class);
+    verify(mockClient, times(2)).deleteObjects(batchCaptor.capture(), budgetCaptor.capture());
+    verify(mockClient, never()).deleteObjects(any());
+    assertThat(batchCaptor.getAllValues()).containsExactly(List.of(f1, f2), List.of(f3, f4));
+    assertThat(budgetCaptor.getAllValues()).hasSize(2);
+    assertThat(budgetCaptor.getAllValues().get(0)).isSameInstanceAs(retryBudget);
+    assertThat(budgetCaptor.getAllValues().get(1)).isSameInstanceAs(retryBudget);
+  }
+
+  @Test
+  void queueObjectDeletes_nullRetryBudget_throwsNullPointerException() throws IOException {
+    GcsClient mockClient = mock(GcsClient.class);
+    GcsClientOptions clientOptions = GcsClientOptions.builder().setBatchThreads(0).build();
+
+    try (BatchExecutor batchExecutor = new BatchExecutor(0)) {
+      assertThrows(
+          NullPointerException.class,
+          () ->
+              DeleteUtil.queueObjectDeletes(
+                  mockClient, clientOptions, batchExecutor, itemId("dir/"), List.of(), null));
+    }
   }
 
   private static GcsItemId itemId(String objectName) {

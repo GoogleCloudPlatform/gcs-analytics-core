@@ -1437,21 +1437,37 @@ class GcsClientImpl implements GcsClient {
    * #deleteObject}.
    *
    * <p>A failed item of a batch is retried with {@link #deleteObject} only until one such retry has
-   * used up its retry budget on a retryable error (see {@link BatchDeleteFallback}). This cap
-   * applies to one call of this method: a caller that spreads its objects over several calls, as a
-   * recursive delete does, can spend one retry budget in each call.
+   * used up its retry budget on a retryable error (see {@link BatchDeleteFallback}). Direct calls
+   * to this method apply that cap per call; recursive deletes share a single {@link
+   * DeleteUtil.DeleteRetryBudget} across all their slices via {@link #deleteObjects(List,
+   * DeleteUtil.DeleteRetryBudget)}.
    */
   // TODO(https://github.com/googleapis/google-cloud-java/issues/12629): Storage#batch() does not
   // apply StorageOptions retry settings, and HttpStorageRpc passes null to
   // CensusHttpModule#getHttpRequestInitializer for batch requests (dropping HttpTransportOptions
   // timeouts and custom User-Agent on the outer POST /batch/storage/v1 envelope). Once fixed in
   // google-cloud-storage and cloud.libraries.bom.version in pom.xml is upgraded, remove the
-  // per-item retry fallback below and the Storage#batch() caveat in CONFIGURATION.md.
+  // per-item retry fallback below, the package-private deleteObjects(List,
+  // DeleteUtil.DeleteRetryBudget) overload, DeleteUtil.DeleteRetryBudget and its recursive-delete
+  // plumbing (DeleteUtil#queueObjectDeletes, FlatNamespaceStrategyImpl, and
+  // HierarchicalNamespaceStrategyImpl), and both the retry-budget fallback note and Storage#batch()
+  // caveat in CONFIGURATION.md.
   @Override
   public void deleteObjects(List<GcsItemId> itemIds) throws IOException {
     checkNotNull(itemIds, "itemIds must not be null");
+    deleteObjects(itemIds, new DeleteUtil.DeleteRetryBudget());
+  }
+
+  /**
+   * Like {@link #deleteObjects(List)}, sharing {@code retryBudget} across calls so that once one
+   * retried delete has used up its retry budget on a retryable error, remaining slices skip
+   * per-object fallback retries and send single-object chunks as one-item HTTP batches.
+   */
+  void deleteObjects(List<GcsItemId> itemIds, DeleteUtil.DeleteRetryBudget retryBudget)
+      throws IOException {
+    checkNotNull(retryBudget, "retryBudget must not be null");
     int maxBatchSize = clientOptions.getMaxRequestsPerBatch();
-    if (itemIds.size() < 2 || maxBatchSize <= 1 || !supportsBatchRequests()) {
+    if (itemIds.isEmpty() || maxBatchSize <= 1 || !supportsBatchRequests()) {
       GcsClient.super.deleteObjects(itemIds);
       return;
     }
@@ -1460,40 +1476,42 @@ class GcsClientImpl implements GcsClient {
       sourceOptionsByItem.add(deleteObjectOptions(itemId));
     }
     DeleteUtil.DeleteFailureCollector failures = new DeleteUtil.DeleteFailureCollector();
-    BatchDeleteFallback fallback = new BatchDeleteFallback();
+    BatchDeleteFallback fallback = new BatchDeleteFallback(retryBudget);
     for (int start = 0; start < itemIds.size(); start += maxBatchSize) {
       failures.checkNotInterrupted();
       int end = Math.min(start + maxBatchSize, itemIds.size());
-      List<StorageBatchResult<Boolean>> results = null;
-      StorageException batchFailure = null;
       // A chunk of one object is normally deleted on its own, so that the client library can retry
       // it. Once the retry budget is used up, it is sent as a batch of one instead: it is still
       // attempted once, but without another round of retries.
-      if (end - start > 1 || fallback.isRetryBudgetExhausted()) {
-        StorageBatch batch = storage.batch();
-        results = new ArrayList<>(end - start);
-        for (int i = start; i < end; i++) {
-          GcsItemId itemId = itemIds.get(i);
-          BlobId blobId = BlobId.of(itemId.getBucketName(), itemId.getObjectName().get());
-          results.add(batch.delete(blobId, sourceOptionsByItem.get(i)));
-        }
+      if (end - start == 1 && !fallback.isRetryBudgetExhausted()) {
+        GcsItemId itemId = itemIds.get(start);
         try {
-          batch.submit();
-        } catch (StorageException e) {
-          // The request failed as a whole: deletes left without a result are handled below.
-          batchFailure = e;
-          failures.checkNotInterrupted();
+          deleteObject(itemId);
+        } catch (IOException e) {
+          fallback.recordRetryFailure(itemId, e);
+          failures.record(e);
         }
+        continue;
+      }
+      StorageBatch batch = storage.batch();
+      List<StorageBatchResult<Boolean>> results = new ArrayList<>(end - start);
+      for (int i = start; i < end; i++) {
+        GcsItemId itemId = itemIds.get(i);
+        BlobId blobId = BlobId.of(itemId.getBucketName(), itemId.getObjectName().get());
+        results.add(batch.delete(blobId, sourceOptionsByItem.get(i)));
+      }
+      StorageException batchFailure = null;
+      try {
+        batch.submit();
+      } catch (StorageException e) {
+        // The request failed as a whole: deletes left without a result are handled below.
+        batchFailure = e;
+        failures.checkNotInterrupted();
       }
       fallback.startChunk();
       for (int i = start; i < end; i++) {
-        GcsItemId itemId = itemIds.get(i);
         try {
-          if (results == null) {
-            deleteObject(itemId);
-          } else {
-            fallback.handleResult(itemId, results.get(i - start), batchFailure);
-          }
+          fallback.handleResult(itemIds.get(i), results.get(i - start), batchFailure);
         } catch (IOException e) {
           failures.record(e);
         }
@@ -1506,19 +1524,34 @@ class GcsClientImpl implements GcsClient {
    * Resolves per-item outcomes of a submitted batch delete, retrying versioned retryable failures
    * via {@link #deleteObject(GcsItemId)} until a retryable fallback exhausts the retry budget, and
    * reporting any unretried whole-batch failure at most once per submitted chunk. One instance
-   * serves one {@link #deleteObjects} call, so the retry budget cap applies per call.
+   * serves one {@link #deleteObjects(List, DeleteUtil.DeleteRetryBudget)} call (keeping {@code
+   * batchFailureRecorded} local to that call), while {@code retryBudget} may be shared across the
+   * slices of a recursive delete.
    */
   private final class BatchDeleteFallback {
-    private boolean retryBudgetExhausted;
+    private final DeleteUtil.DeleteRetryBudget retryBudget;
     private boolean batchFailureRecorded;
+
+    BatchDeleteFallback(DeleteUtil.DeleteRetryBudget retryBudget) {
+      this.retryBudget = retryBudget;
+    }
 
     /** Returns whether a retried delete has used up its retry budget on a retryable error. */
     boolean isRetryBudgetExhausted() {
-      return retryBudgetExhausted;
+      return retryBudget.isExhausted();
     }
 
     void startChunk() {
       batchFailureRecorded = false;
+    }
+
+    void recordRetryFailure(GcsItemId itemId, IOException e) {
+      if (!Thread.currentThread().isInterrupted()
+          && itemId.getContentGeneration().isPresent()
+          && isRetryEnabled()
+          && isRetryableStorageFailure(e)) {
+        retryBudget.markExhausted();
+      }
     }
 
     void handleResult(
@@ -1545,9 +1578,7 @@ class GcsClientImpl implements GcsClient {
           deleteObject(itemId);
           return;
         } catch (IOException e) {
-          if (isRetryableStorageFailure(e)) {
-            retryBudgetExhausted = true;
-          }
+          recordRetryFailure(itemId, e);
           throw e;
         }
       }
@@ -1564,10 +1595,14 @@ class GcsClientImpl implements GcsClient {
     }
 
     private boolean canRetry(GcsItemId itemId, @Nullable StorageException error) {
-      return !retryBudgetExhausted
+      return !retryBudget.isExhausted()
           && itemId.getContentGeneration().isPresent()
-          && clientOptions.getGcsRetryOptions().getMaxAttempts().map(m -> m > 1).orElse(true)
+          && isRetryEnabled()
           && (error == null || error.isRetryable());
+    }
+
+    private boolean isRetryEnabled() {
+      return clientOptions.getGcsRetryOptions().getMaxAttempts().map(m -> m > 1).orElse(true);
     }
   }
 
