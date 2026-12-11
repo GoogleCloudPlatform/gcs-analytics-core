@@ -186,30 +186,19 @@ public abstract class GcsAuthOptions {
   }
 
   /**
-   * Parses an absolute URI.
-   *
-   * <p>{@link URI} accepts relative references such as {@code oauth2.googleapis.com/token}, so
-   * omitting the scheme is rejected here rather than at the first token refresh, where the failure
-   * no longer names the property that caused it.
+   * Parses a URI string.
    *
    * @param key The configuration key the value was read from, named in error messages.
    * @param value The URI string to parse.
    * @return The parsed URI.
-   * @throws IllegalArgumentException If the value is not a syntactically valid absolute URI.
+   * @throws IllegalArgumentException If the value is not a syntactically valid URI.
    */
   private static URI parseUri(String key, String value) {
-    URI uri;
     try {
-      uri = new URI(value);
+      return new URI(value);
     } catch (URISyntaxException e) {
       throw new IllegalArgumentException(String.format("%s=%s is not a valid URI", key, value), e);
     }
-    checkArgument(
-        uri.isAbsolute() && uri.getHost() != null,
-        "%s=%s must be an absolute URI, for example https://oauth2.googleapis.com/token",
-        key,
-        value);
-    return uri;
   }
 
   private static Duration parseTimeout(String key, String value) {
@@ -318,6 +307,7 @@ public abstract class GcsAuthOptions {
     GcsAuthOptions build(String prefix) {
       normalizeImpersonationServiceAccount();
       GcsAuthOptions options = autoBuild();
+      validateTokenServerUri(options, prefix);
       validateRequiredFields(options, prefix);
       validateTypeSpecificFieldsRequireAuthType(options, prefix);
       validateCredentialAccessBoundary(options, prefix);
@@ -327,6 +317,23 @@ public abstract class GcsAuthOptions {
     }
 
     abstract GcsAuthOptions autoBuild();
+
+    /**
+     * Rejects relative or hostless token server URIs. {@link URI} accepts relative references such
+     * as {@code oauth2.googleapis.com/token}, so invalid URIs are rejected here rather than at the
+     * first token refresh, where the failure no longer names the property that caused it.
+     */
+    private static void validateTokenServerUri(GcsAuthOptions options, String prefix) {
+      if (options.getTokenServerUri().isEmpty()) {
+        return;
+      }
+      URI tokenServerUri = options.getTokenServerUri().get();
+      checkArgument(
+          tokenServerUri.isAbsolute() && tokenServerUri.getHost() != null,
+          "%s=%s must be an absolute URI, for example https://oauth2.googleapis.com/token",
+          prefix + TOKEN_SERVER_URI_KEY,
+          tokenServerUri);
+    }
 
     private void normalizeImpersonationServiceAccount() {
       setImpersonationServiceAccount(
