@@ -17,6 +17,7 @@
 package com.google.cloud.gcs.analyticscore.client;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.value.AutoValue;
 import com.google.cloud.gcs.analyticscore.common.ConfigurationUtil;
@@ -73,9 +74,15 @@ public abstract class GcsPrefetchOptions {
         .setBufferCacheTtlSeconds(DEFAULT_BUFFER_CACHE_TTL_SECONDS);
   }
 
-  /** Creates a {@link GcsPrefetchOptions} instance from a map of configuration options. */
+  /**
+   * Creates a {@link GcsPrefetchOptions} instance from a map of configuration options.
+   *
+   * @throws NullPointerException if {@code analyticsCoreOptions} or {@code prefix} is {@code null}
+   */
   public static GcsPrefetchOptions createFromOptions(
       Map<String, String> analyticsCoreOptions, String prefix) {
+    checkNotNull(analyticsCoreOptions, "analyticsCoreOptions cannot be null");
+    checkNotNull(prefix, "prefix cannot be null");
     GcsPrefetchOptions.Builder optionsBuilder = builder();
     ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + ENABLED_KEY)
         .map(Boolean::parseBoolean)
