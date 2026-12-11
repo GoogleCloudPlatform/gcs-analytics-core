@@ -36,12 +36,9 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.Authenticator;
-import java.net.PasswordAuthentication;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Paths;
-import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -73,57 +70,30 @@ public final class GcsCredentialsFactory {
   private GcsCredentialsFactory() {}
 
   /**
-   * Sets the proxy username and password from {@code options} for the whole JVM, if they are set.
+   * Clears {@code jdk.http.auth.tunneling.disabledSchemes} when proxy credentials are configured in
+   * {@code options} so the JDK allows Basic authentication during HTTPS proxy tunneling.
    *
-   * <p>The JDK has no way to give proxy credentials to a single HTTPS connection, so this method
-   * changes two JVM-wide settings that stay for the life of the JVM:
+   * <p>The JDK reads {@code jdk.http.auth.tunneling.disabledSchemes} once before the JVM opens its
+   * first HTTP connection, so call this before anything opens an HTTP connection. Proxy credentials
+   * themselves are attached per {@link HttpTransport} instance in {@link GcsHttpTransportFactory}
+   * rather than via a JVM-wide {@link java.net.Authenticator}.
    *
-   * <ul>
-   *   <li>The default {@link Authenticator}. The last proxy set wins.
-   *   <li>The {@code jdk.http.auth.tunneling.disabledSchemes} system property, which is cleared so
-   *       that the JDK allows Basic authentication to HTTPS proxies.
-   * </ul>
-   *
-   * <p>Call this before anything opens an HTTP connection, because the JDK reads the system
-   * property only once, when the JVM opens its first HTTP connection.
-   *
-   * @param options The authentication options that may hold a proxy username and password.
+   * @param options The authentication options that may hold proxy credentials.
    */
-  public static void installProxyCredentialsIfConfigured(GcsAuthOptions options) {
+  public static void enableBasicProxyTunnelingIfConfigured(GcsAuthOptions options) {
     checkNotNull(options, "options cannot be null");
     if (options.getProxyUsername().isEmpty()) {
       return;
     }
-    URI proxyUri = GcsAuthOptions.parseProxyAddress(options.getProxyAddress().orElseThrow());
-    PasswordAuthentication proxyAuth =
-        new PasswordAuthentication(
-            options.getProxyUsername().orElseThrow().value(),
-            options.getProxyPassword().orElseThrow().value().toCharArray());
     System.setProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY, "");
-    Authenticator.setDefault(createProxyAuthenticator(proxyUri, proxyAuth));
-  }
-
-  private static Authenticator createProxyAuthenticator(
-      URI proxyUri, PasswordAuthentication proxyAuth) {
-    return new Authenticator() {
-      @Nullable
-      @Override
-      protected PasswordAuthentication getPasswordAuthentication() {
-        if (getRequestorType() == RequestorType.PROXY
-            && proxyUri.getHost().equalsIgnoreCase(getRequestingHost())
-            && getRequestingPort() == proxyUri.getPort()) {
-          return proxyAuth;
-        }
-        return null;
-      }
-    };
   }
 
   /**
    * Creates a {@link Credentials} instance according to the specified {@link GcsAuthOptions}.
    *
-   * <p>First sets any proxy username and password for the whole JVM; see {@link
-   * #installProxyCredentialsIfConfigured(GcsAuthOptions)}.
+   * <p>First enables Basic HTTPS proxy tunneling if proxy credentials are configured; see {@link
+   * #enableBasicProxyTunnelingIfConfigured(GcsAuthOptions)}. Proxy credentials are scoped per
+   * {@link HttpTransport} instance.
    *
    * @param options The authentication options.
    * @return A configured {@link Credentials} instance, or {@link NoCredentials} if unauthenticated.
@@ -131,7 +101,7 @@ public final class GcsCredentialsFactory {
    */
   public static Credentials createCredentials(GcsAuthOptions options) throws IOException {
     checkNotNull(options, "options cannot be null");
-    installProxyCredentialsIfConfigured(options);
+    enableBasicProxyTunnelingIfConfigured(options);
     if (options.effectiveAuthType() == AuthType.UNAUTHENTICATED) {
       return NoCredentials.getInstance();
     }

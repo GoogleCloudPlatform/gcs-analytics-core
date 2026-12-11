@@ -17,27 +17,58 @@
 package com.google.cloud.gcs.analyticscore.client.auth;
 
 import static com.google.common.truth.Truth.assertThat;
+import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
 
 import com.google.api.client.googleapis.GoogleUtils;
+import com.google.api.client.http.GenericUrl;
+import com.google.api.client.http.HttpRequest;
+import com.google.api.client.http.HttpResponse;
 import com.google.api.client.http.HttpTransport;
+import com.google.api.client.http.javanet.ConnectionFactory;
 import com.google.api.client.http.javanet.NetHttpTransport;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsHttpTransportFactory.KeepAliveSslSocketFactory;
+import com.google.cloud.gcs.analyticscore.common.RedactedString;
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.Authenticator;
+import java.net.Authenticator.RequestorType;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.PasswordAuthentication;
 import java.net.Proxy;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.URI;
+import java.net.URL;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
+import java.util.Base64;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import javax.annotation.Nullable;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLSocketFactory;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -46,10 +77,39 @@ import org.mockito.MockedStatic;
 
 class GcsHttpTransportFactoryTest {
 
+  private static final String TUNNELING_DISABLED_SCHEMES_PROPERTY =
+      "jdk.http.auth.tunneling.disabledSchemes";
+  private static final String SHOULD_USE_PROXY_PROPERTY = "com.google.api.client.should_use_proxy";
+  private static final String HTTPS_PROXY_HOST_PROPERTY = "https.proxyHost";
+  private static final String HTTPS_PROXY_PORT_PROPERTY = "https.proxyPort";
   private static final String PROXY_HOST = "proxy.example.com";
   private static final int PROXY_PORT = 8080;
   private static final String PROXY_ADDRESS = PROXY_HOST + ":" + PROXY_PORT;
   private static final Duration READ_TIMEOUT = Duration.ofSeconds(5);
+
+  @Nullable private Authenticator originalAuthenticator;
+  @Nullable private String originalTunnelingDisabledSchemes;
+  @Nullable private String originalShouldUseProxy;
+  @Nullable private String originalHttpsProxyHost;
+  @Nullable private String originalHttpsProxyPort;
+
+  @BeforeEach
+  void captureGlobalState() {
+    originalAuthenticator = Authenticator.getDefault();
+    originalTunnelingDisabledSchemes = System.getProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY);
+    originalShouldUseProxy = System.getProperty(SHOULD_USE_PROXY_PROPERTY);
+    originalHttpsProxyHost = System.getProperty(HTTPS_PROXY_HOST_PROPERTY);
+    originalHttpsProxyPort = System.getProperty(HTTPS_PROXY_PORT_PROPERTY);
+  }
+
+  @AfterEach
+  void restoreGlobalState() {
+    Authenticator.setDefault(originalAuthenticator);
+    restoreSystemProperty(TUNNELING_DISABLED_SCHEMES_PROPERTY, originalTunnelingDisabledSchemes);
+    restoreSystemProperty(SHOULD_USE_PROXY_PROPERTY, originalShouldUseProxy);
+    restoreSystemProperty(HTTPS_PROXY_HOST_PROPERTY, originalHttpsProxyHost);
+    restoreSystemProperty(HTTPS_PROXY_PORT_PROPERTY, originalHttpsProxyPort);
+  }
 
   @Test
   void createProxy_nullUri_returnsNull() {
@@ -532,6 +592,491 @@ class GcsHttpTransportFactoryTest {
             }
           };
       return lastCreatedSocket;
+    }
+  }
+
+  @Test
+  void getOrCreateProxyAuthenticator_matchingProxy_servesUsername() {
+    Authenticator authenticator =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            PROXY_HOST, PROXY_PORT, RedactedString.create("user"), RedactedString.create("pass"));
+
+    PasswordAuthentication credentials =
+        requestProxyCredentials(authenticator, PROXY_HOST, PROXY_PORT, RequestorType.PROXY);
+
+    assertThat(credentials.getUserName()).isEqualTo("user");
+  }
+
+  @Test
+  void getOrCreateProxyAuthenticator_matchingProxy_servesPassword() {
+    Authenticator authenticator =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            PROXY_HOST, PROXY_PORT, RedactedString.create("user"), RedactedString.create("pass"));
+
+    PasswordAuthentication credentials =
+        requestProxyCredentials(authenticator, PROXY_HOST, PROXY_PORT, RequestorType.PROXY);
+
+    assertThat(credentials.getPassword()).isEqualTo("pass".toCharArray());
+  }
+
+  @Test
+  void getOrCreateProxyAuthenticator_caseInsensitiveHost_servesCredentials() {
+    Authenticator authenticator =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            PROXY_HOST, PROXY_PORT, RedactedString.create("user"), RedactedString.create("pass"));
+
+    PasswordAuthentication credentials =
+        requestProxyCredentials(
+            authenticator, PROXY_HOST.toUpperCase(Locale.ROOT), PROXY_PORT, RequestorType.PROXY);
+
+    assertThat(credentials.getUserName()).isEqualTo("user");
+  }
+
+  @Test
+  void getOrCreateProxyAuthenticator_ipv6Host_servesCredentials() {
+    Proxy ipv6Proxy = GcsHttpTransportFactory.createProxy(URI.create("http://[::1]:" + PROXY_PORT));
+    String proxyHost = ((InetSocketAddress) ipv6Proxy.address()).getHostString();
+    Authenticator authenticator =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            proxyHost, PROXY_PORT, RedactedString.create("user"), RedactedString.create("pass"));
+
+    PasswordAuthentication credentials =
+        requestProxyCredentials(authenticator, proxyHost, PROXY_PORT, RequestorType.PROXY);
+
+    assertThat(credentials.getUserName()).isEqualTo("user");
+  }
+
+  @Test
+  void getOrCreateProxyAuthenticator_differentHost_returnsNull() {
+    Authenticator authenticator =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            PROXY_HOST, PROXY_PORT, RedactedString.create("user"), RedactedString.create("pass"));
+
+    PasswordAuthentication credentials =
+        requestProxyCredentials(
+            authenticator, "other.example.com", PROXY_PORT, RequestorType.PROXY);
+
+    assertThat(credentials).isNull();
+  }
+
+  @Test
+  void getOrCreateProxyAuthenticator_differentPort_returnsNull() {
+    Authenticator authenticator =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            PROXY_HOST, PROXY_PORT, RedactedString.create("user"), RedactedString.create("pass"));
+
+    PasswordAuthentication credentials =
+        requestProxyCredentials(authenticator, PROXY_HOST, PROXY_PORT + 1, RequestorType.PROXY);
+
+    assertThat(credentials).isNull();
+  }
+
+  @Test
+  void getOrCreateProxyAuthenticator_serverRequestor_returnsNull() {
+    Authenticator authenticator =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            PROXY_HOST, PROXY_PORT, RedactedString.create("user"), RedactedString.create("pass"));
+
+    PasswordAuthentication credentials =
+        requestProxyCredentials(authenticator, PROXY_HOST, PROXY_PORT, RequestorType.SERVER);
+
+    assertThat(credentials).isNull();
+  }
+
+  @Test
+  void getOrCreateProxyAuthenticator_nullRequestingHost_returnsNull() {
+    Authenticator authenticator =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            PROXY_HOST, PROXY_PORT, RedactedString.create("user"), RedactedString.create("pass"));
+
+    PasswordAuthentication credentials =
+        requestProxyCredentials(authenticator, /* host= */ null, PROXY_PORT, RequestorType.PROXY);
+
+    assertThat(credentials).isNull();
+  }
+
+  @Test
+  void getOrCreateProxyAuthenticator_sameCredentials_reusesAuthenticatorInstance() {
+    Authenticator first =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            "reuse.example.com",
+            PROXY_PORT,
+            RedactedString.create("same-user"),
+            RedactedString.create("same-pass"));
+    Authenticator second =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            "REUSE.EXAMPLE.COM",
+            PROXY_PORT,
+            RedactedString.create("same-user"),
+            RedactedString.create("same-pass"));
+
+    assertThat(second).isSameInstanceAs(first);
+  }
+
+  @Test
+  void getOrCreateProxyAuthenticator_differentCredentialsOrProxy_returnsDistinctInstances() {
+    RedactedString user1 = RedactedString.create("user1");
+    RedactedString pass1 = RedactedString.create("pass1");
+
+    Authenticator base =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            "distinct.example.com", PROXY_PORT, user1, pass1);
+    Authenticator differentUser =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            "distinct.example.com", PROXY_PORT, RedactedString.create("user2"), pass1);
+    Authenticator differentPassword =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            "distinct.example.com", PROXY_PORT, user1, RedactedString.create("pass2"));
+    Authenticator differentHost =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            "other-distinct.example.com", PROXY_PORT, user1, pass1);
+    Authenticator differentPort =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            "distinct.example.com", 9090, user1, pass1);
+
+    assertThat(differentUser).isNotSameInstanceAs(base);
+    assertThat(differentPassword).isNotSameInstanceAs(base);
+    assertThat(differentHost).isNotSameInstanceAs(base);
+    assertThat(differentPort).isNotSameInstanceAs(base);
+  }
+
+  @Test
+  void createProxyConnectionFactory_unsupportedSetAuthenticator_throwsIOExceptionWithoutFallback()
+      throws IOException {
+    Authenticator sentinelAuthenticator = new Authenticator() {};
+    Authenticator.setDefault(sentinelAuthenticator);
+    Authenticator proxyAuthenticator =
+        GcsHttpTransportFactory.getOrCreateProxyAuthenticator(
+            PROXY_HOST, PROXY_PORT, RedactedString.create("user"), RedactedString.create("pass"));
+    HttpURLConnection unsupportedConnection = mock(HttpURLConnection.class);
+    doThrow(new UnsupportedOperationException("not supported"))
+        .when(unsupportedConnection)
+        .setAuthenticator(proxyAuthenticator);
+    ConnectionFactory connectionFactory =
+        GcsHttpTransportFactory.createProxyConnectionFactory(
+            url -> unsupportedConnection, proxyAuthenticator);
+
+    IOException thrown =
+        assertThrows(
+            IOException.class,
+            () -> connectionFactory.openConnection(new URL("https://storage.googleapis.com")));
+
+    assertThat(thrown).hasMessageThat().contains("Per-connection proxy authentication");
+    assertThat(thrown).hasCauseThat().isInstanceOf(UnsupportedOperationException.class);
+    verify(unsupportedConnection).disconnect();
+    assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
+  }
+
+  @Test
+  void createHttpTransport_withShouldUseProxyProperty_overridesConfiguredProxyAndCredentials()
+      throws IOException {
+    Authenticator sentinelAuthenticator = new Authenticator() {};
+    Authenticator.setDefault(sentinelAuthenticator);
+
+    try (RecordingProxyServer defaultProxy = new RecordingProxyServer()) {
+      System.setProperty(SHOULD_USE_PROXY_PROPERTY, "true");
+      System.setProperty(HTTPS_PROXY_HOST_PROPERTY, "127.0.0.1");
+      System.setProperty(HTTPS_PROXY_PORT_PROPERTY, String.valueOf(defaultProxy.getPort()));
+      GcsAuthOptions overriddenAddressOptions =
+          GcsAuthOptions.builder()
+              .setProxyAddress("127.0.0.1:1")
+              .setProxyUsername(RedactedString.create("user"))
+              .setProxyPassword(RedactedString.create("pass"))
+              .build();
+      GcsAuthOptions samePortOptions =
+          GcsAuthOptions.builder()
+              .setProxyAddress("127.0.0.1:" + defaultProxy.getPort())
+              .setProxyUsername(RedactedString.create("user"))
+              .setProxyPassword(RedactedString.create("pass"))
+              .build();
+      HttpTransport overriddenAddressTransport =
+          GcsHttpTransportFactory.createHttpTransport(
+              overriddenAddressOptions, TrustStoreSource.SYSTEM_DEFAULT);
+      try {
+        assertThat(
+                executeProxyGet(overriddenAddressTransport, "http://example.com/should-use-proxy"))
+            .isEqualTo(407);
+        assertThat(
+                defaultProxy.proxyAuthorizationHeadersForPath(
+                    "http://example.com/should-use-proxy"))
+            .containsExactly((String) null);
+
+        HttpTransport samePortTransport =
+            GcsHttpTransportFactory.createHttpTransport(
+                samePortOptions, TrustStoreSource.SYSTEM_DEFAULT);
+        try {
+          assertThat(
+                  executeProxyGet(
+                      samePortTransport, "http://example.com/should-use-proxy-same-port"))
+              .isEqualTo(407);
+          assertThat(
+                  defaultProxy.proxyAuthorizationHeadersForPath(
+                      "http://example.com/should-use-proxy-same-port"))
+              .containsExactly((String) null);
+        } finally {
+          samePortTransport.shutdown();
+        }
+      } finally {
+        overriddenAddressTransport.shutdown();
+      }
+    }
+
+    assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
+  }
+
+  @Test
+  void createHttpTransport_perTransportProxyCredentials_isolatesCredentialsAcrossTransports()
+      throws IOException {
+    Authenticator sentinelAuthenticator = new Authenticator() {};
+    Authenticator.setDefault(sentinelAuthenticator);
+
+    try (RecordingProxyServer proxyServer = new RecordingProxyServer()) {
+      String proxyAddress = "127.0.0.1:" + proxyServer.getPort();
+      GcsAuthOptions unauthOptionsWithProxy1 =
+          GcsAuthOptions.builder()
+              .setAuthType(AuthType.UNAUTHENTICATED)
+              .setProxyAddress(proxyAddress)
+              .setProxyUsername(RedactedString.create("user1"))
+              .setProxyPassword(RedactedString.create("pass1"))
+              .build();
+      GcsAuthOptions optionsWithProxyNoAuth =
+          GcsAuthOptions.builder()
+              .setAuthType(AuthType.UNAUTHENTICATED)
+              .setProxyAddress(proxyAddress)
+              .build();
+      GcsAuthOptions optionsWithProxy2 =
+          GcsAuthOptions.builder()
+              .setAuthType(AuthType.UNAUTHENTICATED)
+              .setProxyAddress(proxyAddress)
+              .setProxyUsername(RedactedString.create("user2"))
+              .setProxyPassword(RedactedString.create("pass2"))
+              .build();
+
+      HttpTransport transport1 =
+          GcsHttpTransportFactory.createHttpTransport(
+              unauthOptionsWithProxy1, TrustStoreSource.SYSTEM_DEFAULT);
+      HttpTransport transport2 =
+          GcsHttpTransportFactory.createHttpTransport(
+              optionsWithProxyNoAuth, TrustStoreSource.SYSTEM_DEFAULT);
+      HttpTransport transport3 =
+          GcsHttpTransportFactory.createHttpTransport(
+              optionsWithProxy2, TrustStoreSource.SYSTEM_DEFAULT);
+      try {
+        String expectedAuth1 = basicAuthHeader("user1", "pass1");
+        String expectedAuth2 = basicAuthHeader("user2", "pass2");
+
+        assertThat(executeProxyGet(transport1, "http://example.com/t1-first")).isEqualTo(200);
+        assertThat(proxyServer.proxyAuthorizationHeadersForPath("http://example.com/t1-first"))
+            .contains(expectedAuth1);
+        assertThat(proxyServer.proxyAuthorizationHeadersForPath("http://example.com/t1-first"))
+            .doesNotContain(expectedAuth2);
+
+        assertThat(executeProxyGet(transport2, "http://example.com/t2-noauth")).isEqualTo(407);
+        assertThat(proxyServer.proxyAuthorizationHeadersForPath("http://example.com/t2-noauth"))
+            .containsExactly((String) null);
+
+        assertThat(executeProxyGet(transport3, "http://example.com/t3-user2")).isEqualTo(200);
+        assertThat(proxyServer.proxyAuthorizationHeadersForPath("http://example.com/t3-user2"))
+            .contains(expectedAuth2);
+        assertThat(proxyServer.proxyAuthorizationHeadersForPath("http://example.com/t3-user2"))
+            .doesNotContain(expectedAuth1);
+
+        assertThat(executeProxyGet(transport1, "http://example.com/t1-second")).isEqualTo(200);
+        assertThat(proxyServer.proxyAuthorizationHeadersForPath("http://example.com/t1-second"))
+            .contains(expectedAuth1);
+        assertThat(proxyServer.proxyAuthorizationHeadersForPath("http://example.com/t1-second"))
+            .doesNotContain(expectedAuth2);
+      } finally {
+        transport1.shutdown();
+        transport2.shutdown();
+        transport3.shutdown();
+      }
+    }
+
+    assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
+  }
+
+  @Test
+  void createHttpTransport_perTransportProxyCredentials_takesPrecedenceOverDefaultAuthenticator()
+      throws IOException {
+    AtomicInteger defaultAuthenticatorCalls = new AtomicInteger();
+    Authenticator defaultAuthenticator =
+        new Authenticator() {
+          @Override
+          protected PasswordAuthentication getPasswordAuthentication() {
+            defaultAuthenticatorCalls.incrementAndGet();
+            return new PasswordAuthentication("default-user", "default-pass".toCharArray());
+          }
+        };
+    Authenticator.setDefault(defaultAuthenticator);
+
+    try (RecordingProxyServer proxyServer = new RecordingProxyServer()) {
+      String proxyAddress = "127.0.0.1:" + proxyServer.getPort();
+      GcsAuthOptions options =
+          GcsAuthOptions.builder()
+              .setAuthType(AuthType.UNAUTHENTICATED)
+              .setProxyAddress(proxyAddress)
+              .setProxyUsername(RedactedString.create("per-transport-user"))
+              .setProxyPassword(RedactedString.create("per-transport-pass"))
+              .build();
+      HttpTransport transport =
+          GcsHttpTransportFactory.createHttpTransport(options, TrustStoreSource.SYSTEM_DEFAULT);
+      try {
+        assertThat(executeProxyGet(transport, "http://example.com/per-transport-precedence"))
+            .isEqualTo(200);
+
+        List<String> authHeaders =
+            proxyServer.proxyAuthorizationHeadersForPath(
+                "http://example.com/per-transport-precedence");
+        assertThat(authHeaders)
+            .contains(basicAuthHeader("per-transport-user", "per-transport-pass"));
+        assertThat(authHeaders).doesNotContain(basicAuthHeader("default-user", "default-pass"));
+        assertThat(defaultAuthenticatorCalls.get()).isEqualTo(0);
+        assertThat(Authenticator.getDefault()).isSameInstanceAs(defaultAuthenticator);
+      } finally {
+        transport.shutdown();
+      }
+    }
+  }
+
+  private static void restoreSystemProperty(String propertyName, @Nullable String previousValue) {
+    if (previousValue == null) {
+      System.clearProperty(propertyName);
+    } else {
+      System.setProperty(propertyName, previousValue);
+    }
+  }
+
+  @Nullable
+  private static PasswordAuthentication requestProxyCredentials(
+      Authenticator authenticator, @Nullable String host, int port, RequestorType requestorType) {
+    return authenticator.requestPasswordAuthenticationInstance(
+        host,
+        /* addr= */ null,
+        port,
+        /* protocol= */ "http",
+        /* prompt= */ "",
+        /* scheme= */ "basic",
+        /* url= */ null,
+        requestorType);
+  }
+
+  private static String basicAuthHeader(String username, String password) {
+    String token = Base64.getEncoder().encodeToString((username + ":" + password).getBytes(UTF_8));
+    return "Basic " + token;
+  }
+
+  private static int executeProxyGet(HttpTransport transport, String url) throws IOException {
+    HttpRequest request = transport.createRequestFactory().buildGetRequest(new GenericUrl(url));
+    request.setConnectTimeout(5_000);
+    request.setReadTimeout(5_000);
+    request.setThrowExceptionOnExecuteError(false);
+    HttpResponse response = request.execute();
+    try {
+      return response.getStatusCode();
+    } finally {
+      response.disconnect();
+    }
+  }
+
+  private static final class RecordedProxyRequest {
+    private final String requestLine;
+    @Nullable private final String proxyAuthorization;
+
+    RecordedProxyRequest(String requestLine, @Nullable String proxyAuthorization) {
+      this.requestLine = requestLine;
+      this.proxyAuthorization = proxyAuthorization;
+    }
+  }
+
+  private static final class RecordingProxyServer implements AutoCloseable {
+    private final ServerSocket serverSocket;
+    private final ExecutorService executor;
+    private final List<RecordedProxyRequest> requests = new CopyOnWriteArrayList<>();
+
+    RecordingProxyServer() throws IOException {
+      this.serverSocket = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+      this.executor = Executors.newSingleThreadExecutor();
+      this.executor.execute(this::serve);
+    }
+
+    int getPort() {
+      return serverSocket.getLocalPort();
+    }
+
+    List<String> proxyAuthorizationHeadersForPath(String targetUrl) {
+      String targetToken = " " + targetUrl + " ";
+      return requests.stream()
+          .filter(request -> request.requestLine.contains(targetToken))
+          .map(request -> request.proxyAuthorization)
+          .collect(Collectors.toList());
+    }
+
+    private void serve() {
+      try {
+        while (!serverSocket.isClosed()) {
+          try (Socket client = serverSocket.accept()) {
+            client.setSoTimeout(5_000);
+            handleClient(client);
+          } catch (IOException ignored) {
+            // Expected when closing the socket or on a transient client timeout.
+          }
+        }
+      } finally {
+        try {
+          serverSocket.close();
+        } catch (IOException ignored) {
+          // Best-effort cleanup if the loop exits unexpectedly.
+        }
+      }
+    }
+
+    private void handleClient(Socket client) throws IOException {
+      BufferedReader reader =
+          new BufferedReader(new InputStreamReader(client.getInputStream(), US_ASCII));
+      String requestLine = reader.readLine();
+      if (requestLine == null) {
+        return;
+      }
+      String proxyAuthorization = null;
+      String header;
+      while ((header = reader.readLine()) != null && !header.isEmpty()) {
+        int colonIndex = header.indexOf(':');
+        if (colonIndex > 0
+            && header.substring(0, colonIndex).trim().equalsIgnoreCase("Proxy-Authorization")) {
+          proxyAuthorization = header.substring(colonIndex + 1).trim();
+        }
+      }
+      requests.add(new RecordedProxyRequest(requestLine, proxyAuthorization));
+
+      OutputStream out = client.getOutputStream();
+      if (proxyAuthorization == null) {
+        out.write(
+            ("HTTP/1.1 407 Proxy Authentication Required\r\n"
+                    + "Proxy-Authenticate: Basic realm=\"test-proxy\"\r\n"
+                    + "Content-Length: 0\r\n"
+                    + "Connection: close\r\n\r\n")
+                .getBytes(US_ASCII));
+      } else {
+        out.write(
+            ("HTTP/1.1 200 OK\r\n" + "Content-Length: 2\r\n" + "Connection: close\r\n\r\n" + "ok")
+                .getBytes(US_ASCII));
+      }
+      out.flush();
+    }
+
+    @Override
+    public void close() throws IOException {
+      try {
+        serverSocket.close();
+      } finally {
+        executor.shutdownNow();
+        try {
+          executor.awaitTermination(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
     }
   }
 }
