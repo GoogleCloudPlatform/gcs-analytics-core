@@ -27,6 +27,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -52,6 +53,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
 class HierarchicalNamespaceStrategyImplTest {
@@ -600,6 +602,55 @@ class HierarchicalNamespaceStrategyImplTest {
     order.verify(mockClient).listObjectsPage(rootFolder, secondPageOptions);
     order.verify(mockClient).deleteObject(secondPageFile);
     order.verify(mockClient).deleteFolder(rootFolder);
+  }
+
+  @Test
+  void deleteDirectory_recursiveClientSideAcrossPages_sharesRetryBudgetAcrossSlices()
+      throws IOException {
+    GcsClientImpl gcsClientImpl = mock(GcsClientImpl.class);
+    GcsItemId rootFolder = createGcsItemId("root/");
+    when(gcsClientImpl.listObjectsPage(eq(rootFolder), any()))
+        .thenAnswer(
+            inv -> {
+              GcsListOptions listOptions = inv.getArgument(1);
+              if (listOptions.getPageToken().isEmpty()) {
+                return GcsListPage.<GcsItemInfo>builder()
+                    .setItems(
+                        List.of(
+                            objectInfo(itemIdWithGen("root/a.txt", 21L)),
+                            objectInfo(itemIdWithGen("root/b.txt", 22L))))
+                    .setNextPageToken("page-2")
+                    .build();
+              }
+              return GcsListPage.<GcsItemInfo>builder()
+                  .setItems(
+                      List.of(
+                          objectInfo(itemIdWithGen("root/c.txt", 23L)),
+                          objectInfo(itemIdWithGen("root/d.txt", 24L))))
+                  .build();
+            });
+    when(gcsClientImpl.listFolders(rootFolder)).thenReturn(List.of());
+    GcsClientOptions clientOptions =
+        GcsClientOptions.builder().setBatchThreads(0).setMaxRequestsPerBatch(2).build();
+    GcsFileSystemOptions fsOptions =
+        GcsFileSystemOptions.builder()
+            .setHnsRecursiveDeleteEnabled(false)
+            .setGcsClientOptions(clientOptions)
+            .build();
+    HierarchicalNamespaceStrategyImpl strategyWithClientImpl =
+        new HierarchicalNamespaceStrategyImpl(gcsClientImpl, fsOptions);
+
+    strategyWithClientImpl.deleteDirectory(folderInfo(rootFolder), true);
+
+    ArgumentCaptor<DeleteUtil.DeleteRetryBudget> budgetCaptor =
+        ArgumentCaptor.forClass(DeleteUtil.DeleteRetryBudget.class);
+    verify(gcsClientImpl, times(2)).deleteObjects(any(), budgetCaptor.capture());
+    verify(gcsClientImpl, never()).deleteObjects(any());
+    verify(gcsClientImpl).deleteFolder(rootFolder);
+    List<DeleteUtil.DeleteRetryBudget> capturedBudgets = budgetCaptor.getAllValues();
+    assertThat(capturedBudgets).hasSize(2);
+    assertThat(capturedBudgets.get(0)).isNotNull();
+    assertThat(capturedBudgets.get(1)).isSameInstanceAs(capturedBudgets.get(0));
   }
 
   @ParameterizedTest

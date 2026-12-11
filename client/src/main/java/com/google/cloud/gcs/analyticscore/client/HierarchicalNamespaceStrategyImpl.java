@@ -187,6 +187,7 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
   private void deleteHnsSubtreeClientSide(GcsItemId prefixId, boolean includeRootFolder)
       throws IOException {
     GcsClientOptions clientOptions = fileSystemOptions.getGcsClientOptions();
+    DeleteUtil.DeleteRetryBudget retryBudget = new DeleteUtil.DeleteRetryBudget();
     try (BatchExecutor batchExecutor = new BatchExecutor(clientOptions.getBatchThreads())) {
       GcsListOptions listOptions = DeleteUtil.DELETE_LIST_OPTIONS;
       while (true) {
@@ -199,7 +200,8 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
         for (GcsItemInfo item : page.getItems()) {
           objectIds.add(DeleteUtil.itemIdWithPositiveGeneration(item));
         }
-        DeleteUtil.queueObjectDeletes(gcsClient, clientOptions, batchExecutor, prefixId, objectIds);
+        DeleteUtil.queueObjectDeletes(
+            gcsClient, clientOptions, batchExecutor, prefixId, objectIds, retryBudget);
         if (!page.hasNextPage()) {
           break;
         }
