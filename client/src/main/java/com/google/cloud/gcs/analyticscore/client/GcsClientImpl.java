@@ -1786,7 +1786,12 @@ class GcsClientImpl implements GcsClient {
     return createBlobInfo(blobId, writeOptions);
   }
 
-  private static BlobInfo createBlobInfo(BlobId blobId, GcsWriteOptions writeOptions) {
+  /**
+   * Builds the {@link BlobInfo} of an object written with {@code writeOptions}: its content type,
+   * content encoding and custom metadata. Package-private so that {@code FakeGcsClientImpl} creates
+   * objects with the same metadata as this class.
+   */
+  static BlobInfo createBlobInfo(BlobId blobId, GcsWriteOptions writeOptions) {
     BlobInfo.Builder blobInfoBuilder = BlobInfo.newBuilder(blobId);
 
     Optional.ofNullable(writeOptions)

@@ -4423,6 +4423,33 @@ class GcsClientImplTest {
   }
 
   @Test
+  void createEmptyObject_fileWhenOverwriteFalseAndGenerationPresent_usesDoesNotExist()
+      throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
+    GcsItemId fileItemIdWithGen =
+        GcsItemId.builder()
+            .setBucketName(TEST_BUCKET_NAME)
+            .setObjectName(TEST_OBJECT_ID)
+            .setContentGeneration(TEST_CONTENT_GENERATION)
+            .build();
+    GcsWriteOptions noOverwriteOptions =
+        GcsWriteOptions.builder().setOverwriteExisting(false).build();
+
+    clientWithMock.createEmptyObject(fileItemIdWithGen, noOverwriteOptions);
+
+    // Exactly these two options: the generation of the ID is not sent as a precondition.
+    verify(mockStorage)
+        .create(
+            eq(
+                BlobInfo.newBuilder(BlobId.of(TEST_BUCKET_NAME, TEST_OBJECT_ID))
+                    .setContentType("application/octet-stream")
+                    .build()),
+            eq(Storage.BlobTargetOption.disableGzipContent()),
+            eq(Storage.BlobTargetOption.doesNotExist()));
+  }
+
+  @Test
   void createEmptyObject_directoryPreconditionFailedWhenObjectDoesNotExist_throwsIOException() {
     Storage mockStorage = mock(Storage.class);
     GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage);
@@ -6997,6 +7024,57 @@ class GcsClientImplTest {
     verify(batchOneStorage, never()).batch();
     verify(batchOneStorage, times(2))
         .delete(any(BlobId.class), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void deleteObjects_singleItemTailThrowsIOException_throwsTailFailure() {
+    StorageBatch batch = mock(StorageBatch.class);
+    Storage mockStorage = mockBatchStorage(batch, true, true);
+    when(mockStorage.delete(eq(BlobId.of(TEST_BUCKET, "c")), any(Storage.BlobSourceOption[].class)))
+        .thenThrow(new StorageException(403, "Forbidden"));
+
+    AccessDeniedException e =
+        assertThrows(
+            AccessDeniedException.class,
+            () ->
+                createClientWithMockStorage(
+                        mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build())
+                    .deleteObjects(
+                        List.of(moveObjectId("a"), moveObjectId("b"), moveObjectId("c"))));
+
+    assertThat(e.getFile()).isEqualTo("gs://" + TEST_BUCKET + "/c");
+    assertThat(e.getSuppressed()).isEmpty();
+    verify(mockStorage, times(1)).batch();
+    verify(batch, times(1)).submit();
+    verify(mockStorage)
+        .delete(eq(BlobId.of(TEST_BUCKET, "c")), any(Storage.BlobSourceOption[].class));
+  }
+
+  @Test
+  void
+      deleteObjects_nonRetryableChunkFailureAndSingleItemTailThrowsIOException_suppressesTailFailure() {
+    StorageBatch batch = mock(StorageBatch.class);
+    Storage mockStorage = mockBatchStorage(batch, new StorageException(403, "Forbidden"), true);
+    when(mockStorage.delete(eq(BlobId.of(TEST_BUCKET, "c")), any(Storage.BlobSourceOption[].class)))
+        .thenThrow(new StorageException(500, "Internal error"));
+
+    AccessDeniedException e =
+        assertThrows(
+            AccessDeniedException.class,
+            () ->
+                createClientWithMockStorage(
+                        mockStorage, GcsClientOptions.builder().setMaxRequestsPerBatch(2).build())
+                    .deleteObjects(
+                        List.of(moveObjectId("a"), moveObjectId("b"), moveObjectId("c"))));
+
+    assertThat(e.getFile()).isEqualTo("gs://" + TEST_BUCKET + "/a");
+    assertThat(e.getSuppressed()).hasLength(1);
+    assertThat(e.getSuppressed()[0]).isInstanceOf(IOException.class);
+    assertThat(e.getSuppressed()[0]).hasMessageThat().contains("gs://" + TEST_BUCKET + "/c");
+    verify(mockStorage, times(1)).batch();
+    verify(batch, times(1)).submit();
+    verify(mockStorage)
+        .delete(eq(BlobId.of(TEST_BUCKET, "c")), any(Storage.BlobSourceOption[].class));
   }
 
   @Test

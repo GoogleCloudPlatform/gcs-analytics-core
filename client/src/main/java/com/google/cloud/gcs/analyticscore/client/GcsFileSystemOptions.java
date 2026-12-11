@@ -18,11 +18,15 @@ package com.google.cloud.gcs.analyticscore.client;
 import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
+import com.google.auto.value.extension.memoized.Memoized;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsAuthOptions;
 import com.google.cloud.gcs.analyticscore.common.ConfigurationUtil;
 import com.google.cloud.gcs.analyticscore.common.telemetry.TelemetryOptions;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
+import javax.annotation.Nullable;
 
 /** Configuration options for the GCS File System. */
 @AutoValue
@@ -40,6 +44,7 @@ public abstract class GcsFileSystemOptions {
   private static final String BUCKET_DELETE_ENABLE_KEY = "analytics-core.bucket.delete.enable";
   private static final String HNS_RECURSIVE_DELETE_ENABLE_KEY =
       "analytics-core.hierarchical.namespace.recursive-delete.enable";
+  private static final String MARKER_FILE_PATTERN_KEY = "analytics-core.marker.file.pattern";
 
   /**
    * Cloud Storage client to use.
@@ -88,9 +93,10 @@ public abstract class GcsFileSystemOptions {
   public abstract boolean isCreateItemsConflictCheckEnabled();
 
   /**
-   * Returns whether deleting an item on a flat-namespace bucket performs a best-effort repair of an
-   * implicit parent directory by creating a 0-byte placeholder marker (default {@code true}). Only
-   * the immediate parent directory is repaired. Ignored on HNS buckets.
+   * Returns whether deleting or renaming an item on a flat-namespace bucket performs a best-effort
+   * repair of an implicit parent directory by creating a 0-byte placeholder marker (default {@code
+   * true}). Only the immediate parent directory of the deleted item or of the rename source is
+   * repaired. Ignored on HNS buckets.
    *
    * <p>This option and its key, {@code analytics-core.implicit.dir.repair.enable}, are named after
    * {@code isAutoRepairImplicitDirectoriesEnabled} and {@code fs.gs.implicit.dir.repair.enable} in
@@ -110,6 +116,36 @@ public abstract class GcsFileSystemOptions {
    */
   public abstract boolean isHnsRecursiveDeleteEnabled();
 
+  @Nullable
+  abstract String getRawMarkerFilePattern();
+
+  /**
+   * Returns the compiled pattern identifying marker files (for example {@code _SUCCESS}) that must
+   * be moved last, after all non-marker objects, during flat-namespace directory renames.
+   *
+   * <p>When configured, the trimmed regex is validated on its own via {@link Pattern#compile}
+   * before being compiled as {@code ^(?:.+/)?(?:<pattern>)$} and matched against the full relative
+   * path of non-directory objects under the renamed source directory. Patterns ending with a {@code
+   * (?x)} {@code #} comment (since trailing whitespace, including newlines, is trimmed before
+   * {@code )$} is appended on the same line) or an unterminated {@code \Q} (which quotes the
+   * appended {@code )$}) fail compilation when wrapped.
+   *
+   * <p>Defaults to {@link Optional#empty()}. Ignored on hierarchical namespace (HNS) buckets.
+   *
+   * <p>The key of this option, {@code analytics-core.marker.file.pattern}, is named after {@code
+   * fs.gs.marker.file.pattern} in hadoop-connectors.
+   */
+  @Memoized
+  public Optional<Pattern> getMarkerFilePattern() {
+    String rawPattern = getRawMarkerFilePattern();
+    if (rawPattern == null) {
+      return Optional.empty();
+    }
+    // Validate rawPattern on its own first so unbalanced parentheses cannot match the wrapper.
+    Pattern validatedRaw = Pattern.compile(rawPattern);
+    return Optional.of(Pattern.compile("^(?:.+/)?(?:" + validatedRaw.pattern() + ")$"));
+  }
+
   public abstract Builder toBuilder();
 
   @SuppressWarnings("deprecation")
@@ -123,6 +159,7 @@ public abstract class GcsFileSystemOptions {
         .setAutoRepairImplicitDirectoriesEnabled(true)
         .setBucketDeleteEnabled(false)
         .setHnsRecursiveDeleteEnabled(true)
+        .setRawMarkerFilePattern(null)
         .setGcsAuthOptions(GcsAuthOptions.builder().build())
         .setGcsClientOptions(GcsClientOptions.builder().build())
         .setGcsCacheOptions(GcsCacheOptions.builder().build())
@@ -176,6 +213,9 @@ public abstract class GcsFileSystemOptions {
             analyticsCoreOptions, prefix + HNS_RECURSIVE_DELETE_ENABLE_KEY)
         .map(Boolean::parseBoolean)
         .ifPresent(optionsBuilder::setHnsRecursiveDeleteEnabled);
+    Optional<String> markerFilePattern =
+        ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + MARKER_FILE_PATTERN_KEY);
+    markerFilePattern.ifPresent(optionsBuilder::setMarkerFilePattern);
 
     optionsBuilder.setGcsAuthOptions(
         GcsAuthOptions.createFromOptions(analyticsCoreOptions, prefix));
@@ -189,7 +229,17 @@ public abstract class GcsFileSystemOptions {
     optionsBuilder.setAnalyticsCoreTelemetryOptions(
         TelemetryOptions.createFromOptions(analyticsCoreOptions, prefix + "analytics-core."));
 
-    return optionsBuilder.build(prefix);
+    try {
+      return optionsBuilder.build(prefix);
+    } catch (PatternSyntaxException e) {
+      throw new IllegalArgumentException(
+          "Invalid regular expression for "
+              + prefix
+              + MARKER_FILE_PATTERN_KEY
+              + ": "
+              + markerFilePattern.orElse(""),
+          e);
+    }
   }
 
   /** Builder for {@link GcsFileSystemOptions}. */
@@ -217,6 +267,28 @@ public abstract class GcsFileSystemOptions {
 
     public abstract Builder setHnsRecursiveDeleteEnabled(boolean isHnsRecursiveDeleteEnabled);
 
+    abstract Builder setRawMarkerFilePattern(@Nullable String rawMarkerFilePattern);
+
+    /**
+     * Sets the regular expression identifying marker files (for example {@code _SUCCESS}) that must
+     * be moved last during flat-namespace directory renames, or clears it when {@code
+     * markerFilePattern} is {@code null} or blank.
+     *
+     * <p>The trimmed regex is validated on its own via {@link Pattern#compile} and compiled as
+     * {@code ^(?:.+/)?(?:<pattern>)$} in {@link #build()}, then matched against the full relative
+     * path of non-directory objects under the renamed source directory. Patterns ending with a
+     * {@code (?x)} {@code #} comment (since trailing whitespace, including newlines, is trimmed
+     * before {@code )$} is appended on the same line) or an unterminated {@code \Q} (which quotes
+     * the appended {@code )$}) fail compilation when wrapped.
+     */
+    public Builder setMarkerFilePattern(@Nullable String markerFilePattern) {
+      if (markerFilePattern == null) {
+        return setRawMarkerFilePattern(null);
+      }
+      String trimmed = markerFilePattern.trim();
+      return setRawMarkerFilePattern(trimmed.isEmpty() ? null : trimmed);
+    }
+
     public abstract Builder setMetadataLookupParallelEnabled(
         boolean isMetadataLookupParallelEnabled);
 
@@ -235,10 +307,12 @@ public abstract class GcsFileSystemOptions {
     abstract GcsFileSystemOptions autoBuild();
 
     /**
-     * Builds and validates the file system options.
+     * Builds and validates the {@link GcsFileSystemOptions} instance.
      *
-     * @throws IllegalArgumentException If the read thread count is not positive or prefetch options
-     *     are invalid.
+     * @throws IllegalArgumentException if the read thread count is not positive or predictive
+     *     prefetch is enabled with invalid footer caching or prefetch settings
+     * @throws PatternSyntaxException if a configured marker file pattern is not a valid regular
+     *     expression
      */
     public GcsFileSystemOptions build() {
       return build("");
@@ -270,6 +344,9 @@ public abstract class GcsFileSystemOptions {
             readOptions.getFooterPrefetchSizeLargeFile() > 0,
             "footerPrefetchSizeLargeFile must be positive when prefetch is enabled");
       }
+      // Eagerly compile and cache the marker file pattern so invalid regexes fail fast at build
+      // time.
+      options.getMarkerFilePattern();
       return options;
     }
   }

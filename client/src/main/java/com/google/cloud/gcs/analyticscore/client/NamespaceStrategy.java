@@ -129,9 +129,9 @@ interface NamespaceStrategy {
       throws IOException;
 
   /**
-   * Returns whether deletes should repair an implicit parent directory with a 0-byte marker (see
-   * {@link GcsFileSystemOptions#isAutoRepairImplicitDirectoriesEnabled()}). Always {@code false} on
-   * hierarchical namespace buckets.
+   * Returns whether deletes and renames should repair an implicit parent directory with a 0-byte
+   * marker (see {@link GcsFileSystemOptions#isAutoRepairImplicitDirectoriesEnabled()}). Always
+   * {@code false} on hierarchical namespace buckets.
    */
   boolean shouldAutoRepairImplicitDirectories();
 

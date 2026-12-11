@@ -47,7 +47,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
@@ -69,9 +68,7 @@ class FlatNamespaceStrategyImplTest {
   void setUp() throws IOException {
     mockClient = mock(GcsClient.class);
     doCallRealMethod().when(mockClient).deleteObjects(any());
-    strategy =
-        new FlatNamespaceStrategyImpl(
-            mockClient, GcsFileSystemOptions.builder().build(), Optional.empty());
+    strategy = new FlatNamespaceStrategyImpl(mockClient, GcsFileSystemOptions.builder().build());
   }
 
   @Test
@@ -384,8 +381,7 @@ class FlatNamespaceStrategyImplTest {
     FlatNamespaceStrategyImpl disabled =
         new FlatNamespaceStrategyImpl(
             mockClient,
-            GcsFileSystemOptions.builder().setAutoRepairImplicitDirectoriesEnabled(false).build(),
-            Optional.empty());
+            GcsFileSystemOptions.builder().setAutoRepairImplicitDirectoriesEnabled(false).build());
     assertThat(disabled.shouldAutoRepairImplicitDirectories()).isFalse();
   }
 
@@ -558,8 +554,7 @@ class FlatNamespaceStrategyImplTest {
             mockClient,
             GcsFileSystemOptions.builder()
                 .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(2).build())
-                .build(),
-            Optional.empty());
+                .build());
     ExecutorService runner = Executors.newSingleThreadExecutor();
     try {
       Future<?> deleteFuture =
@@ -746,7 +741,7 @@ class FlatNamespaceStrategyImplTest {
     GcsFileSystemOptions fsOptions =
         GcsFileSystemOptions.builder().setGcsClientOptions(clientOptions).build();
     FlatNamespaceStrategyImpl strategyWithClientImpl =
-        new FlatNamespaceStrategyImpl(gcsClientImpl, fsOptions, Optional.empty());
+        new FlatNamespaceStrategyImpl(gcsClientImpl, fsOptions);
 
     strategyWithClientImpl.deleteDirectory(rootInfo, true);
 
@@ -767,14 +762,8 @@ class FlatNamespaceStrategyImplTest {
   void constructor_nullArguments_throwsNullPointerException() {
     GcsFileSystemOptions options = GcsFileSystemOptions.builder().build();
 
-    assertThrows(
-        NullPointerException.class,
-        () -> new FlatNamespaceStrategyImpl(null, options, Optional.empty()));
-    assertThrows(
-        NullPointerException.class,
-        () -> new FlatNamespaceStrategyImpl(mockClient, null, Optional.empty()));
-    assertThrows(
-        NullPointerException.class, () -> new FlatNamespaceStrategyImpl(mockClient, options, null));
+    assertThrows(NullPointerException.class, () -> new FlatNamespaceStrategyImpl(null, options));
+    assertThrows(NullPointerException.class, () -> new FlatNamespaceStrategyImpl(mockClient, null));
   }
 
   @Test
@@ -1254,17 +1243,12 @@ class FlatNamespaceStrategyImplTest {
           .build();
 
   private FlatNamespaceStrategyImpl createRenameStrategy(String markerPattern, int batchThreads) {
-    // The strategy matches the pattern against the whole relative path, so anchor it as callers
-    // must.
-    Optional<Pattern> markerFilePattern =
-        Optional.ofNullable(markerPattern)
-            .map(pattern -> Pattern.compile("^(.+/)?(?:" + pattern + ")$"));
     return new FlatNamespaceStrategyImpl(
         mockClient,
         GcsFileSystemOptions.builder()
             .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(batchThreads).build())
-            .build(),
-        markerFilePattern);
+            .setMarkerFilePattern(markerPattern)
+            .build());
   }
 
   private FlatNamespaceStrategyImpl createSyncStrategy() {
@@ -1272,8 +1256,7 @@ class FlatNamespaceStrategyImplTest {
         mockClient,
         GcsFileSystemOptions.builder()
             .setGcsClientOptions(GcsClientOptions.builder().setBatchThreads(0).build())
-            .build(),
-        Optional.empty());
+            .build());
   }
 
   private List<GcsItemId> recordDeletedObjects() throws IOException {

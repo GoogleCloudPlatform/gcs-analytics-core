@@ -21,12 +21,20 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.common.collect.ImmutableMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class GcsFileSystemOptionsTest {
+
+  private static final String MARKER_FILE_PATTERN_KEY = "fs.gs.analytics-core.marker.file.pattern";
 
   private static final long KB = 1024L;
   private static final long MB = 1024L * KB;
@@ -88,6 +96,7 @@ class GcsFileSystemOptionsTest {
     assertThat(options.isAutoRepairImplicitDirectoriesEnabled()).isTrue();
     assertThat(options.isBucketDeleteEnabled()).isFalse();
     assertThat(options.isHnsRecursiveDeleteEnabled()).isTrue();
+    assertThat(options.getMarkerFilePattern()).isEmpty();
 
     GcsCacheOptions cacheOptions = options.getGcsCacheOptions();
     assertThat(cacheOptions.isFooterCacheEnabled()).isFalse();
@@ -380,6 +389,172 @@ class GcsFileSystemOptionsTest {
 
     // Assert
     assertThat(options.getClientType()).isEqualTo(GcsFileSystemOptions.ClientType.HTTP_CLIENT);
+  }
+
+  @Test
+  void createFromOptions_markerFilePattern_trimsAndAnchorsPattern() {
+    GcsFileSystemOptions options =
+        GcsFileSystemOptions.createFromOptions(
+            ImmutableMap.of(MARKER_FILE_PATTERN_KEY, " _SUCCESS "), "fs.gs.");
+
+    assertThat(options.getMarkerFilePattern().orElseThrow().pattern())
+        .isEqualTo("^(?:.+/)?(?:_SUCCESS)$");
+  }
+
+  @ParameterizedTest
+  @NullAndEmptySource
+  @ValueSource(strings = {"   "})
+  void createFromOptions_nullOrBlankMarkerFilePattern_hasNoPattern(String value) {
+    Map<String, String> properties = new HashMap<>();
+    properties.put(MARKER_FILE_PATTERN_KEY, value);
+
+    GcsFileSystemOptions options = GcsFileSystemOptions.createFromOptions(properties, "fs.gs.");
+
+    assertThat(options.getMarkerFilePattern()).isEmpty();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"[unclosed", "_SUCCESS)(_DONE", "(?x)_SUCCESS # comment", "\\Q_SUCCESS"})
+  void createFromOptions_invalidMarkerFilePattern_throwsIllegalArgumentExceptionNamingKey(
+      String invalidPattern) {
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                GcsFileSystemOptions.createFromOptions(
+                    ImmutableMap.of(MARKER_FILE_PATTERN_KEY, invalidPattern), "fs.gs."));
+
+    assertThat(e).hasMessageThat().contains(MARKER_FILE_PATTERN_KEY);
+    assertThat(e).hasCauseThat().isInstanceOf(PatternSyntaxException.class);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "_SUCCESS, true",
+    "sub/dir/_SUCCESS, true",
+    "_SUCCESS_extra, false",
+    "sub/x_SUCCESS, false"
+  })
+  void getMarkerFilePattern_fileName_matchesWholeNameAtAnyDepth(
+      String relativePath, boolean expectedMatch) {
+    Pattern pattern =
+        GcsFileSystemOptions.builder()
+            .setMarkerFilePattern("_SUCCESS")
+            .build()
+            .getMarkerFilePattern()
+            .orElseThrow();
+
+    assertThat(pattern.matcher(relativePath).matches()).isEqualTo(expectedMatch);
+  }
+
+  @Test
+  void getMarkerFilePattern_alternation_groupsAlternativesInsideAnchors() {
+    GcsFileSystemOptions options =
+        GcsFileSystemOptions.builder().setMarkerFilePattern("_SUCCESS|\\.done").build();
+
+    assertThat(options.getMarkerFilePattern().orElseThrow().pattern())
+        .isEqualTo("^(?:.+/)?(?:_SUCCESS|\\.done)$");
+  }
+
+  @ParameterizedTest
+  @CsvSource({"_OK_OK, true", "sub/dir/_OK_OK, true", "_OK_NO, false", "sub/dir/_OK_NO, false"})
+  void getMarkerFilePattern_numberedBackreference_preservesUserGroupNumbering(
+      String relativePath, boolean expectedMatch) {
+    Pattern pattern =
+        GcsFileSystemOptions.builder()
+            .setMarkerFilePattern("(_[A-Z]+)\\1")
+            .build()
+            .getMarkerFilePattern()
+            .orElseThrow();
+
+    assertThat(pattern.matcher(relativePath).matches()).isEqualTo(expectedMatch);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "a/b/_SUCCESS, true",
+    ".done, true",
+    "a/b/.done, true",
+    "a/b/file.done, false",
+    "_SUCCESS.done, false"
+  })
+  void getMarkerFilePattern_alternation_anchorsEveryAlternative(
+      String relativePath, boolean expectedMatch) {
+    Pattern pattern =
+        GcsFileSystemOptions.builder()
+            .setMarkerFilePattern("_SUCCESS|\\.done")
+            .build()
+            .getMarkerFilePattern()
+            .orElseThrow();
+
+    assertThat(pattern.matcher(relativePath).matches()).isEqualTo(expectedMatch);
+  }
+
+  @Test
+  void getMarkerFilePattern_calledTwice_returnsSameCompiledPattern() {
+    GcsFileSystemOptions options =
+        GcsFileSystemOptions.builder().setMarkerFilePattern("_SUCCESS").build();
+
+    assertThat(options.getMarkerFilePattern().orElseThrow())
+        .isSameInstanceAs(options.getMarkerFilePattern().orElseThrow());
+  }
+
+  @ParameterizedTest
+  @NullAndEmptySource
+  @ValueSource(strings = {"   "})
+  void toBuilder_setMarkerFilePatternToNullOrBlank_clearsPattern(String value) {
+    GcsFileSystemOptions options =
+        GcsFileSystemOptions.builder().setMarkerFilePattern("_SUCCESS").build();
+
+    GcsFileSystemOptions cleared = options.toBuilder().setMarkerFilePattern(value).build();
+
+    assertThat(cleared.getMarkerFilePattern()).isEmpty();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"[unclosed", "_SUCCESS)(_DONE", "(?x)_SUCCESS # comment", "\\Q_SUCCESS"})
+  void builder_invalidMarkerFilePattern_throwsPatternSyntaxExceptionOnBuild(String invalidPattern) {
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder().setMarkerFilePattern(invalidPattern);
+
+    assertThrows(PatternSyntaxException.class, builder::build);
+  }
+
+  @Test
+  void equals_sameMarkerFilePatternFromMapAndPaddedBuilder_areEqual() {
+    GcsFileSystemOptions fromMap =
+        GcsFileSystemOptions.createFromOptions(
+            ImmutableMap.of(MARKER_FILE_PATTERN_KEY, "_SUCCESS"), "fs.gs.");
+    GcsFileSystemOptions fromBuilder =
+        GcsFileSystemOptions.builder().setMarkerFilePattern("  _SUCCESS  ").build();
+
+    assertThat(fromMap).isEqualTo(fromBuilder);
+    assertThat(fromMap.hashCode()).isEqualTo(fromBuilder.hashCode());
+    Set<GcsFileSystemOptions> set = new HashSet<>();
+    set.add(fromMap);
+    assertThat(set).contains(fromBuilder);
+  }
+
+  @Test
+  void equals_differentMarkerFilePatterns_areNotEqual() {
+    GcsFileSystemOptions success =
+        GcsFileSystemOptions.builder().setMarkerFilePattern("_SUCCESS").build();
+    GcsFileSystemOptions done =
+        GcsFileSystemOptions.builder().setMarkerFilePattern("_DONE").build();
+
+    assertThat(success).isNotEqualTo(done);
+  }
+
+  @Test
+  void signatures_doNotExposeGuavaTypes() {
+    GcsFileSystemOptions built = GcsFileSystemOptions.builder().build();
+    ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(
+        GcsFileSystem.class,
+        GcsFileSystemOptions.class,
+        GcsFileSystemOptions.Builder.class,
+        built.getClass(),
+        built.getClass().getSuperclass(),
+        GcsFileSystemOptions.builder().getClass());
   }
 
   @ParameterizedTest

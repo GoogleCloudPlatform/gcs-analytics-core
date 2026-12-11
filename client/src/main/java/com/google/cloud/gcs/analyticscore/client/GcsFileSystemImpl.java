@@ -58,6 +58,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -157,9 +158,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
                     telemetry,
                     cacheManager.getBucketPropertiesCache(),
                     fileSystemOptions.getGcsAuthOptions()));
-    this.flatStrategy =
-        new FlatNamespaceStrategyImpl(
-            this.gcsClient, this.fileSystemOptions, /* markerFilePattern= */ Optional.empty());
+    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
     this.hnsStrategy =
         new HierarchicalNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
   }
@@ -197,9 +196,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     this.statusExecutorServiceSupplier = initializeStatusExecutionServiceSupplier();
     this.telemetry = telemetry;
     this.cacheManager = cacheManager;
-    this.flatStrategy =
-        new FlatNamespaceStrategyImpl(
-            this.gcsClient, this.fileSystemOptions, /* markerFilePattern= */ Optional.empty());
+    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
     this.hnsStrategy =
         new HierarchicalNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
   }
@@ -355,12 +352,18 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   @VisibleForTesting
   GcsFileInfo getFileInfoInternal(GcsItemId itemId, boolean inferImplicitDirectories)
       throws IOException {
+    return getFileInfoInternal(/* strategy= */ null, itemId, inferImplicitDirectories);
+  }
+
+  private GcsFileInfo getFileInfoInternal(
+      @Nullable NamespaceStrategy strategy, GcsItemId itemId, boolean inferImplicitDirectories)
+      throws IOException {
     checkNotNull(itemId, "itemId should not be null");
     PathType pathType = itemId.resolvePathType();
     if (pathType == PathType.ROOT) {
       return GcsFileInfo.ROOT_INFO;
     }
-    GcsItemInfo itemInfo = getItemInfoInternal(itemId, inferImplicitDirectories);
+    GcsItemInfo itemInfo = getItemInfoInternal(strategy, itemId, inferImplicitDirectories);
     if (pathType == PathType.BUCKET) {
       return createBucketFileInfo(itemInfo);
     }
@@ -368,6 +371,12 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   }
 
   private GcsItemInfo getItemInfoInternal(GcsItemId itemId, boolean inferImplicitDirectories)
+      throws IOException {
+    return getItemInfoInternal(/* strategy= */ null, itemId, inferImplicitDirectories);
+  }
+
+  private GcsItemInfo getItemInfoInternal(
+      @Nullable NamespaceStrategy strategy, GcsItemId itemId, boolean inferImplicitDirectories)
       throws IOException {
     checkNotNull(itemId, "itemId should not be null");
     PathType pathType = itemId.resolvePathType();
@@ -381,13 +390,14 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     }
 
     if (pathType == PathType.DIRECTORY) {
-      return lookupDirectoryInfo(itemId, inferImplicitDirectories);
+      return lookupDirectoryInfo(strategy, itemId, inferImplicitDirectories);
     }
 
     // Submit directory info in background
     ExecutorService statusExecutorService = statusExecutorServiceSupplier.get();
     Future<GcsItemInfo> directoryInfoFuture =
-        statusExecutorService.submit(() -> lookupDirectoryInfo(itemId, inferImplicitDirectories));
+        statusExecutorService.submit(
+            () -> lookupDirectoryInfo(strategy, itemId, inferImplicitDirectories));
 
     // Perform direct object metadata lookup
     boolean awaitDirectory = false;
@@ -408,10 +418,12 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     return getFromFuture(directoryInfoFuture);
   }
 
-  private GcsItemInfo lookupDirectoryInfo(GcsItemId itemId, boolean inferImplicitDirectories)
+  private GcsItemInfo lookupDirectoryInfo(
+      @Nullable NamespaceStrategy strategy, GcsItemId itemId, boolean inferImplicitDirectories)
       throws IOException {
-    NamespaceStrategy strategy = resolveStrategy(itemId.getBucketName());
-    return strategy.getDirectoryInfo(itemId, inferImplicitDirectories);
+    NamespaceStrategy resolvedStrategy =
+        strategy != null ? strategy : resolveStrategy(itemId.getBucketName());
+    return resolvedStrategy.getDirectoryInfo(itemId, inferImplicitDirectories);
   }
 
   static <T> T getFromFuture(Future<T> future) throws IOException {
@@ -569,40 +581,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     GcsItemId resolvedId = itemInfo.getItemId();
     NamespaceStrategy strategy = resolveStrategy(resolvedId.getBucketName());
 
-    GcsItemId parentToRepair = null;
-    Future<Optional<GcsItemInfo>> parentProbeFuture = null;
-    if (!resolvedId.isBucket() && strategy.shouldAutoRepairImplicitDirectories()) {
-      Optional<GcsItemId> parentOpt = UriUtil.getParentId(resolvedId);
-      if (parentOpt.isPresent() && parentOpt.get().isGcsObject()) {
-        String parentName = parentOpt.get().getObjectName().orElse("");
-        if (!parentName.startsWith(PATH_DELIMITER)
-            && !parentName.contains(PATH_DELIMITER + PATH_DELIMITER)
-            && !UriUtil.hasDotSegment(parentName)) {
-          parentToRepair = parentOpt.get();
-          GcsItemId parentId = parentToRepair;
-          try {
-            parentProbeFuture =
-                statusExecutorServiceSupplier
-                    .get()
-                    .submit(
-                        () ->
-                            lookupDirectoryInfoOptional(
-                                strategy, parentId, /* inferImplicitDirectories= */ false));
-          } catch (RejectedExecutionException e) {
-            LOG.warn(
-                "Skipping implicit parent directory repair in bucket {} because executor is shut"
-                    + " down",
-                parentId.getBucketName());
-            LOG.debug(
-                "Skipped implicit parent directory repair for {}",
-                UriUtil.getStringPath(parentId),
-                e);
-          }
-        }
-      }
-    }
-
-    boolean deleted = false;
+    Optional<ImplicitParentProbe> parentProbe = startImplicitParentProbe(strategy, resolvedId);
     try {
       if (itemInfo.getItemType() == GcsItemInfo.ItemType.BUCKET) {
         strategy.deleteBucketContents(resolvedId, recursive);
@@ -620,15 +599,370 @@ public class GcsFileSystemImpl implements GcsFileSystem {
       } else {
         strategy.deleteDirectory(itemInfo, recursive);
       }
-      deleted = true;
-    } finally {
-      if (!deleted && parentProbeFuture != null) {
-        parentProbeFuture.cancel(true);
-      }
+    } catch (Throwable t) {
+      // Also for an Error: the parent is not repaired, so the probe must not keep running.
+      parentProbe.ifPresent(probe -> probe.placeholderLookup.cancel(true));
+      throw t;
+    }
+    parentProbe.ifPresent(this::repairImplicitDirectory);
+  }
+
+  @Override
+  public void rename(GcsItemId src, GcsItemId dst, GcsRenameOptions options) throws IOException {
+    checkNotNull(src, "src should not be null");
+    checkNotNull(dst, "dst should not be null");
+    checkNotNull(options, "options should not be null");
+    validateRenameArguments(src, dst);
+
+    GcsItemId srcLookupId = UriUtil.withoutContentGeneration(src);
+    GcsItemId dstLookupId = UriUtil.withoutContentGeneration(dst);
+    if (Thread.currentThread().isInterrupted()) {
+      throw new InterruptedIOException(
+          "Interrupted before renaming " + UriUtil.getStringPath(srcLookupId));
     }
 
-    if (parentProbeFuture != null) {
-      repairImplicitDirectory(parentToRepair, parentProbeFuture);
+    NamespaceStrategy strategy = resolveStrategy(srcLookupId.getBucketName());
+    RenameMetadata metadata = lookupRenameTargets(strategy, srcLookupId, dstLookupId);
+
+    GcsItemId srcId = UriUtil.withoutContentGeneration(metadata.srcInfo.getItemInfo().getItemId());
+    boolean srcIsDir = isDirectory(metadata.srcInfo.getItemInfo());
+    GcsItemId resolvedDst =
+        resolveRenameDestination(srcId, srcIsDir, dstLookupId, metadata, options);
+
+    if (srcId.equals(resolvedDst)) {
+      return;
+    }
+    if (metadata.dstExists) {
+      checkResolvedDestinationDoesNotExist(strategy, resolvedDst);
+    }
+
+    Optional<ImplicitParentProbe> srcParentProbe = startImplicitParentProbe(strategy, srcId);
+    try {
+      if (srcIsDir) {
+        strategy.renameDirectory(srcId, resolvedDst);
+      } else {
+        RenameUtil.moveObjectWithRetryRecovery(
+            gcsClient, metadata.srcInfo.getItemInfo(), resolvedDst);
+      }
+    } catch (Throwable t) {
+      // Also for an Error: the parent is not repaired, so the probe must not keep running.
+      srcParentProbe.ifPresent(probe -> probe.placeholderLookup.cancel(true));
+      throw t;
+    }
+    srcParentProbe.ifPresent(this::repairImplicitDirectory);
+  }
+
+  /**
+   * Checks the arguments of {@link #rename(GcsItemId, GcsItemId, GcsRenameOptions)} that can be
+   * checked without a request.
+   */
+  private static void validateRenameArguments(GcsItemId src, GcsItemId dst) throws IOException {
+    checkArgument(!src.isRoot(), "Root path cannot be renamed.");
+    checkArgument(
+        src.isBucket() || src.isGcsObject(),
+        "Expected a bucket or GCS object for src, but got: %s",
+        src);
+    checkArgument(
+        dst.isRoot() || dst.isBucket() || dst.isGcsObject(),
+        "Expected root, bucket, or GCS object for dst, but got: %s",
+        dst);
+    if (dst.isGcsObject()) {
+      String dstObjectName = dst.getObjectName().get();
+      checkArgument(
+          !dstObjectName.startsWith(PATH_DELIMITER)
+              && !dstObjectName.contains(PATH_DELIMITER + PATH_DELIMITER),
+          "Destination object name cannot start with '/' or contain consecutive '/': %s",
+          dst);
+    }
+
+    if (src.isBucket()) {
+      throw new UnsupportedOperationException(
+          "Renaming a bucket is not supported: " + UriUtil.getStringPath(src));
+    }
+    if (!dst.isRoot() && UriUtil.hasDotSegment(dst.getObjectName().orElse(""))) {
+      throw new IOException(
+          String.format(
+              "Refusing to rename '%s' to '%s': destination contains '.' or '..' path segment",
+              UriUtil.getStringPath(src), UriUtil.getStringPath(dst)));
+    }
+    if (!dst.isRoot() && !src.getBucketName().equals(dst.getBucketName())) {
+      throw new UnsupportedOperationException(
+          String.format(
+              "Cross-bucket rename is not supported: '%s' to '%s'",
+              UriUtil.getStringPath(src), UriUtil.getStringPath(dst)));
+    }
+  }
+
+  private RenameMetadata lookupRenameTargets(
+      NamespaceStrategy strategy, GcsItemId srcLookupId, GcsItemId dstLookupId) throws IOException {
+    Optional<GcsItemId> dstParentOpt = UriUtil.getParentId(dstLookupId);
+    ExecutorService statusExecutor = statusExecutorServiceSupplier.get();
+
+    Future<Optional<GcsItemInfo>> dstParentFuture = null;
+    Future<Optional<GcsItemInfo>> dstObjFuture = null;
+    Future<Optional<GcsItemInfo>> dstDirFuture = null;
+    ConflictingFileProbe dstConflictingFileProbe = null;
+    try {
+      // Submit only leaf, non-reentrant RPC tasks onto statusExecutor so worker threads can never
+      // block awaiting other tasks in the same pool. Skip getBucketInfo when dst or dstParent is
+      // src's bucket to preserve object-only IAM / CAB compatibility.
+      if (dstParentOpt.isPresent() && dstParentOpt.get().isGcsObject()) {
+        GcsItemId dstParentDirId = dstParentOpt.get().toDirectoryId();
+        dstParentFuture =
+            statusExecutor.submit(
+                () ->
+                    lookupDirectoryInfoOptional(
+                        strategy, dstParentDirId, /* inferImplicitDirectories= */ true));
+      }
+      if (dstLookupId.isGcsObject()) {
+        if (dstLookupId.resolvePathType() == PathType.DIRECTORY) {
+          dstDirFuture =
+              statusExecutor.submit(
+                  () ->
+                      lookupDirectoryInfoOptional(
+                          strategy, dstLookupId, /* inferImplicitDirectories= */ true));
+          dstConflictingFileProbe = startConflictingFileProbe(statusExecutor, dstLookupId);
+        } else {
+          dstObjFuture = statusExecutor.submit(() -> lookupObjectInfoOptional(dstLookupId));
+          dstDirFuture =
+              statusExecutor.submit(
+                  () ->
+                      lookupDirectoryInfoOptional(
+                          strategy, dstLookupId, /* inferImplicitDirectories= */ true));
+        }
+      }
+
+      GcsFileInfo srcInfo =
+          getFileInfoInternal(strategy, srcLookupId, /* inferImplicitDirectories= */ true);
+      boolean srcIsDir = isDirectory(srcInfo.getItemInfo());
+
+      Optional<GcsItemInfo> dstInfo;
+      boolean dstExists;
+      Optional<GcsItemId> dstConflictingFileId = Optional.empty();
+      if (dstLookupId.isRoot() || dstLookupId.isBucket()) {
+        dstInfo = Optional.empty();
+        dstExists = true;
+      } else if (dstLookupId.resolvePathType() == PathType.DIRECTORY) {
+        dstInfo = getFromFuture(dstDirFuture);
+        dstExists = dstInfo.isPresent();
+        if (dstExists || !srcIsDir) {
+          dstConflictingFileProbe.cancel();
+        } else {
+          dstConflictingFileId =
+              awaitConflictingFileProbe(
+                  dstConflictingFileProbe, "trailing-slash rename destination");
+        }
+      } else {
+        // dst is an object path without a trailing slash, so both probes were submitted above. An
+        // object wins over a directory with the same name.
+        Optional<GcsItemInfo> objInfo = getFromFuture(dstObjFuture);
+        if (objInfo.isPresent()) {
+          cancelIfPresent(dstDirFuture);
+          dstInfo = objInfo;
+        } else {
+          dstInfo = getFromFuture(dstDirFuture);
+        }
+        dstExists = dstInfo.isPresent();
+      }
+
+      GcsItemId resolvedDstLookupId =
+          dstInfo
+              .map(info -> UriUtil.withoutContentGeneration(info.getItemId()))
+              .orElse(dstLookupId);
+      boolean dstIsDir =
+          dstInfo.map(GcsFileSystemImpl::isDirectory).orElse(dstLookupId.isDirectory());
+
+      // If dst (or a conflicting file at dst without trailing slash) already exists, its parent
+      // necessarily exists in GCS; only await dstParentFuture otherwise.
+      boolean dstParentExists =
+          dstExists
+              || dstConflictingFileId.isPresent()
+              || dstParentFuture == null
+              || getFromFuture(dstParentFuture).isPresent();
+
+      return new RenameMetadata(
+          srcInfo,
+          resolvedDstLookupId,
+          dstExists,
+          dstIsDir,
+          dstConflictingFileId,
+          dstParentOpt,
+          dstParentExists);
+    } finally {
+      cancelIfPresent(dstParentFuture);
+      cancelIfPresent(dstObjFuture);
+      cancelIfPresent(dstDirFuture);
+      if (dstConflictingFileProbe != null) {
+        dstConflictingFileProbe.cancel();
+      }
+    }
+  }
+
+  private GcsItemId resolveRenameDestination(
+      GcsItemId srcId,
+      boolean srcIsDir,
+      GcsItemId requestedDstId,
+      RenameMetadata metadata,
+      GcsRenameOptions options)
+      throws IOException {
+    GcsItemId dstId = metadata.dstId;
+    boolean moveIntoExistingDirectory = options.isMoveIntoExistingDirectory();
+    if (srcIsDir) {
+      UriUtil.validateDirectoryItemId(srcId);
+      if (UriUtil.hasDotSegment(srcId.getObjectName().get())) {
+        throw new IOException(
+            String.format(
+                "Refusing to rename '%s' to '%s': source contains '.' or '..' path segment",
+                UriUtil.getStringPath(srcId), UriUtil.getStringPath(dstId)));
+      }
+    }
+    if (!srcIsDir && dstId.isRoot()) {
+      throw new IOException("A file cannot be created in root.");
+    }
+    if (metadata.dstExists && !metadata.dstIsDir && (srcIsDir || !dstId.equals(srcId))) {
+      throw new FileAlreadyExistsException(
+          UriUtil.getStringPath(dstId), null, "Cannot overwrite an existing file");
+    }
+    if (srcIsDir && !metadata.dstExists && metadata.dstConflictingFileId.isPresent()) {
+      throw GcsExceptionUtil.createFileAlreadyExistsException(
+          dstId.toDirectoryId(),
+          metadata.dstConflictingFileId.orElseThrow(),
+          "Cannot overwrite an existing file");
+    }
+    if (!metadata.dstParentExists) {
+      throw new FileNotFoundException(
+          "Cannot rename because destination parent does not exist: "
+              + UriUtil.getStringPath(metadata.dstParentOpt.orElseThrow()));
+    }
+
+    String srcLeafName = UriUtil.getLeafName(srcId).orElse("");
+    if (srcIsDir) {
+      GcsItemId dstDirId = dstId.toDirectoryId();
+      if (srcId.equals(dstDirId)) {
+        throw new IOException("Rename dir to self is forbidden: " + UriUtil.getStringPath(srcId));
+      }
+      if (UriUtil.isSubdirectory(srcId, dstDirId)) {
+        throw new IOException(
+            String.format(
+                "Rename to subdir is forbidden: '%s' to '%s'",
+                UriUtil.getStringPath(srcId), UriUtil.getStringPath(dstDirId)));
+      }
+      if (metadata.dstExists) {
+        if (dstDirId.isRoot()) {
+          throw new UnsupportedOperationException(
+              "Cannot rename directory into root: " + UriUtil.getStringPath(srcId));
+        }
+        if (!moveIntoExistingDirectory) {
+          throw new FileAlreadyExistsException(
+              UriUtil.getStringPath(dstDirId),
+              null,
+              "Cannot rename because destination already exists");
+        }
+        return RenameUtil.resolveChildId(dstDirId, srcLeafName, srcId, /* isDirectory= */ true);
+      }
+      return dstDirId;
+    }
+
+    if (dstId.isDirectory()) {
+      if (!metadata.dstExists) {
+        throw new FileNotFoundException(
+            "Cannot rename because path does not exist: " + UriUtil.getStringPath(dstId));
+      }
+      if (!moveIntoExistingDirectory) {
+        if (requestedDstId.equals(dstId)) {
+          throw new FileAlreadyExistsException(
+              UriUtil.getStringPath(dstId),
+              null,
+              "Cannot rename because destination already exists");
+        }
+        throw GcsExceptionUtil.createFileAlreadyExistsException(
+            requestedDstId, dstId, "Cannot rename because destination already exists");
+      }
+      return RenameUtil.resolveChildId(dstId, srcLeafName, srcId, /* isDirectory= */ false);
+    }
+    return dstId;
+  }
+
+  private void checkResolvedDestinationDoesNotExist(
+      NamespaceStrategy strategy, GcsItemId resolvedDst) throws IOException {
+    if (resolvedDst.isDirectory()) {
+      ConflictingFileProbe conflictingFileProbe =
+          startConflictingFileProbe(statusExecutorServiceSupplier.get(), resolvedDst);
+      boolean awaitNonDir = false;
+      try {
+        Optional<GcsItemInfo> dirInfo =
+            lookupDirectoryInfoOptional(
+                strategy, resolvedDst, /* inferImplicitDirectories= */ true);
+        if (dirInfo.isPresent()) {
+          // Both namespace strategies report a directory under the directory form of the ID that
+          // was looked up, which is resolvedDst.
+          throw new FileAlreadyExistsException(
+              UriUtil.getStringPath(resolvedDst),
+              null,
+              "Cannot rename because destination already exists");
+        }
+        awaitNonDir = true;
+      } finally {
+        if (!awaitNonDir) {
+          conflictingFileProbe.cancel();
+        }
+      }
+      Optional<GcsItemId> conflictingFileId =
+          awaitConflictingFileProbe(conflictingFileProbe, "resolved destination");
+      if (conflictingFileId.isPresent()) {
+        throw GcsExceptionUtil.createFileAlreadyExistsException(
+            resolvedDst,
+            conflictingFileId.get(),
+            "Cannot rename because destination already exists");
+      }
+      return;
+    }
+
+    try {
+      GcsItemInfo existingInfo =
+          getItemInfoInternal(strategy, resolvedDst, /* inferImplicitDirectories= */ true);
+      GcsItemId existingId = UriUtil.withoutContentGeneration(existingInfo.getItemId());
+      if (existingId.equals(resolvedDst)) {
+        throw new FileAlreadyExistsException(
+            UriUtil.getStringPath(resolvedDst),
+            null,
+            "Cannot rename because destination already exists");
+      }
+      throw GcsExceptionUtil.createFileAlreadyExistsException(
+          resolvedDst, existingId, "Cannot rename because destination already exists");
+    } catch (FileNotFoundException ignored) {
+      // Resolved destination does not exist; safe to proceed.
+    }
+  }
+
+  private ConflictingFileProbe startConflictingFileProbe(
+      ExecutorService statusExecutor, GcsItemId dirId) {
+    String nonDirName = UriUtil.removeTrailingSlash(dirId.getObjectName().orElseThrow());
+    GcsItemId nonDirId =
+        GcsItemId.builder().setBucketName(dirId.getBucketName()).setObjectName(nonDirName).build();
+    return new ConflictingFileProbe(
+        nonDirId, statusExecutor.submit(() -> lookupObjectInfoOptional(nonDirId)));
+  }
+
+  private Optional<GcsItemId> awaitConflictingFileProbe(
+      ConflictingFileProbe probe, String targetDescription) throws IOException {
+    try {
+      return getFromFuture(probe.lookup)
+          .map(info -> UriUtil.withoutContentGeneration(info.getItemId()));
+    } catch (AccessDeniedException e) {
+      // The stripped non-directory probe is best-effort under prefix-scoped Credential Access
+      // Boundaries, where objects/<dir>/ is allowed but objects/<dir> is outside the rule.
+      LOG.warn(
+          "Skipping conflicting-file check for {} in bucket {} because the caller cannot read the"
+              + " non-directory path",
+          targetDescription,
+          probe.nonDirId.getBucketName());
+      LOG.debug(
+          "Conflicting-file check access denied for {} '{}'",
+          targetDescription,
+          UriUtil.getStringPath(probe.nonDirId),
+          e);
+      return Optional.empty();
     }
   }
 
@@ -642,21 +976,157 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     }
   }
 
-  private void repairImplicitDirectory(
-      GcsItemId parentId, Future<Optional<GcsItemInfo>> parentProbeFuture) {
+  /**
+   * Starts looking up the placeholder object of the parent directory of {@code itemId}, so that
+   * {@link #repairImplicitDirectory} can create a missing placeholder once {@code itemId} has been
+   * deleted or renamed.
+   *
+   * @return the started probe, or empty if the parent must not be repaired: the strategy does not
+   *     repair implicit directories, {@code itemId} is a bucket or at the top level of its bucket,
+   *     the name of the parent is malformed, or the status executor is shut down
+   */
+  private Optional<ImplicitParentProbe> startImplicitParentProbe(
+      NamespaceStrategy strategy, GcsItemId itemId) {
+    if (itemId.isBucket() || !strategy.shouldAutoRepairImplicitDirectories()) {
+      return Optional.empty();
+    }
+    Optional<GcsItemId> parentOpt = UriUtil.getParentId(itemId);
+    if (parentOpt.isEmpty() || !parentOpt.get().isGcsObject()) {
+      return Optional.empty();
+    }
+    GcsItemId parentId = parentOpt.get();
+    String parentName = parentId.getObjectName().orElse("");
+    if (parentName.startsWith(PATH_DELIMITER)
+        || parentName.contains(PATH_DELIMITER + PATH_DELIMITER)
+        || UriUtil.hasDotSegment(parentName)) {
+      return Optional.empty();
+    }
     try {
-      Optional<GcsItemInfo> existingParent = getFromFuture(parentProbeFuture);
-      if (existingParent.isEmpty()) {
-        gcsClient.createEmptyObject(parentId);
+      Future<Optional<GcsItemInfo>> placeholderLookup =
+          statusExecutorServiceSupplier
+              .get()
+              .submit(
+                  () ->
+                      lookupDirectoryInfoOptional(
+                          strategy, parentId, /* inferImplicitDirectories= */ false));
+      return Optional.of(new ImplicitParentProbe(parentId, placeholderLookup));
+    } catch (RejectedExecutionException e) {
+      LOG.warn(
+          "Skipping implicit parent directory repair in bucket {} because executor is shut down",
+          parentId.getBucketName());
+      LOG.debug(
+          "Skipped implicit parent directory repair for {}", UriUtil.getStringPath(parentId), e);
+      return Optional.empty();
+    }
+  }
+
+  /**
+   * Creates the placeholder object of the parent directory of a deleted or renamed item if the
+   * probe found none. Best effort: a failure is logged and not thrown, and nothing is created on an
+   * interrupted thread, whose interrupt status stays set.
+   */
+  private void repairImplicitDirectory(ImplicitParentProbe probe) {
+    GcsItemId parentId = probe.parentId;
+    try {
+      if (getFromFuture(probe.placeholderLookup).isPresent()) {
+        return;
       }
+      if (Thread.currentThread().isInterrupted()) {
+        throw new InterruptedIOException(
+            "Interrupted before creating directory placeholder " + UriUtil.getStringPath(parentId));
+      }
+      gcsClient.createEmptyObject(parentId);
     } catch (IOException | RuntimeException e) {
       // Log only the bucket at WARN (paths may be sensitive); getFromFuture already restores the
       // interrupt flag on InterruptedException, so never re-set it on SocketTimeoutException.
-      String action = Thread.currentThread().isInterrupted() ? "Interrupted while" : "Failed to";
-      LOG.warn(
-          "{} repairing implicit parent directory in bucket {}", action, parentId.getBucketName());
-      LOG.debug(
-          "{} repairing implicit parent directory {}", action, UriUtil.getStringPath(parentId), e);
+      String action =
+          Thread.currentThread().isInterrupted()
+              ? "Interrupted while repairing"
+              : "Failed to repair";
+      LOG.warn("{} implicit parent directory in bucket {}", action, parentId.getBucketName());
+      LOG.debug("{} implicit parent directory {}", action, UriUtil.getStringPath(parentId), e);
+    }
+  }
+
+  private Optional<GcsItemInfo> lookupObjectInfoOptional(GcsItemId itemId) throws IOException {
+    try {
+      return Optional.of(gcsClient.getGcsItemInfo(itemId));
+    } catch (FileNotFoundException ignored) {
+      return Optional.empty();
+    }
+  }
+
+  private static boolean isDirectory(GcsItemInfo itemInfo) {
+    switch (itemInfo.getItemType()) {
+      case INFERRED_DIRECTORY:
+      case PLACEHOLDER_DIRECTORY:
+      case NATIVE_FOLDER:
+      case BUCKET:
+      case ROOT:
+        return true;
+      case OBJECT:
+        return false;
+    }
+    throw new AssertionError("Unexpected item type: " + itemInfo.getItemType());
+  }
+
+  private static void cancelIfPresent(@Nullable Future<?> future) {
+    if (future != null) {
+      future.cancel(true);
+    }
+  }
+
+  private static final class RenameMetadata {
+    private final GcsFileInfo srcInfo;
+    private final GcsItemId dstId;
+    private final boolean dstExists;
+    private final boolean dstIsDir;
+    private final Optional<GcsItemId> dstConflictingFileId;
+    private final Optional<GcsItemId> dstParentOpt;
+    private final boolean dstParentExists;
+
+    private RenameMetadata(
+        GcsFileInfo srcInfo,
+        GcsItemId dstId,
+        boolean dstExists,
+        boolean dstIsDir,
+        Optional<GcsItemId> dstConflictingFileId,
+        Optional<GcsItemId> dstParentOpt,
+        boolean dstParentExists) {
+      this.srcInfo = srcInfo;
+      this.dstId = dstId;
+      this.dstExists = dstExists;
+      this.dstIsDir = dstIsDir;
+      this.dstConflictingFileId = dstConflictingFileId;
+      this.dstParentOpt = dstParentOpt;
+      this.dstParentExists = dstParentExists;
+    }
+  }
+
+  /** A parent directory that may lack its placeholder object, and the lookup that tells. */
+  private static final class ImplicitParentProbe {
+    private final GcsItemId parentId;
+    private final Future<Optional<GcsItemInfo>> placeholderLookup;
+
+    private ImplicitParentProbe(
+        GcsItemId parentId, Future<Optional<GcsItemInfo>> placeholderLookup) {
+      this.parentId = parentId;
+      this.placeholderLookup = placeholderLookup;
+    }
+  }
+
+  /** A non-directory path probed for a file conflicting with a trailing-slash directory target. */
+  private static final class ConflictingFileProbe {
+    private final GcsItemId nonDirId;
+    private final Future<Optional<GcsItemInfo>> lookup;
+
+    private ConflictingFileProbe(GcsItemId nonDirId, Future<Optional<GcsItemInfo>> lookup) {
+      this.nonDirId = nonDirId;
+      this.lookup = lookup;
+    }
+
+    private void cancel() {
+      lookup.cancel(true);
     }
   }
 

@@ -559,6 +559,25 @@ class UriUtilTest {
   }
 
   @Test
+  void getLeafName_variousItemTypes_returnsExpectedLeafWithoutTrailingSlash() {
+    assertThat(UriUtil.getLeafName(GcsItemId.ROOT)).isEmpty();
+    assertThat(UriUtil.getLeafName(bucketId(TEST_BUCKET))).hasValue(TEST_BUCKET);
+    assertThat(UriUtil.getLeafName(objectId("file.txt"))).hasValue("file.txt");
+    assertThat(UriUtil.getLeafName(objectId("a/b/file.txt"))).hasValue("file.txt");
+    assertThat(UriUtil.getLeafName(objectId("dir/"))).hasValue("dir");
+    assertThat(UriUtil.getLeafName(objectId("a/b/dir/"))).hasValue("dir");
+    assertThat(UriUtil.getLeafName(objectId("/"))).isEmpty();
+    assertThat(UriUtil.getLeafName(objectId("a//"))).isEmpty();
+    assertThat(UriUtil.getLeafName(objectId("//"))).isEmpty();
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            UriUtil.getLeafName(
+                GcsItemId.builder().setBucketName("").setObjectName("a.txt").build()));
+    assertThrows(NullPointerException.class, () -> UriUtil.getLeafName(null));
+  }
+
+  @Test
   void isSubdirectory_sameBucketAndBoundaryCases_returnsExpectedResult() {
     GcsItemId bucket = bucketId(TEST_BUCKET);
     GcsItemId otherBucket = bucketId("other-bucket");
