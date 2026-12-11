@@ -25,6 +25,9 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
+import java.util.Collection;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -117,6 +120,82 @@ class DeleteUtilTest {
               DeleteUtil.queueObjectDeletes(
                   mockClient, clientOptions, batchExecutor, itemId("dir/"), List.of(), null));
     }
+  }
+
+  @Test
+  void groupByDepthDescending_duplicateAndBucketOnlyIds_skipsThemAndOrdersDeepestFirst() {
+    GcsItemId top = itemId("a/");
+    GcsItemId nested = itemId("a/b/");
+    GcsItemId bucketOnly = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+
+    Collection<List<GcsItemId>> grouped =
+        DeleteUtil.groupByDepthDescending(List.of(top, nested, top, bucketOnly));
+
+    assertThat(grouped).containsExactly(List.of(nested), List.of(top)).inOrder();
+  }
+
+  @Test
+  void itemIdWithPositiveGeneration_infoHasZeroGeneration_returnsIdWithoutGeneration() {
+    GcsItemId id = itemId("dir/d.txt");
+    GcsItemInfo itemInfo =
+        GcsItemInfo.builder().setItemId(id).setSize(6L).setContentGeneration(0L).build();
+
+    GcsItemId result = DeleteUtil.itemIdWithPositiveGeneration(itemInfo);
+
+    assertThat(result).isEqualTo(id);
+    assertThat(result.getContentGeneration()).isEmpty();
+  }
+
+  @Test
+  void record_interruptedIOExceptionWhileNotInterrupted_recordsWithoutRethrowing()
+      throws IOException {
+    DeleteUtil.DeleteFailureCollector collector = new DeleteUtil.DeleteFailureCollector();
+    SocketTimeoutException timeout = new SocketTimeoutException("timed out");
+
+    collector.record(timeout);
+
+    IOException thrown = assertThrows(IOException.class, collector::throwIfFailed);
+    assertThat(thrown).isSameInstanceAs(timeout);
+  }
+
+  @Test
+  void record_activeInterruptAsFirstFailure_rethrowsWithoutSuppressed() {
+    DeleteUtil.DeleteFailureCollector collector = new DeleteUtil.DeleteFailureCollector();
+    InterruptedIOException interrupt = new InterruptedIOException("interrupted");
+
+    Thread.currentThread().interrupt();
+    InterruptedIOException thrown;
+    boolean wasInterrupted;
+    try {
+      thrown = assertThrows(InterruptedIOException.class, () -> collector.record(interrupt));
+    } finally {
+      wasInterrupted = Thread.interrupted();
+    }
+
+    assertThat(wasInterrupted).isTrue();
+    assertThat(thrown).isSameInstanceAs(interrupt);
+    assertThat(thrown.getSuppressed()).isEmpty();
+  }
+
+  @Test
+  void record_sameInterruptedIOExceptionUnderInterrupt_rethrowsWithoutSelfSuppression()
+      throws IOException {
+    DeleteUtil.DeleteFailureCollector collector = new DeleteUtil.DeleteFailureCollector();
+    SocketTimeoutException same = new SocketTimeoutException("timed out");
+    collector.record(same);
+
+    Thread.currentThread().interrupt();
+    SocketTimeoutException thrown;
+    boolean wasInterrupted;
+    try {
+      thrown = assertThrows(SocketTimeoutException.class, () -> collector.record(same));
+    } finally {
+      wasInterrupted = Thread.interrupted();
+    }
+
+    assertThat(wasInterrupted).isTrue();
+    assertThat(thrown).isSameInstanceAs(same);
+    assertThat(thrown.getSuppressed()).isEmpty();
   }
 
   private static GcsItemId itemId(String objectName) {
