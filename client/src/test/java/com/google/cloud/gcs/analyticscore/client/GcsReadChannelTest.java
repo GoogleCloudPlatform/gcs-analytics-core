@@ -25,6 +25,7 @@ import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConsta
 import com.google.cloud.gcs.analyticscore.common.telemetry.MetricKey;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Operation;
 import com.google.cloud.gcs.analyticscore.common.telemetry.OperationListener;
+import com.google.cloud.gcs.analyticscore.common.telemetry.OperationSupplier;
 import com.google.cloud.gcs.analyticscore.common.telemetry.RecordingOperationListener;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.cloud.storage.BlobId;
@@ -54,6 +55,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -2646,6 +2650,118 @@ class GcsReadChannelTest {
 
     assertThrows(ExecutionException.class, () -> ranges.get(1).getByteBufferFuture().get());
     assertThat(ranges.get(0).getByteBufferFuture().get()).isSameInstanceAs(alreadyCompleted);
+  }
+
+  @Test
+  void readVectored_executorShutDown_failsAllRanges() throws Exception {
+    GcsItemId itemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
+    GcsItemInfo itemInfo =
+        GcsItemInfo.builder().setItemId(itemId).setSize(100).setContentGeneration(0L).build();
+    GcsVectoredReadOptions vectoredReadOptions =
+        GcsVectoredReadOptions.builder().setMaxMergeGap(0).setMaxMergeSize(1).build();
+    GcsReadOptions readOptions =
+        TEST_GCS_READ_OPTIONS.toBuilder().setGcsVectoredReadOptions(vectoredReadOptions).build();
+    ExecutorService shutDownExecutor = MoreExecutors.newDirectExecutorService();
+    shutDownExecutor.shutdown();
+    ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5, 12L, 4));
+
+    try (GcsReadChannel gcsReadChannel =
+        new GcsReadChannel(storage, itemInfo, readOptions, () -> shutDownExecutor, telemetry)) {
+      gcsReadChannel.readVectored(ranges, ByteBuffer::allocate);
+    }
+
+    for (GcsObjectRange range : ranges) {
+      ExecutionException exception =
+          assertThrows(
+              ExecutionException.class, () -> range.getByteBufferFuture().get(5, TimeUnit.SECONDS));
+      assertThat(exception).hasCauseThat().isInstanceOf(IOException.class);
+      assertThat(exception.getCause())
+          .hasCauseThat()
+          .isInstanceOf(RejectedExecutionException.class);
+    }
+  }
+
+  @Test
+  void readVectored_queuedTaskAborted_failsUnderlyingRanges() throws Exception {
+    GcsItemId itemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
+    GcsItemInfo itemInfo =
+        GcsItemInfo.builder().setItemId(itemId).setSize(100).setContentGeneration(0L).build();
+    GcsReadOptions readOptions =
+        TEST_GCS_READ_OPTIONS.toBuilder()
+            .setGcsVectoredReadOptions(GcsVectoredReadOptions.builder().setMaxMergeGap(10).build())
+            .build();
+    CountDownLatch workerEntered = new CountDownLatch(1);
+    CountDownLatch releaseWorker = new CountDownLatch(1);
+    ThreadPoolExecutor executor =
+        new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>());
+    ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5, 6L, 5));
+    IOException abortCause = new IOException("closed");
+
+    try (GcsReadChannel gcsReadChannel =
+        new GcsReadChannel(storage, itemInfo, readOptions, () -> executor, telemetry)) {
+      executor.execute(
+          () -> {
+            workerEntered.countDown();
+            try {
+              releaseWorker.await();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          });
+      assertThat(workerEntered.await(5, TimeUnit.SECONDS)).isTrue();
+      gcsReadChannel.readVectored(ranges, ByteBuffer::allocate);
+      List<Runnable> queuedTasks = executor.shutdownNow();
+      assertThat(queuedTasks).hasSize(1);
+      assertThat(queuedTasks.get(0)).isInstanceOf(AbortableTask.class);
+
+      ((AbortableTask) queuedTasks.get(0)).abort(abortCause);
+    } finally {
+      releaseWorker.countDown();
+      executor.shutdownNow();
+      executor.awaitTermination(5, TimeUnit.SECONDS);
+    }
+
+    for (GcsObjectRange range : ranges) {
+      ExecutionException exception =
+          assertThrows(
+              ExecutionException.class, () -> range.getByteBufferFuture().get(5, TimeUnit.SECONDS));
+      assertThat(exception).hasCauseThat().isInstanceOf(IOException.class);
+      assertThat(exception.getCause()).hasCauseThat().isSameInstanceAs(abortCause);
+    }
+  }
+
+  @Test
+  void readVectored_taskThrowsOutsideReadLoop_failsUnderlyingRanges() throws Exception {
+    GcsItemId itemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
+    GcsItemInfo itemInfo =
+        GcsItemInfo.builder().setItemId(itemId).setSize(100).setContentGeneration(0L).build();
+    RuntimeException telemetryFailure = new RuntimeException("telemetry failure");
+    Telemetry failingTelemetry =
+        new Telemetry(ImmutableList.of()) {
+          @Override
+          public <T, E extends Throwable> T measure(
+              Operation operation, OperationSupplier<T, E> operationSupplier) {
+            throw telemetryFailure;
+          }
+        };
+    ExecutorService directExecutor = MoreExecutors.newDirectExecutorService();
+    ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5));
+
+    try (GcsReadChannel gcsReadChannel =
+        new GcsReadChannel(
+            storage, itemInfo, TEST_GCS_READ_OPTIONS, () -> directExecutor, failingTelemetry)) {
+      gcsReadChannel.readVectored(ranges, ByteBuffer::allocate);
+    }
+
+    ExecutionException exception =
+        assertThrows(
+            ExecutionException.class,
+            () -> ranges.get(0).getByteBufferFuture().get(5, TimeUnit.SECONDS));
+    assertThat(exception).hasCauseThat().isInstanceOf(IOException.class);
+    assertThat(exception.getCause()).hasCauseThat().isSameInstanceAs(telemetryFailure);
   }
 
   @Test

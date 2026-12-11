@@ -39,6 +39,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.IntFunction;
 import javax.annotation.Nullable;
 
@@ -321,7 +322,12 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
         buildCombinedRanges(pendingRanges, prefetch, vectoredReadOptions);
 
     for (GcsObjectCombinedRange combinedRange : combinedRanges) {
-      executorService.execute(() -> readCombinedRange(combinedRange, allocate, operation));
+      CombinedRangeReadTask task = new CombinedRangeReadTask(combinedRange, allocate, operation);
+      try {
+        executorService.execute(task);
+      } catch (RejectedExecutionException e) {
+        task.abort(e);
+      }
     }
   }
 
@@ -567,5 +573,37 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     }
     itemId = resolvedItemInfo.getItemId();
     itemInfo = resolvedItemInfo;
+  }
+
+  private final class CombinedRangeReadTask implements AbortableTask {
+    private final GcsObjectCombinedRange combinedRange;
+    private final IntFunction<ByteBuffer> allocate;
+    private final Operation operation;
+
+    CombinedRangeReadTask(
+        GcsObjectCombinedRange combinedRange,
+        IntFunction<ByteBuffer> allocate,
+        Operation operation) {
+      this.combinedRange = combinedRange;
+      this.allocate = allocate;
+      this.operation = operation;
+    }
+
+    @Override
+    public void run() {
+      try {
+        readCombinedRange(combinedRange, allocate, operation);
+      } catch (Throwable t) {
+        abort(t);
+        if (t instanceof Error) {
+          throw (Error) t;
+        }
+      }
+    }
+
+    @Override
+    public void abort(Throwable cause) {
+      completeWithException(combinedRange, cause);
+    }
   }
 }
