@@ -17,6 +17,7 @@ package com.google.cloud.gcs.analyticscore.client;
 
 import com.google.cloud.ReadChannel;
 import com.google.cloud.storage.Storage;
+import com.google.common.math.LongMath;
 import java.io.IOException;
 
 class RandomReadStrategy extends AbstractReadStrategy {
@@ -29,7 +30,7 @@ class RandomReadStrategy extends AbstractReadStrategy {
 
   @Override
   public ReadChannel getReadChannel(long requestedPosition, int bytesToRead) throws IOException {
-    long requestedEndPosition = requestedPosition + bytesToRead;
+    long requestedEndPosition = LongMath.saturatedAdd(requestedPosition, bytesToRead);
     if (canReuseChannel(requestedPosition, requestedEndPosition)
         && performPendingSeeks(requestedPosition)) {
       return channel;
@@ -44,17 +45,38 @@ class RandomReadStrategy extends AbstractReadStrategy {
 
   private ReadChannel openBoundedReadChannel(long requestedPosition, int bytesToRead)
       throws IOException {
-    if (channel != null && channel.isOpen()) {
-      channel.close();
+    ReadChannel oldChannel = channel;
+    channel = null;
+    currentLimit = -1;
+    if (oldChannel != null && oldChannel.isOpen()) {
+      oldChannel.close();
     }
-    currentLimit = requestedPosition + Math.max(bytesToRead, options.getRandomReadMinRequestSize());
-    channel = openSdkReadChannel();
-    channel.setChunkSize(0);
-    channel.limit(currentLimit);
-    channel.seek(requestedPosition);
-    position = requestedPosition;
 
-    return channel;
+    long newLimit =
+        LongMath.saturatedAdd(
+            requestedPosition, Math.max(bytesToRead, options.getRandomReadMinRequestSize()));
+    ReadChannel newChannel = openSdkReadChannel();
+    try {
+      newChannel.setChunkSize(0);
+      newChannel.limit(newLimit);
+      newChannel.seek(requestedPosition);
+    } catch (Throwable t) {
+      closeSuppressed(newChannel, t);
+      throw t;
+    }
+
+    channel = newChannel;
+    currentLimit = newLimit;
+    position = requestedPosition;
+    return newChannel;
+  }
+
+  private static void closeSuppressed(ReadChannel channelToClose, Throwable primary) {
+    try {
+      channelToClose.close();
+    } catch (Throwable suppressed) {
+      primary.addSuppressed(suppressed);
+    }
   }
 
   @Override

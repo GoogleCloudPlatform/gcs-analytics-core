@@ -230,7 +230,7 @@ public abstract class GcsFileSystemOptions {
         TelemetryOptions.createFromOptions(analyticsCoreOptions, prefix + "analytics-core."));
 
     try {
-      return optionsBuilder.build();
+      return optionsBuilder.build(prefix);
     } catch (PatternSyntaxException e) {
       throw new IllegalArgumentException(
           "Invalid regular expression for "
@@ -307,15 +307,28 @@ public abstract class GcsFileSystemOptions {
     abstract GcsFileSystemOptions autoBuild();
 
     /**
-     * Builds the {@link GcsFileSystemOptions} instance.
+     * Builds and validates the {@link GcsFileSystemOptions} instance.
      *
-     * @throws IllegalArgumentException if predictive prefetch is enabled with invalid footer
-     *     caching or prefetch settings
+     * @throws IllegalArgumentException if the read thread count is not positive or predictive
+     *     prefetch is enabled with invalid footer caching or prefetch settings
      * @throws PatternSyntaxException if a configured marker file pattern is not a valid regular
      *     expression
      */
     public GcsFileSystemOptions build() {
+      return build("");
+    }
+
+    /**
+     * Builds and validates the file system options, reporting violations against the prefixed
+     * configuration key that caused them.
+     */
+    private GcsFileSystemOptions build(String prefix) {
       GcsFileSystemOptions options = autoBuild();
+      checkArgument(
+          options.getReadThreadCount() > 0,
+          "%s=%s must be positive",
+          prefix + READ_THREAD_COUNT_KEY,
+          options.getReadThreadCount());
       if (options.getGcsPrefetchOptions().isEnabled()) {
         GcsReadOptions readOptions = options.getGcsClientOptions().getGcsReadOptions();
         checkArgument(

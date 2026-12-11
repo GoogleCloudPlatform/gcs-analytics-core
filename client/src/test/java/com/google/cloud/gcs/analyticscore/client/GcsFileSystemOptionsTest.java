@@ -556,4 +556,85 @@ class GcsFileSystemOptionsTest {
         built.getClass().getSuperclass(),
         GcsFileSystemOptions.builder().getClass());
   }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"0", "-1", " -5 ", "-2147483648"})
+  void createFromOptions_withNonPositiveReadThreadCount_throwsIllegalArgumentException(
+      String readThreadCount) {
+    // Arrange
+    ImmutableMap<String, String> properties =
+        ImmutableMap.of("fs.gs.analytics-core.read.thread.count", readThreadCount);
+
+    // Act
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> GcsFileSystemOptions.createFromOptions(properties, "fs.gs."));
+
+    // Assert
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo(
+            "fs.gs.analytics-core.read.thread.count="
+                + readThreadCount.trim()
+                + " must be positive");
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, -1, Integer.MIN_VALUE})
+  void build_withNonPositiveReadThreadCount_throwsIllegalArgumentException(int readThreadCount) {
+    // Arrange
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder().setReadThreadCount(readThreadCount);
+
+    // Act
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    // Assert
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("analytics-core.read.thread.count=" + readThreadCount + " must be positive");
+  }
+
+  @Test
+  void toBuilder_withNonPositiveReadThreadCount_throwsIllegalArgumentException() {
+    // Arrange
+    GcsFileSystemOptions.Builder builder =
+        GcsFileSystemOptions.builder().build().toBuilder().setReadThreadCount(0);
+
+    // Act
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    // Assert
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("analytics-core.read.thread.count=0 must be positive");
+  }
+
+  @Test
+  void build_withMinimumReadThreadCount_returnsOptions() {
+    // Arrange
+    GcsFileSystemOptions.Builder builder = GcsFileSystemOptions.builder().setReadThreadCount(1);
+
+    // Act
+    GcsFileSystemOptions options = builder.build();
+
+    // Assert
+    assertThat(options.getReadThreadCount()).isEqualTo(1);
+  }
+
+  @Test
+  void createFromOptions_withMinimumReadThreadCount_returnsOptions() {
+    // Arrange
+    ImmutableMap<String, String> properties =
+        ImmutableMap.of("fs.gs.analytics-core.read.thread.count", "1");
+
+    // Act
+    GcsFileSystemOptions options = GcsFileSystemOptions.createFromOptions(properties, "fs.gs.");
+
+    // Assert
+    assertThat(options.getReadThreadCount()).isEqualTo(1);
+  }
 }
