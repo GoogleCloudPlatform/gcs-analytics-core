@@ -260,7 +260,7 @@ class OpenTelemetryReporterTest {
             .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
             .setProjectId("test-project-invalid")
             .setExportIntervalSeconds(0)
-            .build();
+            .autoBuild();
 
     try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
         mockStatic(GoogleCloudMetricExporter.class)) {

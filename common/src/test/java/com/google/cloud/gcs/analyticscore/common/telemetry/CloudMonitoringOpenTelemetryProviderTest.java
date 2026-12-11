@@ -351,8 +351,11 @@ class CloudMonitoringOpenTelemetryProviderTest {
   void getOpenTelemetry_withNonPositiveExportInterval_throwsAndClosesCleanly() {
     for (int invalidIntervalSeconds : new int[] {0, -1}) {
       OpenTelemetryOptions invalidOptions =
-          options(
-              "test-project-invalid-interval-" + invalidIntervalSeconds, invalidIntervalSeconds);
+          OpenTelemetryOptions.builder()
+              .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
+              .setProjectId("test-project-invalid-interval-" + invalidIntervalSeconds)
+              .setExportIntervalSeconds(invalidIntervalSeconds)
+              .autoBuild();
 
       try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
               mockStatic(GoogleCloudMetricExporter.class);
