@@ -1196,6 +1196,82 @@ class GcsBidiReadChannelTest {
     }
   }
 
+  @Test
+  void read_whenReadFutureFailsWithError_propagatesError() throws Exception {
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(KB).build();
+    OutOfMemoryError fatalError = new OutOfMemoryError("simulated OOM during read");
+    when(blobReadSession.readAs(any())).thenReturn(ApiFutures.immediateFailedFuture(fatalError));
+
+    try (GcsBidiReadChannel seekableReader = createChannelWithItemInfo(itemInfo)) {
+      OutOfMemoryError thrown =
+          assertThrows(OutOfMemoryError.class, () -> seekableReader.read(ByteBuffer.allocate(10)));
+
+      assertThat(thrown).isSameInstanceAs(fatalError);
+      assertThat(seekableReader.position()).isEqualTo(0L);
+    }
+  }
+
+  @Test
+  void size_whenSessionFutureFailsWithError_propagatesErrorWithoutFallback() throws Exception {
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(KB).build();
+    OutOfMemoryError fatalError = new OutOfMemoryError("simulated OOM during session init");
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.blobReadSession(any(BlobId.class)))
+        .thenReturn(ApiFutures.immediateFailedFuture(fatalError));
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
+
+    try (GcsBidiReadChannel seekableReader =
+        new GcsBidiReadChannel(
+            mockStorage, itemInfo, readOptions, executorServiceSupplier, telemetry)) {
+      OutOfMemoryError thrown = assertThrows(OutOfMemoryError.class, seekableReader::size);
+
+      assertThat(thrown).isSameInstanceAs(fatalError);
+    }
+  }
+
+  @Test
+  void readVectored_whenSessionFutureFailsWithError_propagatesError() throws Exception {
+    GcsObjectRange range = newRange(0, 10);
+    LinkageError fatalError = new LinkageError("simulated linkage error");
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.blobReadSession(any(BlobId.class)))
+        .thenReturn(ApiFutures.immediateFailedFuture(fatalError));
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
+
+    try (GcsBidiReadChannel failingReader =
+        new GcsBidiReadChannel(
+            mockStorage, itemId, readOptions, executorServiceSupplier, telemetry)) {
+      LinkageError thrown =
+          assertThrows(
+              LinkageError.class,
+              () -> failingReader.readVectored(Arrays.asList(range), ByteBuffer::allocate));
+
+      assertThat(thrown).isSameInstanceAs(fatalError);
+    }
+  }
+
+  @Test
+  void readVectored_whenSessionFutureFailsWithError_failsRangeFuturesWithError() throws Exception {
+    GcsObjectRange range = newRange(0, 10);
+    LinkageError fatalError = new LinkageError("simulated linkage error");
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.blobReadSession(any(BlobId.class)))
+        .thenReturn(ApiFutures.immediateFailedFuture(fatalError));
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
+
+    try (GcsBidiReadChannel failingReader =
+        new GcsBidiReadChannel(
+            mockStorage, itemId, readOptions, executorServiceSupplier, telemetry)) {
+      assertThrows(
+          LinkageError.class,
+          () -> failingReader.readVectored(Arrays.asList(range), ByteBuffer::allocate));
+
+      ExecutionException e =
+          assertThrows(ExecutionException.class, () -> range.getByteBufferFuture().get());
+      assertThat(e).hasCauseThat().isSameInstanceAs(fatalError);
+    }
+  }
+
   private GcsBidiReadChannel createChannelWithItemInfo(GcsItemInfo itemInfo) throws IOException {
     GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
     return new GcsBidiReadChannel(
