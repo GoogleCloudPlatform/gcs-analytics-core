@@ -31,6 +31,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.cloud.gcs.analyticscore.client.FakeGcsClientImpl;
 import com.google.cloud.gcs.analyticscore.client.FakeGcsFileSystemImpl;
+import com.google.cloud.gcs.analyticscore.client.FileAccessPattern;
 import com.google.cloud.gcs.analyticscore.client.GcsCacheOptions;
 import com.google.cloud.gcs.analyticscore.client.GcsClientOptions;
 import com.google.cloud.gcs.analyticscore.client.GcsFileInfo;
@@ -138,6 +139,7 @@ class GoogleCloudStorageInputStreamTest {
   private GoogleCloudStorageInputStream createStreamWithSecondChannel(
       VectoredSeekableByteChannel channel) throws IOException {
     VectoredSeekableByteChannel streamChannel = mock(VectoredSeekableByteChannel.class);
+    when(streamChannel.size()).thenReturn(fileSize);
     when(streamChannel.getItemInfo())
         .thenReturn(GcsItemInfo.builder().setItemId(testGcsItemId).setSize(fileSize).build());
     GcsFileSystem mockFileSystem = mock(GcsFileSystem.class);
@@ -1388,5 +1390,169 @@ class GoogleCloudStorageInputStreamTest {
             Map.entry(
                 GcsAnalyticsCoreTelemetryConstants.Operation.READ_CLOSE.name(), expectedAttrs))
         .inOrder();
+  }
+
+  private GcsFileInfo testFileInfo(long size) {
+    return GcsFileInfo.builder()
+        .setItemInfo(GcsItemInfo.builder().setItemId(testGcsItemId).setSize(size).build())
+        .setUri(testUri)
+        .setAttributes(ImmutableMap.of())
+        .build();
+  }
+
+  private GoogleCloudStorageInputStream createMockStream(
+      GcsFileInfo fileInfo, GcsFileSystem mockFs, VectoredSeekableByteChannel... channels)
+      throws IOException {
+    when(mockFs.getFileSystemOptions()).thenReturn(fileSystemOptions);
+    when(mockFs.getTelemetry()).thenReturn(new Telemetry(ImmutableList.of()));
+    when(mockFs.getCacheManager()).thenReturn(fakeFileSystem.getCacheManager());
+    if (channels.length == 1) {
+      when(mockFs.open(eq(fileInfo), any(GcsReadOptions.class))).thenReturn(channels[0]);
+    } else if (channels.length > 1) {
+      when(mockFs.open(eq(fileInfo), any(GcsReadOptions.class)))
+          .thenReturn(channels[0], Arrays.copyOfRange(channels, 1, channels.length));
+    }
+    return GoogleCloudStorageInputStream.create(mockFs, fileInfo);
+  }
+
+  @Test
+  void readFullyAndTail_openTemporaryChannelsWithRandomAccessPattern() throws IOException {
+    GcsFileInfo fileInfo = testFileInfo(fileSize);
+    VectoredSeekableByteChannel streamCh = mock(VectoredSeekableByteChannel.class);
+    VectoredSeekableByteChannel tempCh = mock(VectoredSeekableByteChannel.class);
+    when(tempCh.read(any(ByteBuffer.class))).thenReturn(10);
+    GcsFileSystem mockFs = mock(GcsFileSystem.class);
+    GoogleCloudStorageInputStream stream =
+        createMockStream(fileInfo, mockFs, streamCh, tempCh, tempCh);
+
+    stream.seek(5);
+    assertThat(stream.getPos()).isEqualTo(5);
+    stream.readFully(0, new byte[10], 0, 10);
+    assertThat(stream.getPos()).isEqualTo(5);
+    stream.readTail(new byte[10], 0, 10);
+    assertThat(stream.getPos()).isEqualTo(5);
+
+    ArgumentCaptor<GcsReadOptions> captor = ArgumentCaptor.forClass(GcsReadOptions.class);
+    verify(mockFs, times(3)).open(eq(fileInfo), captor.capture());
+    List<GcsReadOptions> options = captor.getAllValues();
+    assertThat(options.get(0).getFileAccessPattern()).isEqualTo(FileAccessPattern.AUTO_SEQUENTIAL);
+    assertThat(options.get(1).getFileAccessPattern()).isEqualTo(FileAccessPattern.RANDOM);
+    assertThat(options.get(2).getFileAccessPattern()).isEqualTo(FileAccessPattern.RANDOM);
+    assertThat(options.get(2)).isSameInstanceAs(options.get(1));
+  }
+
+  @Test
+  void readTail_immediateEofFromChannel_returnsMinusOne() throws IOException {
+    GcsFileInfo fileInfo = testFileInfo(fileSize);
+    VectoredSeekableByteChannel streamCh = mock(VectoredSeekableByteChannel.class);
+    VectoredSeekableByteChannel tailCh = mock(VectoredSeekableByteChannel.class);
+    when(tailCh.read(any(ByteBuffer.class))).thenReturn(-1);
+    GcsFileSystem mockFs = mock(GcsFileSystem.class);
+    GoogleCloudStorageInputStream stream = createMockStream(fileInfo, mockFs, streamCh, tailCh);
+
+    assertThat(stream.readTail(new byte[10], 0, 10)).isEqualTo(-1);
+  }
+
+  @Test
+  void readFully_pastEndOfKnownFile_throwsEofFastWithoutOpeningChannel() throws IOException {
+    GcsFileInfo fileInfo = testFileInfo(100L);
+    GcsFileSystem mockFs = mock(GcsFileSystem.class);
+    GoogleCloudStorageInputStream stream =
+        createMockStream(fileInfo, mockFs, mock(VectoredSeekableByteChannel.class));
+
+    EOFException ex =
+        assertThrows(EOFException.class, () -> stream.readFully(95, new byte[10], 0, 10));
+    assertThat(ex).hasMessageThat().contains("Reached the end of stream with 5 bytes left to read");
+    verify(mockFs, times(1)).open(eq(fileInfo), any(GcsReadOptions.class));
+  }
+
+  @Test
+  void readFully_withNegativeFileInfoSize_readsFromPositionalChannel() throws IOException {
+    GcsFileInfo fileInfo = testFileInfo(-1L);
+    VectoredSeekableByteChannel streamCh = mock(VectoredSeekableByteChannel.class);
+    VectoredSeekableByteChannel posCh = mock(VectoredSeekableByteChannel.class);
+    when(posCh.read(any(ByteBuffer.class))).thenAnswer(putAtMostBytes(4));
+    GcsFileSystem mockFs = mock(GcsFileSystem.class);
+    GoogleCloudStorageInputStream stream = createMockStream(fileInfo, mockFs, streamCh, posCh);
+    byte[] buffer = new byte[4];
+
+    stream.readFully(0, buffer, 0, 4);
+
+    assertThat(buffer).isEqualTo(new byte[] {0, 1, 2, 3});
+    verify(mockFs, times(2)).open(eq(fileInfo), any(GcsReadOptions.class));
+  }
+
+  @Test
+  void readFullyAndTail_zeroLength_doesNotOpenChannel() throws IOException {
+    GcsFileInfo fileInfo = testFileInfo(fileSize);
+    GcsFileSystem mockFs = mock(GcsFileSystem.class);
+    GoogleCloudStorageInputStream stream =
+        createMockStream(fileInfo, mockFs, mock(VectoredSeekableByteChannel.class));
+
+    stream.readFully(0, new byte[10], 0, 0);
+    assertThat(stream.readTail(new byte[10], 0, 0)).isEqualTo(0);
+    verify(mockFs, times(1)).open(eq(fileInfo), any(GcsReadOptions.class));
+
+    GcsFileInfo emptyFileInfo = testFileInfo(0L);
+    GcsFileSystem emptyMockFs = mock(GcsFileSystem.class);
+    GoogleCloudStorageInputStream emptyStream =
+        createMockStream(emptyFileInfo, emptyMockFs, mock(VectoredSeekableByteChannel.class));
+
+    assertThat(emptyStream.readTail(new byte[10], 0, 0)).isEqualTo(0);
+    assertThat(emptyStream.readTail(new byte[10], 0, 10)).isEqualTo(-1);
+    verify(emptyMockFs, times(1)).open(eq(emptyFileInfo), any(GcsReadOptions.class));
+  }
+
+  @Test
+  void readFully_negativePosition_throwsEofException() throws IOException {
+    googleCloudStorageInputStream = defaultGcsInputStream();
+    EOFException ex =
+        assertThrows(
+            EOFException.class,
+            () -> googleCloudStorageInputStream.readFully(-1L, new byte[10], 0, 10));
+    assertThat(ex).hasMessageThat().contains("position can't be negative: -1");
+  }
+
+  @Test
+  void readFullyAndTail_afterClose_throwsIOException() throws IOException {
+    googleCloudStorageInputStream = defaultGcsInputStream();
+    googleCloudStorageInputStream.close();
+    byte[] buf = new byte[10];
+    assertThat(
+            assertThrows(
+                IOException.class, () -> googleCloudStorageInputStream.readFully(0, buf, 0, 10)))
+        .hasMessageThat()
+        .contains("Cannot read: already closed");
+    assertThat(
+            assertThrows(
+                IOException.class, () -> googleCloudStorageInputStream.readTail(buf, 0, 10)))
+        .hasMessageThat()
+        .contains("Cannot read: already closed");
+  }
+
+  @Test
+  void readFullyAndTail_invalidArguments_throwExpectedExceptions() throws IOException {
+    googleCloudStorageInputStream = defaultGcsInputStream();
+    byte[] buf = new byte[10];
+    assertThrows(
+        NullPointerException.class, () -> googleCloudStorageInputStream.readFully(0, null, 0, 5));
+    assertThrows(
+        IndexOutOfBoundsException.class,
+        () -> googleCloudStorageInputStream.readFully(0, buf, -1, 5));
+    assertThrows(
+        IndexOutOfBoundsException.class,
+        () -> googleCloudStorageInputStream.readFully(0, buf, 0, -1));
+    assertThrows(
+        IndexOutOfBoundsException.class,
+        () -> googleCloudStorageInputStream.readFully(0, buf, 5, 6));
+
+    assertThrows(
+        NullPointerException.class, () -> googleCloudStorageInputStream.readTail(null, 0, 5));
+    assertThrows(
+        IndexOutOfBoundsException.class, () -> googleCloudStorageInputStream.readTail(buf, -1, 5));
+    assertThrows(
+        IndexOutOfBoundsException.class, () -> googleCloudStorageInputStream.readTail(buf, 0, -1));
+    assertThrows(
+        IndexOutOfBoundsException.class, () -> googleCloudStorageInputStream.readTail(buf, 5, 6));
   }
 }
