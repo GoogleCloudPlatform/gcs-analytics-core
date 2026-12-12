@@ -34,8 +34,10 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.function.IntFunction;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -506,6 +508,72 @@ class PrefetchSchedulerTest {
     return Arrays.copyOf(destination.array(), copiedBytes);
   }
 
+  @Test
+  void schedule_readerWaitsOnInFlightRange_promotesPrefetchOnce() {
+    channel.deferCompletion();
+    schedule(RANGE_OFFSET);
+    GcsObjectRange submitted = channel.submittedRanges().get(0);
+    GcsObjectRange firstReader =
+        GcsObjectRange.builder()
+            .setOffset(RANGE_OFFSET)
+            .setLength(RANGE_LENGTH)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+    GcsObjectRange secondReader =
+        GcsObjectRange.builder()
+            .setOffset(RANGE_OFFSET)
+            .setLength(RANGE_LENGTH)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+
+    bufferCache.serveVectoredFromCache(
+        ITEM_ID, ImmutableList.of(firstReader), ByteBuffer::allocate, failed -> {});
+    bufferCache.serveVectoredFromCache(
+        ITEM_ID, ImmutableList.of(secondReader), ByteBuffer::allocate, failed -> {});
+
+    assertThat(channel.promotedRanges()).containsExactly(submitted);
+  }
+
+  @Test
+  void schedule_readerWaitsDuringPrefetchVectoredSubmission_promotesAfterSubmission() {
+    channel.deferCompletion();
+    channel.onPrefetchVectored(
+        requested -> {
+          GcsObjectRange readerRange =
+              GcsObjectRange.builder()
+                  .setOffset(RANGE_OFFSET)
+                  .setLength(RANGE_LENGTH)
+                  .setByteBufferFuture(new CompletableFuture<>())
+                  .build();
+          bufferCache.serveVectoredFromCache(
+              ITEM_ID, ImmutableList.of(readerRange), ByteBuffer::allocate, failed -> {});
+        });
+
+    schedule(RANGE_OFFSET);
+
+    assertThat(channel.promotedRanges()).containsExactlyElementsIn(channel.submittedRanges());
+  }
+
+  @Test
+  void schedule_prefetchVectoredThrowsAfterEarlyWait_doesNotPromote() {
+    channel.failWith(new IOException("network error"));
+    channel.onPrefetchVectored(
+        requested -> {
+          GcsObjectRange readerRange =
+              GcsObjectRange.builder()
+                  .setOffset(RANGE_OFFSET)
+                  .setLength(RANGE_LENGTH)
+                  .setByteBufferFuture(new CompletableFuture<>())
+                  .build();
+          bufferCache.serveVectoredFromCache(
+              ITEM_ID, ImmutableList.of(readerRange), ByteBuffer::allocate, failed -> {});
+        });
+
+    schedule(RANGE_OFFSET);
+
+    assertThat(channel.promotedRanges()).isEmpty();
+  }
+
   private byte[] slice(long offset, int length) {
     return Arrays.copyOfRange(content, (int) offset, (int) offset + length);
   }
@@ -525,6 +593,8 @@ class PrefetchSchedulerTest {
   private static final class FakePrefetchChannel implements VectoredSeekableByteChannel {
     private final byte[] content;
     private final List<GcsObjectRange> ranges = new ArrayList<>();
+    private final List<GcsObjectRange> promoted = Collections.synchronizedList(new ArrayList<>());
+    private Consumer<List<GcsObjectRange>> prefetchHook;
     private boolean deferCompletion;
     private Throwable failure;
 
@@ -540,8 +610,20 @@ class PrefetchSchedulerTest {
       this.failure = failure;
     }
 
+    void onPrefetchVectored(Consumer<List<GcsObjectRange>> hook) {
+      this.prefetchHook = hook;
+    }
+
     void record(List<GcsObjectRange> requested) {
       ranges.addAll(requested);
+    }
+
+    List<GcsObjectRange> submittedRanges() {
+      return ranges;
+    }
+
+    List<GcsObjectRange> promotedRanges() {
+      return promoted;
     }
 
     ImmutableList<Range<Long>> fetchedRanges() {
@@ -551,9 +633,17 @@ class PrefetchSchedulerTest {
     }
 
     @Override
+    public void promotePrefetch(GcsObjectRange range) {
+      promoted.add(range);
+    }
+
+    @Override
     public void prefetchVectored(List<GcsObjectRange> requested, IntFunction<ByteBuffer> allocate)
         throws IOException {
       ranges.addAll(requested);
+      if (prefetchHook != null) {
+        prefetchHook.accept(requested);
+      }
       if (failure instanceof IOException) {
         throw (IOException) failure;
       }

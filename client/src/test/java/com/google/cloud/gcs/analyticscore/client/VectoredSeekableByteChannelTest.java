@@ -24,10 +24,16 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.IntFunction;
 import org.junit.jupiter.api.Test;
 
 class VectoredSeekableByteChannelTest {
+
+  @Test
+  void publicSignatures_doNotExposeGuavaTypes() {
+    ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(VectoredSeekableByteChannel.class);
+  }
 
   @Test
   void getItemInfo_defaultImplementation_returnsNull() throws Exception {
@@ -43,6 +49,21 @@ class VectoredSeekableByteChannelTest {
       assertThrows(
           UnsupportedOperationException.class,
           () -> channel.prefetchVectored(ImmutableList.of(), ByteBuffer::allocate));
+    }
+  }
+
+  @Test
+  void promotePrefetch_defaultImplementation_isNoOp() throws Exception {
+    GcsObjectRange range =
+        GcsObjectRange.builder()
+            .setOffset(0)
+            .setLength(16)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+    try (VectoredSeekableByteChannel channel = new NoOpVectoredChannel()) {
+      channel.promotePrefetch(range);
+
+      assertThat(range.getByteBufferFuture().isDone()).isFalse();
     }
   }
 

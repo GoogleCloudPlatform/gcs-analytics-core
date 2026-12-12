@@ -34,6 +34,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Schedules and cancels speculative range requests for a single open stream against {@link
@@ -123,15 +124,21 @@ final class PrefetchScheduler implements AutoCloseable {
     // complete, even when scheduling fails part way. Every fetch is created before any of them is
     // registered, so a failure can fail all of them.
     ImmutableList<GcsObjectRange> fetches = newFetches(joinTouching(uncachedRanges));
+    AtomicBoolean submitted = new AtomicBoolean();
     try {
       List<GcsObjectRange> registeredFetches = new ArrayList<>(fetches.size());
+      List<AtomicBoolean> promotionFlags = new ArrayList<>(fetches.size());
       for (GcsObjectRange fetch : fetches) {
-        if (register(fetch)) {
+        AtomicBoolean promoted = new AtomicBoolean();
+        if (register(source, fetch, promoted, submitted)) {
           registeredFetches.add(fetch);
+          promotionFlags.add(promoted);
         }
       }
       if (!registeredFetches.isEmpty()) {
         source.prefetchVectored(registeredFetches, ByteBuffer::allocate);
+        submitted.set(true);
+        promoteEarlyWaiters(source, registeredFetches, promotionFlags);
       }
       for (GcsObjectRange fetch : registeredFetches) {
         cachedRanges.add(
@@ -186,21 +193,43 @@ final class PrefetchScheduler implements AutoCloseable {
   }
 
   /** Offers the fetch to the cache and returns whether the cache stored its range. */
-  private boolean register(GcsObjectRange fetch) {
+  private boolean register(
+      VectoredSeekableByteChannel source,
+      GcsObjectRange fetch,
+      AtomicBoolean promoted,
+      AtomicBoolean submitted) {
     CompletableFuture<ByteBuffer> fetchFuture = fetch.getByteBufferFuture();
     Runnable stopTracking = () -> cancellableFetches.remove(fetchFuture);
     // The fetch is tracked before the cache can hand the range to a reader. A reader that starts
-    // waiting on the fetch stops the tracking, so cancelAll() leaves that fetch running.
+    // waiting on the fetch stops cancellation tracking and promotes the background read.
+    Runnable onReaderWait =
+        () -> {
+          stopTracking.run();
+          if (promoted.compareAndSet(false, true) && submitted.get()) {
+            source.promotePrefetch(fetch);
+          }
+        };
     cancellableFetches.add(fetchFuture);
     CompletableFuture<ByteBuffer> unused =
         fetchFuture.whenComplete((data, error) -> stopTracking.run());
     boolean stored =
         registeredStream.registerRange(
-            fetch.getOffset(), fetch.getLength(), fetchFuture, stopTracking);
+            fetch.getOffset(), fetch.getLength(), fetchFuture, onReaderWait);
     if (!stored) {
       stopTracking.run();
     }
     return stored;
+  }
+
+  private static void promoteEarlyWaiters(
+      VectoredSeekableByteChannel source,
+      List<GcsObjectRange> registeredFetches,
+      List<AtomicBoolean> promotionFlags) {
+    for (int i = 0; i < registeredFetches.size(); i++) {
+      if (promotionFlags.get(i).get()) {
+        source.promotePrefetch(registeredFetches.get(i));
+      }
+    }
   }
 
   private static void failIncompleteRanges(List<GcsObjectRange> ranges, Throwable failure) {

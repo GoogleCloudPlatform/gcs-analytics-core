@@ -57,6 +57,18 @@ public interface VectoredSeekableByteChannel extends SeekableByteChannel {
     throw new UnsupportedOperationException("This channel does not support prefetching");
   }
 
+  /**
+   * Requests foreground priority for a range previously submitted to {@link #prefetchVectored}.
+   *
+   * <p>Implementations must be idempotent, thread-safe, and cheap when called repeatedly, and must
+   * do nothing for unknown, completed, or already-running ranges. Wrapper channels that delegate
+   * {@link #prefetchVectored} should forward this method as well. The default implementation is a
+   * no-op.
+   *
+   * @param range a range previously submitted to {@link #prefetchVectored}
+   */
+  default void promotePrefetch(GcsObjectRange range) {}
+
   /** Returns the item metadata info if available, or null. */
   @Nullable
   default GcsItemInfo getItemInfo() {

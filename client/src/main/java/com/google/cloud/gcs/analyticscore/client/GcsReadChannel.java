@@ -16,6 +16,7 @@
 package com.google.cloud.gcs.analyticscore.client;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Verify.verify;
 
 import com.google.cloud.ReadChannel;
 import com.google.cloud.gcs.analyticscore.client.GcsReadChannelMetadataExtractor.ExtractedMetadata;
@@ -275,6 +276,15 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     submitVectoredRanges(ranges, allocate, /* prefetch= */ true);
   }
 
+  @Override
+  public void promotePrefetch(GcsObjectRange range) {
+    checkNotNull(range, "range cannot be null");
+    ExecutorService executorService = executorServiceSupplier.get();
+    if (executorService instanceof PrioritizedReadExecutorService) {
+      ((PrioritizedReadExecutorService) executorService).promote(range.getByteBufferFuture());
+    }
+  }
+
   private void submitVectoredRanges(
       List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate, boolean prefetch) {
     GcsAnalyticsCoreTelemetryConstants.Operation operationType =
@@ -301,10 +311,28 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     for (GcsObjectCombinedRange combinedRange : combinedRanges) {
       CombinedRangeReadTask task = new CombinedRangeReadTask(combinedRange, allocate, operation);
       try {
-        executorService.execute(task);
+        submitCombinedRangeTask(executorService, task, combinedRange, prefetch);
       } catch (RejectedExecutionException e) {
         task.abort(e);
       }
+    }
+  }
+
+  private static void submitCombinedRangeTask(
+      ExecutorService executorService,
+      CombinedRangeReadTask task,
+      GcsObjectCombinedRange combinedRange,
+      boolean prefetch) {
+    if (prefetch && executorService instanceof PrioritizedReadExecutorService) {
+      ImmutableList<GcsObjectRange> underlyingRanges = combinedRange.getUnderlyingRanges();
+      verify(
+          underlyingRanges.size() == 1,
+          "Prefetch combined range must wrap exactly one range, got %s",
+          underlyingRanges.size());
+      ((PrioritizedReadExecutorService) executorService)
+          .submitLowPriority(task, underlyingRanges.get(0).getByteBufferFuture());
+    } else {
+      executorService.execute(task);
     }
   }
 

@@ -330,6 +330,22 @@ class SmartReadChannelTest {
     verify(mockDelegate).prefetchVectored(ranges, allocate);
   }
 
+  @Test
+  void promotePrefetch_delegatesToDelegate() throws IOException {
+    SmartReadChannel smartChannel =
+        SmartReadChannel.builder()
+            .setDelegate(mockDelegate)
+            .setItemId(ITEM_ID)
+            .setCacheManager(mockCacheManager)
+            .addOptimizer(mockOptimizer)
+            .build();
+    GcsObjectRange range = newPendingRange();
+
+    smartChannel.promotePrefetch(range);
+
+    verify(mockDelegate).promotePrefetch(range);
+  }
+
   private static GcsObjectRange newPendingRange() {
     return GcsObjectRange.builder()
         .setOffset(0)
