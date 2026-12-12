@@ -49,6 +49,9 @@ import javax.annotation.Nullable;
  * running at once, and can be promoted to foreground priority via {@link #promote} when a reader
  * waits on their future.
  *
+ * <p>Promoting an already-running prefetch is a no-op and intentionally keeps its low-priority slot
+ * occupied until that read finishes, preserving the reserved threads for foreground reads.
+ *
  * <p>When {@code threadCount == 1}, {@code maxLowPriorityConcurrency} is {@code 1}, so a running
  * prefetch can delay an arriving foreground read until that single read finishes; the foreground
  * read runs immediately next ahead of any queued prefetches.
@@ -70,31 +73,32 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
   private int runningLowPriority;
   private boolean shutdown;
   private boolean shutdownNow;
-  private boolean delegateShutdownInitiated;
 
   PrioritizedReadExecutorService(int threadCount) {
     this(threadCount, Math.max(1, threadCount / 2));
   }
 
+  @VisibleForTesting
   PrioritizedReadExecutorService(int threadCount, int maxLowPriorityConcurrency) {
-    this(createDelegatePool(threadCount), threadCount, maxLowPriorityConcurrency);
+    this(createReadThreadPool(threadCount), maxLowPriorityConcurrency);
   }
 
   @VisibleForTesting
-  PrioritizedReadExecutorService(
-      ThreadPoolExecutor delegate, int threadCount, int maxLowPriorityConcurrency) {
+  PrioritizedReadExecutorService(ThreadPoolExecutor delegate, int maxLowPriorityConcurrency) {
     checkNotNull(delegate, "delegate cannot be null");
-    checkArgument(threadCount > 0, "threadCount must be positive: %s", threadCount);
+    int delegateThreadCount = delegate.getCorePoolSize();
+    checkArgument(
+        delegateThreadCount > 0, "delegate corePoolSize must be positive: %s", delegateThreadCount);
     checkArgument(
         maxLowPriorityConcurrency > 0,
         "maxLowPriorityConcurrency must be positive: %s",
         maxLowPriorityConcurrency);
     this.delegate = delegate;
-    this.threadCount = threadCount;
-    this.maxLowPriorityConcurrency = Math.min(threadCount, maxLowPriorityConcurrency);
+    this.threadCount = delegateThreadCount;
+    this.maxLowPriorityConcurrency = Math.min(delegateThreadCount, maxLowPriorityConcurrency);
   }
 
-  private static ThreadPoolExecutor createDelegatePool(int threadCount) {
+  static ThreadPoolExecutor createReadThreadPool(int threadCount) {
     checkArgument(threadCount > 0, "threadCount must be positive: %s", threadCount);
     return new ThreadPoolExecutor(
         threadCount,
@@ -195,20 +199,16 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
   @Override
   public void shutdown() {
     List<AbortableTask> droppedPrefetches;
-    boolean initiateDelegateShutdown;
     lock.lock();
     try {
       shutdown = true;
       droppedPrefetches = new ArrayList<>(lowPriorityQueue.values());
       lowPriorityQueue.clear();
-      initiateDelegateShutdown = maybeInitiateDelegateShutdownLocked();
+      maybeShutdownDelegateLocked();
     } finally {
       lock.unlock();
     }
     abortPrefetches(droppedPrefetches);
-    if (initiateDelegateShutdown) {
-      delegate.shutdown();
-    }
   }
 
   @Override
@@ -218,14 +218,8 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
     try {
       shutdown = true;
       shutdownNow = true;
-      delegateShutdownInitiated = true;
       remainingTasks = drainAllQueuesLocked();
-    } finally {
-      lock.unlock();
-    }
-    List<Runnable> droppedWorkers = delegate.shutdownNow();
-    lock.lock();
-    try {
+      List<Runnable> droppedWorkers = delegate.shutdownNow();
       dispatchedWorkers -= droppedWorkers.size();
       if (dispatchedWorkers == 0) {
         terminationReady.signalAll();
@@ -250,7 +244,7 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
   public boolean isTerminated() {
     lock.lock();
     try {
-      if (!shutdown || !delegateShutdownInitiated || dispatchedWorkers > 0) {
+      if (!shutdown || !delegate.isShutdown() || dispatchedWorkers > 0) {
         return false;
       }
     } finally {
@@ -264,7 +258,7 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
     long remainingNanos = unit.toNanos(timeout);
     lock.lock();
     try {
-      while (!(delegateShutdownInitiated && dispatchedWorkers == 0)) {
+      while (!(shutdown && delegate.isShutdown() && dispatchedWorkers == 0)) {
         if (remainingNanos <= 0L) {
           return false;
         }
@@ -308,7 +302,7 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
     for (int i = 0; i < count; i++) {
       try {
         delegate.execute(this::runWorkerLoop);
-      } catch (Throwable failure) {
+      } catch (RuntimeException | Error failure) {
         handleWorkerDispatchFailure(count - i, failure);
         return;
       }
@@ -317,69 +311,72 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
 
   private void handleWorkerDispatchFailure(int failedCount, Throwable failure) {
     List<Runnable> strandedTasks = Collections.emptyList();
-    boolean initiateDelegateShutdown = false;
+    boolean suppressRejection;
     lock.lock();
     try {
       dispatchedWorkers -= failedCount;
       if (dispatchedWorkers == 0) {
         terminationReady.signalAll();
       }
+      suppressRejection = shutdownNow && failure instanceof RejectedExecutionException;
       if (!shutdownNow) {
         if (dispatchedWorkers == 0
             && (!highPriorityQueue.isEmpty() || !lowPriorityQueue.isEmpty())) {
           strandedTasks = drainAllQueuesLocked();
         }
-        initiateDelegateShutdown = maybeInitiateDelegateShutdownLocked();
+        maybeShutdownDelegateLocked();
       }
     } finally {
       lock.unlock();
     }
     abortTasks(strandedTasks, failure);
-    if (initiateDelegateShutdown) {
-      delegate.shutdown();
+    if (suppressRejection) {
+      return;
     }
-    if (failure instanceof Error) {
-      throw (Error) failure;
+    if (failure instanceof RuntimeException) {
+      throw (RuntimeException) failure;
     }
+    throw (Error) failure;
   }
 
   private void runWorkerLoop() {
     boolean exitedNormally = false;
-    boolean initiateDelegateShutdown = false;
+    PulledTask completedTask = null;
     try {
       while (true) {
-        PulledTask pulled;
+        PulledTask nextTask;
         lock.lock();
         try {
-          pulled = pullNextTaskLocked();
-          if (pulled == null) {
+          if (completedTask != null) {
+            decrementRunningLocked(completedTask.lowPriority);
+            completedTask = null;
+          }
+          nextTask = pullNextTaskLocked();
+          if (nextTask == null) {
             dispatchedWorkers--;
-            initiateDelegateShutdown = maybeInitiateDelegateShutdownLocked();
+            maybeShutdownDelegateLocked();
             if (dispatchedWorkers == 0) {
               terminationReady.signalAll();
             }
             exitedNormally = true;
             break;
           }
+          completedTask = nextTask;
         } finally {
           lock.unlock();
         }
         try {
-          pulled.task.run();
+          nextTask.task.run();
         } finally {
           // Clear any interrupt flag left by the finished task before re-acquiring the lock so
           // stale interrupts do not bleed into the next task while preserving shutdownNow checks.
           Thread.interrupted();
-          onTaskCompleted(pulled.lowPriority);
         }
       }
     } finally {
       if (!exitedNormally) {
-        onWorkerAbnormalExit();
+        onWorkerAbnormalExit(completedTask);
       }
-    }
-    if (initiateDelegateShutdown) {
-      delegate.shutdown();
     }
   }
 
@@ -390,14 +387,16 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
     }
     Runnable highTask = highPriorityQueue.pollFirst();
     if (highTask != null) {
+      PulledTask pulled = new PulledTask(highTask, /* lowPriority= */ false);
       runningHighPriority++;
-      return new PulledTask(highTask, /* lowPriority= */ false);
+      return pulled;
     }
     if (!shutdown && runningLowPriority < maxLowPriorityConcurrency) {
       AbortableTask lowTask = pollNextUndoneLowPriorityLocked();
       if (lowTask != null) {
+        PulledTask pulled = new PulledTask(lowTask, /* lowPriority= */ true);
         runningLowPriority++;
-        return new PulledTask(lowTask, /* lowPriority= */ true);
+        return pulled;
       }
     }
     return null;
@@ -417,27 +416,24 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
     return null;
   }
 
-  private void onTaskCompleted(boolean lowPriority) {
-    lock.lock();
-    try {
-      if (lowPriority) {
-        runningLowPriority--;
-      } else {
-        runningHighPriority--;
-      }
-    } finally {
-      lock.unlock();
+  private void decrementRunningLocked(boolean lowPriority) {
+    if (lowPriority) {
+      runningLowPriority--;
+    } else {
+      runningHighPriority--;
     }
   }
 
-  private void onWorkerAbnormalExit() {
+  private void onWorkerAbnormalExit(@Nullable PulledTask completedTask) {
     int replacements;
-    boolean initiateDelegateShutdown;
     lock.lock();
     try {
+      if (completedTask != null) {
+        decrementRunningLocked(completedTask.lowPriority);
+      }
       dispatchedWorkers--;
       replacements = reserveWorkersLocked();
-      initiateDelegateShutdown = maybeInitiateDelegateShutdownLocked();
+      maybeShutdownDelegateLocked();
       if (dispatchedWorkers == 0) {
         terminationReady.signalAll();
       }
@@ -447,21 +443,16 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
     if (replacements > 0) {
       dispatchWorkers(replacements);
     }
-    if (initiateDelegateShutdown) {
-      delegate.shutdown();
-    }
   }
 
-  private boolean maybeInitiateDelegateShutdownLocked() {
+  private void maybeShutdownDelegateLocked() {
     if (shutdown
-        && !delegateShutdownInitiated
+        && !delegate.isShutdown()
         && dispatchedWorkers == 0
         && highPriorityQueue.isEmpty()) {
-      delegateShutdownInitiated = true;
+      delegate.shutdown();
       terminationReady.signalAll();
-      return true;
     }
-    return false;
   }
 
   private List<Runnable> drainAllQueuesLocked() {

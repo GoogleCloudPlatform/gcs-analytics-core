@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -48,6 +49,19 @@ class PrioritizedReadExecutorServiceTest {
   void constructor_nonPositiveLowPriorityCap_throwsIllegalArgumentException() {
     assertThrows(IllegalArgumentException.class, () -> new PrioritizedReadExecutorService(4, 0));
     assertThrows(IllegalArgumentException.class, () -> new PrioritizedReadExecutorService(4, -2));
+  }
+
+  @Test
+  void constructor_delegateWithZeroCoreThreads_throwsIllegalArgumentException() {
+    ThreadPoolExecutor zeroCoreDelegate =
+        new ThreadPoolExecutor(0, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>());
+    try {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> new PrioritizedReadExecutorService(zeroCoreDelegate, 1));
+    } finally {
+      zeroCoreDelegate.shutdownNow();
+    }
   }
 
   @Test
@@ -471,6 +485,56 @@ class PrioritizedReadExecutorServiceTest {
   }
 
   @Test
+  void awaitTermination_beforeShutdown_returnsFalse() throws Exception {
+    PrioritizedReadExecutorService executor = new PrioritizedReadExecutorService(2, 1);
+    try {
+      assertThat(executor.isTerminated()).isFalse();
+      assertThat(executor.awaitTermination(10, TimeUnit.MILLISECONDS)).isFalse();
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void shutdown_whileLowPriorityTaskRunning_letsRunningFinishAndAbortsQueued() throws Exception {
+    PrioritizedReadExecutorService executor = new PrioritizedReadExecutorService(2, 1);
+    CountDownLatch low1Started = new CountDownLatch(1);
+    CountDownLatch releaseLow1 = new CountDownLatch(1);
+    AtomicBoolean low2Ran = new AtomicBoolean();
+    CompletableFuture<Void> low1Future = new CompletableFuture<>();
+    CompletableFuture<Void> low2Future = new CompletableFuture<>();
+
+    try {
+      executor.submitLowPriority(
+          abortable(
+              () -> {
+                low1Started.countDown();
+                await(releaseLow1);
+                low1Future.complete(null);
+              },
+              low1Future),
+          low1Future);
+      assertThat(low1Started.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      executor.submitLowPriority(abortable(() -> low2Ran.set(true), low2Future), low2Future);
+
+      executor.shutdown();
+
+      assertThat(executor.isTerminated()).isFalse();
+      assertThat(executor.awaitTermination(20, TimeUnit.MILLISECONDS)).isFalse();
+      assertThat(low2Future.isCompletedExceptionally()).isTrue();
+
+      releaseLow1.countDown();
+      assertThat(executor.awaitTermination(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      assertThat(executor.isTerminated()).isTrue();
+      assertThat(low1Future.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isNull();
+      assertThat(low2Ran.get()).isFalse();
+    } finally {
+      releaseLow1.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
   void dispatchFailure_delegateThrowsError_abortsStrandedTasksAndRethrows() {
     ThreadPoolExecutor failingDelegate =
         new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
@@ -480,7 +544,7 @@ class PrioritizedReadExecutorServiceTest {
           }
         };
     PrioritizedReadExecutorService executor =
-        new PrioritizedReadExecutorService(failingDelegate, 1, 1);
+        new PrioritizedReadExecutorService(failingDelegate, 1);
     CompletableFuture<Void> taskFuture = new CompletableFuture<>();
     try {
       assertThrows(OutOfMemoryError.class, () -> executor.execute(abortable(() -> {}, taskFuture)));
@@ -491,23 +555,74 @@ class PrioritizedReadExecutorServiceTest {
   }
 
   @Test
-  void dispatchFailure_delegateRejectsAfterEnqueue_abortsStrandedTasksWithoutRethrowing() {
+  void dispatchFailure_delegateThrowsErrorWithSubmittedFuture_cancelsFutureAndRethrows() {
+    ThreadPoolExecutor failingDelegate =
+        new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
+          @Override
+          public void execute(Runnable command) {
+            throw new OutOfMemoryError("cannot create thread");
+          }
+        };
+    PrioritizedReadExecutorService executor =
+        new PrioritizedReadExecutorService(failingDelegate, 1);
+    FutureTask<Void> queuedFuture = new FutureTask<>(() -> {}, null);
+    try {
+      assertThrows(OutOfMemoryError.class, () -> executor.execute(queuedFuture));
+      assertThat(queuedFuture.isCancelled()).isTrue();
+    } finally {
+      failingDelegate.shutdownNow();
+    }
+  }
+
+  @Test
+  void dispatchFailure_delegateRejectsWhileRunning_abortsStrandedTasksAndRethrows() {
     ThreadPoolExecutor rejectingDelegate =
         new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
           @Override
           public void execute(Runnable command) {
-            throw new RejectedExecutionException("raced shutdown");
+            throw new RejectedExecutionException("unexpected delegate rejection");
           }
         };
     PrioritizedReadExecutorService executor =
-        new PrioritizedReadExecutorService(rejectingDelegate, 1, 1);
+        new PrioritizedReadExecutorService(rejectingDelegate, 1);
     CompletableFuture<Void> taskFuture = new CompletableFuture<>();
     try {
-      executor.execute(abortable(() -> {}, taskFuture));
-
+      assertThrows(
+          RejectedExecutionException.class,
+          () -> executor.execute(abortable(() -> {}, taskFuture)));
       assertThat(taskFuture.isCompletedExceptionally()).isTrue();
     } finally {
       rejectingDelegate.shutdownNow();
+    }
+  }
+
+  @Test
+  void dispatchFailure_delegateRejectsAfterShutdownNow_suppressesRejectionAndTerminates()
+      throws Exception {
+    AtomicReference<PrioritizedReadExecutorService> executorRef = new AtomicReference<>();
+    AtomicReference<List<Runnable>> drainedRef = new AtomicReference<>();
+    ThreadPoolExecutor racingDelegate =
+        new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
+          @Override
+          public void execute(Runnable command) {
+            drainedRef.set(executorRef.get().shutdownNow());
+            throw new RejectedExecutionException("raced shutdownNow");
+          }
+        };
+    PrioritizedReadExecutorService executor = new PrioritizedReadExecutorService(racingDelegate, 1);
+    executorRef.set(executor);
+    CompletableFuture<Void> taskFuture = new CompletableFuture<>();
+    AbortableTask task = abortable(() -> taskFuture.complete(null), taskFuture);
+
+    try {
+      executor.execute(task);
+
+      assertThat(drainedRef.get()).containsExactly(task);
+      assertThat(taskFuture.isDone()).isFalse();
+      assertThat(executor.awaitTermination(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      assertThat(executor.isTerminated()).isTrue();
+    } finally {
+      racingDelegate.shutdownNow();
     }
   }
 

@@ -764,20 +764,12 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   @VisibleForTesting
   Supplier<ExecutorService> initializeReadExecutionServiceSupplier() {
     boolean prefetchEnabled = fileSystemOptions.getGcsPrefetchOptions().isEnabled();
+    int readThreadCount = fileSystemOptions.getReadThreadCount();
     return Suppliers.memoize(
         () ->
             prefetchEnabled
-                ? new PrioritizedReadExecutorService(fileSystemOptions.getReadThreadCount())
-                : new ThreadPoolExecutor(
-                    fileSystemOptions.getReadThreadCount(),
-                    fileSystemOptions.getReadThreadCount(),
-                    0L,
-                    TimeUnit.MILLISECONDS,
-                    new LinkedBlockingQueue<Runnable>(),
-                    new ThreadFactoryBuilder()
-                        .setNameFormat("gcs-filesystem-range-pool-%d")
-                        .setDaemon(true)
-                        .build()));
+                ? new PrioritizedReadExecutorService(readThreadCount)
+                : PrioritizedReadExecutorService.createReadThreadPool(readThreadCount));
   }
 
   @VisibleForTesting

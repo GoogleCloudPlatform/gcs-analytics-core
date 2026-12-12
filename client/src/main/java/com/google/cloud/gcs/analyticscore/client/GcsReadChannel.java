@@ -16,6 +16,7 @@
 package com.google.cloud.gcs.analyticscore.client;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Verify.verify;
 
 import com.google.cloud.ReadChannel;
 import com.google.cloud.gcs.analyticscore.client.GcsReadChannelMetadataExtractor.ExtractedMetadata;
@@ -323,9 +324,13 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
       GcsObjectCombinedRange combinedRange,
       boolean prefetch) {
     if (prefetch && executorService instanceof PrioritizedReadExecutorService) {
+      ImmutableList<GcsObjectRange> underlyingRanges = combinedRange.getUnderlyingRanges();
+      verify(
+          underlyingRanges.size() == 1,
+          "Prefetch combined range must wrap exactly one range, got %s",
+          underlyingRanges.size());
       ((PrioritizedReadExecutorService) executorService)
-          .submitLowPriority(
-              task, combinedRange.getUnderlyingRanges().get(0).getByteBufferFuture());
+          .submitLowPriority(task, underlyingRanges.get(0).getByteBufferFuture());
     } else {
       executorService.execute(task);
     }
