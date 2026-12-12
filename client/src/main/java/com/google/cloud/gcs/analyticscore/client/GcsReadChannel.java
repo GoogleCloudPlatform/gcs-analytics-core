@@ -275,6 +275,15 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     submitVectoredRanges(ranges, allocate, /* prefetch= */ true);
   }
 
+  @Override
+  public void promotePrefetch(GcsObjectRange range) {
+    checkNotNull(range, "range cannot be null");
+    ExecutorService executorService = executorServiceSupplier.get();
+    if (executorService instanceof PrioritizedReadExecutorService) {
+      ((PrioritizedReadExecutorService) executorService).promote(range.getByteBufferFuture());
+    }
+  }
+
   private void submitVectoredRanges(
       List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate, boolean prefetch) {
     GcsAnalyticsCoreTelemetryConstants.Operation operationType =
@@ -301,10 +310,24 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     for (GcsObjectCombinedRange combinedRange : combinedRanges) {
       CombinedRangeReadTask task = new CombinedRangeReadTask(combinedRange, allocate, operation);
       try {
-        executorService.execute(task);
+        submitCombinedRangeTask(executorService, task, combinedRange, prefetch);
       } catch (RejectedExecutionException e) {
         task.abort(e);
       }
+    }
+  }
+
+  private static void submitCombinedRangeTask(
+      ExecutorService executorService,
+      CombinedRangeReadTask task,
+      GcsObjectCombinedRange combinedRange,
+      boolean prefetch) {
+    if (prefetch && executorService instanceof PrioritizedReadExecutorService) {
+      ((PrioritizedReadExecutorService) executorService)
+          .submitLowPriority(
+              task, combinedRange.getUnderlyingRanges().get(0).getByteBufferFuture());
+    } else {
+      executorService.execute(task);
     }
   }
 

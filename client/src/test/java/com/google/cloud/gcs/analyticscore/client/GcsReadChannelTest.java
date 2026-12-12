@@ -715,6 +715,155 @@ class GcsReadChannelTest {
     }
   }
 
+  @Test
+  void prefetchVectored_withPrioritizedExecutor_submitsAtLowPriorityAndPromotesOnDemand()
+      throws Exception {
+    GcsItemId itemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
+    GcsItemInfo itemInfo =
+        GcsItemInfo.builder().setItemId(itemId).setSize(11).setContentGeneration(0L).build();
+    StorageTestUtils.createBlobInStorage(
+        storage, BlobId.of(TEST_BUCKET, TEST_OBJECT), "hello world");
+    PrioritizedReadExecutorService executor = new PrioritizedReadExecutorService(2, 1);
+    CountDownLatch lowSlotHeld = new CountDownLatch(1);
+    CountDownLatch releaseLowSlot = new CountDownLatch(1);
+    CompletableFuture<Void> blockerFuture = new CompletableFuture<>();
+    ImmutableList<GcsObjectRange> prefetchRanges = createRanges(ImmutableMap.of(0L, 5));
+    ImmutableList<GcsObjectRange> foregroundRanges = createRanges(ImmutableMap.of(6L, 5));
+
+    try (GcsReadChannel gcsReadChannel =
+        new GcsReadChannel(storage, itemInfo, TEST_GCS_READ_OPTIONS, () -> executor, telemetry)) {
+      executor.submitLowPriority(
+          new AbortableTask() {
+            @Override
+            public void run() {
+              lowSlotHeld.countDown();
+              try {
+                releaseLowSlot.await();
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+              blockerFuture.complete(null);
+            }
+
+            @Override
+            public void abort(Throwable cause) {
+              blockerFuture.completeExceptionally(cause);
+            }
+          },
+          blockerFuture);
+      assertThat(lowSlotHeld.await(5, TimeUnit.SECONDS)).isTrue();
+
+      gcsReadChannel.prefetchVectored(prefetchRanges, ByteBuffer::allocate);
+      // Foreground read runs immediately on the free thread while the prefetch waits for a slot.
+      gcsReadChannel.readVectored(foregroundRanges, ByteBuffer::allocate);
+      ByteBuffer fgBuffer = foregroundRanges.get(0).getByteBufferFuture().get(5, TimeUnit.SECONDS);
+      assertThat(StandardCharsets.UTF_8.decode(fgBuffer.duplicate()).toString()).isEqualTo("world");
+      assertThat(prefetchRanges.get(0).getByteBufferFuture().isDone()).isFalse();
+
+      // Promoting moves the queued prefetch onto the foreground thread even while low slot is held.
+      gcsReadChannel.promotePrefetch(prefetchRanges.get(0));
+      ByteBuffer promotedBuffer =
+          prefetchRanges.get(0).getByteBufferFuture().get(5, TimeUnit.SECONDS);
+      assertThat(StandardCharsets.UTF_8.decode(promotedBuffer.duplicate()).toString())
+          .isEqualTo("hello");
+    } finally {
+      releaseLowSlot.countDown();
+      executor.shutdownNow();
+      executor.awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  void promotePrefetch_nullRange_throwsNullPointerException() throws IOException {
+    try (GcsReadChannel gcsReadChannel =
+        createDirectExecutorChannel("hello world", new RecordingOperationListener())) {
+      assertThrows(NullPointerException.class, () -> gcsReadChannel.promotePrefetch(null));
+    }
+  }
+
+  @Test
+  void promotePrefetch_withNonPrioritizedExecutor_isNoOp() throws IOException {
+    try (GcsReadChannel gcsReadChannel =
+        createDirectExecutorChannel("hello world", new RecordingOperationListener())) {
+      GcsObjectRange range = createRanges(ImmutableMap.of(0L, 5)).get(0);
+
+      gcsReadChannel.promotePrefetch(range);
+
+      assertThat(range.getByteBufferFuture().isDone()).isFalse();
+    }
+  }
+
+  @Test
+  void prefetchVectored_withShutdownPrioritizedExecutor_failsRangeFuture() throws Exception {
+    GcsItemId itemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
+    GcsItemInfo itemInfo =
+        GcsItemInfo.builder().setItemId(itemId).setSize(11).setContentGeneration(0L).build();
+    PrioritizedReadExecutorService executor = new PrioritizedReadExecutorService(2, 1);
+    executor.shutdown();
+    ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5));
+
+    try (GcsReadChannel gcsReadChannel =
+        new GcsReadChannel(storage, itemInfo, TEST_GCS_READ_OPTIONS, () -> executor, telemetry)) {
+      gcsReadChannel.prefetchVectored(ranges, ByteBuffer::allocate);
+
+      ExecutionException exception =
+          assertThrows(
+              ExecutionException.class,
+              () -> ranges.get(0).getByteBufferFuture().get(5, TimeUnit.SECONDS));
+      assertThat(exception).hasCauseThat().isInstanceOf(IOException.class);
+      assertThat(exception.getCause())
+          .hasCauseThat()
+          .isInstanceOf(RejectedExecutionException.class);
+    }
+  }
+
+  @Test
+  void readVectored_abortCalledTwiceOnQueuedTask_isIdempotent() throws Exception {
+    GcsItemId itemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
+    GcsItemInfo itemInfo =
+        GcsItemInfo.builder().setItemId(itemId).setSize(11).setContentGeneration(0L).build();
+    PrioritizedReadExecutorService executor = new PrioritizedReadExecutorService(1, 1);
+    CountDownLatch workerEntered = new CountDownLatch(1);
+    CountDownLatch releaseWorker = new CountDownLatch(1);
+    ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5));
+    IOException firstCause = new IOException("first");
+    IOException secondCause = new IOException("second");
+
+    try (GcsReadChannel gcsReadChannel =
+        new GcsReadChannel(storage, itemInfo, TEST_GCS_READ_OPTIONS, () -> executor, telemetry)) {
+      executor.execute(
+          () -> {
+            workerEntered.countDown();
+            try {
+              releaseWorker.await();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          });
+      assertThat(workerEntered.await(5, TimeUnit.SECONDS)).isTrue();
+      gcsReadChannel.readVectored(ranges, ByteBuffer::allocate);
+      List<Runnable> queued = executor.shutdownNow();
+      assertThat(queued).hasSize(1);
+      AbortableTask abortable = (AbortableTask) queued.get(0);
+
+      abortable.abort(firstCause);
+      abortable.abort(secondCause);
+
+      ExecutionException exception =
+          assertThrows(
+              ExecutionException.class,
+              () -> ranges.get(0).getByteBufferFuture().get(5, TimeUnit.SECONDS));
+      assertThat(exception.getCause()).hasCauseThat().isSameInstanceAs(firstCause);
+    } finally {
+      releaseWorker.countDown();
+      executor.shutdownNow();
+      executor.awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
   private GcsReadChannel createDirectExecutorChannel(String objectData, OperationListener listener)
       throws IOException {
     GcsItemId itemId =

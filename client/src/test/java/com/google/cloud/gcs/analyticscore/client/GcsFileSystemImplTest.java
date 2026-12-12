@@ -1119,6 +1119,28 @@ class GcsFileSystemImplTest {
   }
 
   @Test
+  void initializeReadExecutionServiceSupplier_whenPrefetchEnabled_returnsPrioritizedExecutor() {
+    GcsFileSystemOptions prefetchOptions =
+        TEST_GCS_FILESYSTEM_OPTIONS.toBuilder()
+            .setReadThreadCount(8)
+            .setGcsPrefetchOptions(GcsPrefetchOptions.builder().setEnabled(true).build())
+            .build();
+    try (GcsFileSystemImpl fileSystemImpl = new GcsFileSystemImpl(mockClient, prefetchOptions)) {
+      Supplier<ExecutorService> supplier = fileSystemImpl.initializeReadExecutionServiceSupplier();
+      ExecutorService executor = supplier.get();
+      try {
+        assertThat(executor).isInstanceOf(PrioritizedReadExecutorService.class);
+        PrioritizedReadExecutorService prioritized = (PrioritizedReadExecutorService) executor;
+        assertThat(prioritized.getThreadCount()).isEqualTo(8);
+        assertThat(prioritized.getMaxLowPriorityConcurrency()).isEqualTo(4);
+        assertThat(supplier.get()).isSameInstanceAs(executor);
+      } finally {
+        executor.shutdownNow();
+      }
+    }
+  }
+
+  @Test
   void
       initializeStatusExecutionServiceSupplier_whenMetadataLookupParallelEnabled_shouldReturnCachedExecutorService() {
     GcsFileSystemImpl fileSystemImpl = (GcsFileSystemImpl) gcsFileSystem;
@@ -1366,6 +1388,94 @@ class GcsFileSystemImplTest {
     assertThat(exception.getCause().getCause())
         .hasMessageThat()
         .isEqualTo("Read cancelled because GcsFileSystem is closed");
+  }
+
+  @Test
+  void close_whenInterruptedWithPrioritizedExecutor_failsQueuedForegroundAndPrefetchRanges()
+      throws Exception {
+    CountDownLatch workerStarted = new CountDownLatch(1);
+    CountDownLatch releaseWorker = new CountDownLatch(1);
+    PrioritizedReadExecutorService readExecutor = new PrioritizedReadExecutorService(1, 1);
+    ExecutorService statusExecutor = new LazyExecutorService();
+    GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(mockClient, TEST_GCS_FILESYSTEM_OPTIONS) {
+          @Override
+          Supplier<ExecutorService> initializeReadExecutionServiceSupplier() {
+            return () -> readExecutor;
+          }
+
+          @Override
+          Supplier<ExecutorService> initializeStatusExecutionServiceSupplier() {
+            return () -> statusExecutor;
+          }
+        };
+    GcsItemId itemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_OBJECT).build();
+    Storage fakeStorage = LocalStorageHelper.getOptions().getService();
+    StorageTestUtils.createBlobInStorage(
+        fakeStorage, BlobId.of(TEST_BUCKET, TEST_OBJECT), "hello world");
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(11L).build();
+    GcsObjectRange queuedForeground =
+        GcsObjectRange.builder()
+            .setOffset(0L)
+            .setLength(4)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+    GcsObjectRange queuedPrefetch =
+        GcsObjectRange.builder()
+            .setOffset(5L)
+            .setLength(4)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+    boolean wasInterrupted;
+
+    try (GcsReadChannel channel =
+        new GcsReadChannel(
+            fakeStorage,
+            itemInfo,
+            GcsReadOptions.builder().build(),
+            () -> readExecutor,
+            fs.getTelemetry())) {
+      readExecutor.execute(
+          () -> {
+            workerStarted.countDown();
+            try {
+              releaseWorker.await();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          });
+      assertThat(workerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      channel.readVectored(ImmutableList.of(queuedForeground), ByteBuffer::allocate);
+      channel.prefetchVectored(ImmutableList.of(queuedPrefetch), ByteBuffer::allocate);
+
+      Thread.currentThread().interrupt();
+      try {
+        fs.close();
+      } finally {
+        wasInterrupted = Thread.interrupted();
+      }
+    } finally {
+      releaseWorker.countDown();
+      readExecutor.shutdownNow();
+      readExecutor.awaitTermination(5, TimeUnit.SECONDS);
+    }
+
+    assertThat(wasInterrupted).isTrue();
+    ExecutionException fgException =
+        assertThrows(
+            ExecutionException.class,
+            () -> queuedForeground.getByteBufferFuture().get(5, TimeUnit.SECONDS));
+    assertThat(fgException.getCause().getCause())
+        .hasMessageThat()
+        .isEqualTo("Read cancelled because GcsFileSystem is closed");
+    ExecutionException prefetchException =
+        assertThrows(
+            ExecutionException.class,
+            () -> queuedPrefetch.getByteBufferFuture().get(5, TimeUnit.SECONDS));
+    assertThat(prefetchException.getCause().getCause())
+        .hasMessageThat()
+        .isEqualTo("Prefetch cancelled because GcsFileSystem is closed");
   }
 
   @Test
