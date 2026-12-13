@@ -37,6 +37,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import javax.annotation.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Shared read pool that runs foreground reads ahead of background prefetches.
@@ -60,6 +62,8 @@ import javax.annotation.Nullable;
  */
 final class PrioritizedReadExecutorService extends AbstractExecutorService {
 
+  private static final Logger LOG = LoggerFactory.getLogger(PrioritizedReadExecutorService.class);
+
   private final ThreadPoolExecutor delegate;
   private final int threadCount;
   private final int maxLowPriorityConcurrency;
@@ -73,7 +77,7 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
   private int dispatchedWorkers;
   private int runningHighPriority;
   private int runningLowPriority;
-  private boolean shutdown;
+  private volatile boolean shutdown;
   private boolean shutdownNow;
 
   PrioritizedReadExecutorService(ThreadPoolExecutor delegate) {
@@ -146,6 +150,16 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
   void submitLowPriority(AbortableTask task, CompletableFuture<?> rangeFuture) {
     checkNotNull(task, "task cannot be null");
     checkNotNull(rangeFuture, "rangeFuture cannot be null");
+    if (shutdown) {
+      throw new RejectedExecutionException("PrioritizedReadExecutorService is shut down");
+    }
+    if (rangeFuture.isDone()) {
+      return;
+    }
+    // Wire eviction before queuing or reserving workers so a failure cannot leave an unwired entry
+    // or leak dispatchedWorkers.
+    CompletableFuture<?> unused =
+        rangeFuture.whenComplete((ignored, error) -> removeCompletedLowPriority(rangeFuture));
     int workersToDispatch;
     lock.lock();
     try {
@@ -162,8 +176,6 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
       lock.unlock();
     }
     dispatchWorkers(workersToDispatch);
-    CompletableFuture<?> unused =
-        rangeFuture.whenComplete((ignored, error) -> removeCompletedLowPriority(rangeFuture));
   }
 
   /**
@@ -310,30 +322,46 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
 
   private boolean handleWorkerDispatchFailure(int failedCount, Throwable failure) {
     List<Runnable> strandedTasks = Collections.emptyList();
-    boolean suppressRejection;
+    boolean suppressFailure;
+    boolean logSuppressedFailure = false;
+    int remainingWorkers;
     lock.lock();
     try {
       dispatchedWorkers -= failedCount;
-      if (dispatchedWorkers == 0) {
+      remainingWorkers = dispatchedWorkers;
+      if (remainingWorkers == 0) {
         terminationReady.signalAll();
       }
-      suppressRejection = shutdownNow && failure instanceof RejectedExecutionException;
-      if (!shutdownNow) {
-        if (dispatchedWorkers == 0) {
-          strandedTasks = drainAllQueuesLocked();
-        }
+      if (shutdownNow) {
+        suppressFailure = failure instanceof RejectedExecutionException;
+      } else if (remainingWorkers > 0) {
+        // Active workers drain the queues; if every concurrent worker dispatch fails, the last
+        // failing caller sees zero remaining workers and drains and aborts all queued tasks.
+        suppressFailure = true;
+        logSuppressedFailure = true;
+      } else {
+        suppressFailure = false;
+        strandedTasks = drainAllQueuesLocked();
         maybeShutdownDelegateLocked();
       }
     } finally {
       lock.unlock();
     }
+    if (logSuppressedFailure) {
+      LOG.warn(
+          "Failed to dispatch {} worker(s); {} active worker(s) remain to drain queued reads",
+          failedCount,
+          remainingWorkers,
+          failure);
+    }
     abortTasks(strandedTasks, failure);
-    return suppressRejection;
+    return suppressFailure;
   }
 
   private void runWorkerLoop() {
     boolean exitedNormally = false;
     PulledTask completedTask = null;
+    Throwable uncaught = null;
     try {
       while (true) {
         PulledTask nextTask;
@@ -365,9 +393,26 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
           Thread.interrupted();
         }
       }
+    } catch (Throwable failure) {
+      uncaught = failure;
+      throw failure;
     } finally {
       if (!exitedNormally) {
-        onWorkerAbnormalExit(completedTask);
+        handleAbnormalWorkerExit(completedTask, uncaught);
+      }
+    }
+  }
+
+  private void handleAbnormalWorkerExit(
+      @Nullable PulledTask completedTask, @Nullable Throwable uncaught) {
+    try {
+      onWorkerAbnormalExit(completedTask);
+    } catch (Throwable exitFailure) {
+      if (uncaught == null) {
+        throw exitFailure;
+      }
+      if (exitFailure != uncaught) {
+        uncaught.addSuppressed(exitFailure);
       }
     }
   }

@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -215,24 +216,35 @@ final class PrefetchScheduler implements AutoCloseable {
       AtomicBoolean promoted,
       AtomicBoolean submitted) {
     CompletableFuture<ByteBuffer> fetchFuture = fetch.getByteBufferFuture();
+    // Clear the channel reference once promotion or completion happens so shared cache entries do
+    // not keep closed channels in memory.
+    AtomicReference<VectoredSeekableByteChannel> sourceRef = new AtomicReference<>(source);
     Runnable stopTracking = () -> cancellableFetches.remove(fetchFuture);
     // The fetch is tracked before the cache can hand the range to a reader. A reader that starts
     // waiting on the fetch stops cancellation tracking and promotes the background read.
     Runnable onReaderWait =
         () -> {
           stopTracking.run();
-          if (promoted.compareAndSet(false, true) && submitted.get()) {
-            promoteBestEffort(source, fetch);
+          if (promoted.compareAndSet(false, true)) {
+            VectoredSeekableByteChannel channel = sourceRef.getAndSet(null);
+            if (submitted.get() && channel != null) {
+              promoteBestEffort(channel, fetch);
+            }
           }
         };
     cancellableFetches.add(fetchFuture);
     CompletableFuture<ByteBuffer> unused =
-        fetchFuture.whenComplete((data, error) -> stopTracking.run());
+        fetchFuture.whenComplete(
+            (data, error) -> {
+              stopTracking.run();
+              sourceRef.set(null);
+            });
     boolean stored =
         registeredStream.registerRange(
             fetch.getOffset(), fetch.getLength(), fetchFuture, onReaderWait);
     if (!stored) {
       stopTracking.run();
+      sourceRef.set(null);
     }
     return stored;
   }

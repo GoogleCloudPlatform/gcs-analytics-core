@@ -646,25 +646,15 @@ class PrioritizedReadExecutorServiceTest {
   }
 
   @Test
-  void dispatchFailure_delegateThrowsErrorWithActiveWorkerAlive_rethrowsErrorAndLeavesTaskQueued()
+  void dispatchFailure_delegateThrowsErrorWithActiveWorkerAlive_suppressesErrorAndTaskStillRuns()
       throws Exception {
-    AtomicInteger dispatchCalls = new AtomicInteger();
-    ThreadPoolExecutor partiallyFailingDelegate =
-        new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
-          @Override
-          public void execute(Runnable command) {
-            if (dispatchCalls.incrementAndGet() > 1) {
-              throw new OutOfMemoryError("cannot create second thread");
-            }
-            super.execute(command);
-          }
-        };
+    ThreadPoolExecutor partiallyFailingDelegate = createDelegateFailingAfterFirstDispatch(2);
     PrioritizedReadExecutorService executor =
         new PrioritizedReadExecutorService(partiallyFailingDelegate, 1);
     CountDownLatch secondRan = new CountDownLatch(1);
 
     try (BlockingTask first = startBlockingForegroundTask(executor)) {
-      assertThrows(OutOfMemoryError.class, () -> executor.execute(secondRan::countDown));
+      executor.execute(secondRan::countDown);
 
       first.release();
       assertThat(secondRan.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
@@ -672,6 +662,104 @@ class PrioritizedReadExecutorServiceTest {
       executor.shutdownNow();
       partiallyFailingDelegate.shutdownNow();
     }
+  }
+
+  @Test
+  void submit_delegateThrowsErrorWithActiveWorkerAlive_returnsFutureThatCompletes()
+      throws Exception {
+    ThreadPoolExecutor partiallyFailingDelegate = createDelegateFailingAfterFirstDispatch(2);
+    PrioritizedReadExecutorService executor =
+        new PrioritizedReadExecutorService(partiallyFailingDelegate, 1);
+
+    try (BlockingTask first = startBlockingForegroundTask(executor)) {
+      Future<String> submitted = executor.submit(() -> "completed");
+
+      first.release();
+      assertThat(submitted.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isEqualTo("completed");
+    } finally {
+      executor.shutdownNow();
+      partiallyFailingDelegate.shutdownNow();
+    }
+  }
+
+  @Test
+  void promote_delegateThrowsErrorWithActiveWorkerAlive_suppressesErrorAndRunsPromotedTask()
+      throws Exception {
+    ThreadPoolExecutor partiallyFailingDelegate = createDelegateFailingAfterFirstDispatch(2);
+    PrioritizedReadExecutorService executor =
+        new PrioritizedReadExecutorService(partiallyFailingDelegate, 1);
+    CompletableFuture<String> promotedFuture = new CompletableFuture<>();
+
+    try (BlockingLowPriorityTask running = startBlockingLowPriorityTask(executor)) {
+      executor.submitLowPriority(
+          abortable(() -> promotedFuture.complete("promoted"), promotedFuture), promotedFuture);
+
+      executor.promote(promotedFuture);
+
+      running.release();
+      assertThat(promotedFuture.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isEqualTo("promoted");
+    } finally {
+      executor.shutdownNow();
+      partiallyFailingDelegate.shutdownNow();
+    }
+  }
+
+  @Test
+  void submitLowPriority_futureCancelledAfterDispatchFailureWithActiveWorker_evictsQueuedEntry()
+      throws Exception {
+    ThreadPoolExecutor partiallyFailingDelegate = createDelegateFailingAfterFirstDispatch(2);
+    PrioritizedReadExecutorService executor =
+        new PrioritizedReadExecutorService(partiallyFailingDelegate, 2);
+    CompletableFuture<Void> secondFuture = new CompletableFuture<>();
+
+    try (BlockingLowPriorityTask running = startBlockingLowPriorityTask(executor)) {
+      executor.submitLowPriority(
+          abortable(() -> secondFuture.complete(null), secondFuture), secondFuture);
+
+      secondFuture.cancel(/* mayInterruptIfRunning= */ false);
+
+      assertThat(executor.shutdownNow()).isEmpty();
+      running.release();
+      assertThat(executor.awaitTermination(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      executor.shutdownNow();
+      partiallyFailingDelegate.shutdownNow();
+    }
+  }
+
+  @Test
+  void submitLowPriority_afterShutdownWithCompletedFuture_throwsRejectedExecutionException() {
+    PrioritizedReadExecutorService executor = new PrioritizedReadExecutorService(1, 1);
+    executor.shutdown();
+
+    CompletableFuture<Void> completedFuture = CompletableFuture.completedFuture(null);
+
+    assertThrows(
+        RejectedExecutionException.class,
+        () -> executor.submitLowPriority(abortable(() -> {}, completedFuture), completedFuture));
+  }
+
+  @Test
+  void runWorkerLoop_abnormalExitReplacementDispatchFails_attachesDispatchFailureAsSuppressed()
+      throws Exception {
+    OutOfMemoryError taskError = new OutOfMemoryError("task failure");
+    OutOfMemoryError dispatchError = new OutOfMemoryError("cannot spawn replacement");
+
+    Throwable uncaught = runAbnormalExitWithReplacementFailure(taskError, dispatchError);
+
+    assertThat(uncaught).isSameInstanceAs(taskError);
+    assertThat(uncaught.getSuppressed()).asList().containsExactly(dispatchError);
+  }
+
+  @Test
+  void runWorkerLoop_abnormalExitSameErrorInstance_propagatesTaskErrorWithoutSelfSuppression()
+      throws Exception {
+    OutOfMemoryError sharedError = new OutOfMemoryError("shared oom");
+
+    Throwable uncaught = runAbnormalExitWithReplacementFailure(sharedError, sharedError);
+
+    assertThat(uncaught).isSameInstanceAs(sharedError);
+    assertThat(uncaught.getSuppressed()).isEmpty();
   }
 
   @Test
@@ -701,6 +789,75 @@ class PrioritizedReadExecutorServiceTest {
       assertThat(executor.isTerminated()).isTrue();
     } finally {
       racingDelegate.shutdownNow();
+    }
+  }
+
+  private static ThreadPoolExecutor createDelegateFailingAfterFirstDispatch(int poolSize) {
+    AtomicInteger dispatchCalls = new AtomicInteger();
+    return new ThreadPoolExecutor(
+        poolSize, poolSize, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
+      @Override
+      public void execute(Runnable command) {
+        if (dispatchCalls.incrementAndGet() > 1) {
+          throw new OutOfMemoryError("cannot create second thread");
+        }
+        super.execute(command);
+      }
+    };
+  }
+
+  private static Throwable runAbnormalExitWithReplacementFailure(
+      Error taskError, Error dispatchError) throws Exception {
+    AtomicInteger dispatchCalls = new AtomicInteger();
+    CountDownLatch uncaughtRecorded = new CountDownLatch(1);
+    AtomicReference<Throwable> uncaughtRef = new AtomicReference<>();
+    ThreadPoolExecutor failingDelegate =
+        new ThreadPoolExecutor(
+            1,
+            1,
+            0L,
+            TimeUnit.MILLISECONDS,
+            new LinkedBlockingQueue<>(),
+            runnable -> {
+              Thread thread = new Thread(runnable, "test-abnormal-exit-worker");
+              thread.setDaemon(true);
+              thread.setUncaughtExceptionHandler(
+                  (t, error) -> {
+                    uncaughtRef.set(error);
+                    uncaughtRecorded.countDown();
+                  });
+              return thread;
+            }) {
+          @Override
+          public void execute(Runnable command) {
+            if (dispatchCalls.incrementAndGet() > 1) {
+              throw dispatchError;
+            }
+            super.execute(command);
+          }
+        };
+    PrioritizedReadExecutorService executor =
+        new PrioritizedReadExecutorService(failingDelegate, 1);
+    CountDownLatch taskStarted = new CountDownLatch(1);
+    CountDownLatch releaseTask = new CountDownLatch(1);
+    CompletableFuture<Void> queuedFuture = new CompletableFuture<>();
+    try {
+      executor.execute(
+          () -> {
+            taskStarted.countDown();
+            await(releaseTask);
+            throw taskError;
+          });
+      assertThat(taskStarted.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      executor.execute(abortable(() -> queuedFuture.complete(null), queuedFuture));
+      releaseTask.countDown();
+
+      assertThat(uncaughtRecorded.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      assertThat(queuedFuture.isCompletedExceptionally()).isTrue();
+      return uncaughtRef.get();
+    } finally {
+      executor.shutdownNow();
+      failingDelegate.shutdownNow();
     }
   }
 

@@ -31,6 +31,7 @@ import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Range;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -531,6 +532,63 @@ class PrefetchSchedulerTest {
     assertThat(unserved).isEmpty();
     assertThat(channel.promotedRanges()).containsExactlyElementsIn(channel.submittedRanges());
     assertThat(readerRange.getByteBufferFuture().isDone()).isFalse();
+  }
+
+  @Test
+  void schedule_afterFetchCompletesWithOtherStreamOpen_doesNotRetainClosedChannel() {
+    try (PrefetchBufferCache.RegisteredStream otherStream = bufferCache.registerStream(ITEM_ID)) {
+      WeakReference<FakePrefetchChannel> channelRef =
+          scheduleAndCloseTransientScheduler(
+              /* deferCompletion= */ false, /* waitBeforeClose= */ false);
+
+      assertThat(bufferCache.isCovered(ITEM_ID, RANGE_OFFSET, RANGE_LENGTH)).isTrue();
+      assertThat(awaitCleared(channelRef)).isTrue();
+    }
+  }
+
+  @Test
+  void schedule_afterPromotionWithOtherStreamOpen_doesNotRetainClosedChannel() {
+    try (PrefetchBufferCache.RegisteredStream otherStream = bufferCache.registerStream(ITEM_ID)) {
+      WeakReference<FakePrefetchChannel> channelRef =
+          scheduleAndCloseTransientScheduler(
+              /* deferCompletion= */ true, /* waitBeforeClose= */ true);
+
+      assertThat(bufferCache.isCovered(ITEM_ID, RANGE_OFFSET, RANGE_LENGTH)).isTrue();
+      assertThat(awaitCleared(channelRef)).isTrue();
+    }
+  }
+
+  private WeakReference<FakePrefetchChannel> scheduleAndCloseTransientScheduler(
+      boolean deferCompletion, boolean waitBeforeClose) {
+    FakePrefetchChannel transientChannel = new FakePrefetchChannel(content);
+    if (deferCompletion) {
+      transientChannel.deferCompletion();
+    }
+    try (PrefetchScheduler transientScheduler =
+        new PrefetchScheduler(
+            bufferCache.registerStream(ITEM_ID), bufferCache.getMaxSizeBytes(), MAX_MERGE_BYTES)) {
+      transientScheduler.schedule(transientChannel, rangesAt(RANGE_OFFSET), CONTENT_LENGTH);
+      if (waitBeforeClose) {
+        startWaitingOn(RANGE_OFFSET);
+      }
+    }
+    return new WeakReference<>(transientChannel);
+  }
+
+  private static boolean awaitCleared(WeakReference<?> reference) {
+    for (int attempt = 0; attempt < 50; attempt++) {
+      if (reference.get() == null) {
+        return true;
+      }
+      System.gc();
+      try {
+        Thread.sleep(10);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        break;
+      }
+    }
+    return reference.get() == null;
   }
 
   private ImmutableList<Range<Long>> schedule(long... rangeOffsets) {
