@@ -16,6 +16,7 @@
 package com.google.cloud.gcs.analyticscore.client;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
 import com.google.api.core.ApiFuture;
@@ -201,6 +202,15 @@ class GcsBidiReadChannel extends GcsReadChannel {
   public void prefetchVectored(List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate)
       throws IOException {
     readVectoredRanges(ranges, allocate, /* prefetch= */ true);
+  }
+
+  /**
+   * No-op because bidi prefetches are issued directly on the bidi read session and do not queue at
+   * low priority on {@link PrioritizedReadExecutorService}.
+   */
+  @Override
+  public void promotePrefetch(GcsObjectRange range) {
+    checkNotNull(range, "range cannot be null");
   }
 
   private void readVectoredRanges(
