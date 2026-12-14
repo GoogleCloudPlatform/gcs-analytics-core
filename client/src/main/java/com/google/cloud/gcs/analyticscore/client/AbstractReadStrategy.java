@@ -63,10 +63,10 @@ abstract class AbstractReadStrategy implements ReadStrategy {
   @Override
   public void updateItemInfo(GcsItemInfo itemInfo) {
     checkArgument(itemInfo.getSize() >= 0, "Resolved item info must have a size, got %s", itemInfo);
-    this.itemInfo = itemInfo;
-    if (itemInfo.getItemId().getContentGeneration().isPresent()) {
+    if (GcsReadChannel.validatePinnedGeneration(itemInfo.getItemId()).isPresent()) {
       this.itemId = itemInfo.getItemId();
     }
+    this.itemInfo = itemInfo;
   }
 
   @Override
@@ -77,8 +77,9 @@ abstract class AbstractReadStrategy implements ReadStrategy {
   @Override
   public void close() throws IOException {
     if (channel != null) {
-      channel.close();
+      ReadChannel channelToClose = channel;
       channel = null;
+      channelToClose.close();
     }
   }
 
@@ -93,13 +94,7 @@ abstract class AbstractReadStrategy implements ReadStrategy {
 
   ReadChannel openSdkReadChannel() throws IOException {
     checkArgument(itemId.isGcsObject(), "Expected Gcs Object but got %s", itemId);
-    String bucketName = itemId.getBucketName();
-    String objectName = itemId.getObjectName().get();
-    BlobId blobId =
-        itemId
-            .getContentGeneration()
-            .map(gen -> BlobId.of(bucketName, objectName, gen))
-            .orElse(BlobId.of(bucketName, objectName));
+    BlobId blobId = GcsReadChannel.toReadBlobId(itemId);
     List<BlobSourceOption> sourceOptions = Lists.newArrayList();
     options.getUserProjectId().ifPresent(id -> sourceOptions.add(BlobSourceOption.userProject(id)));
     options
