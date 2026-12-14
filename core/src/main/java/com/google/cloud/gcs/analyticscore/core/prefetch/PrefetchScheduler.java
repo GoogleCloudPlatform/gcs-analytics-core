@@ -94,10 +94,13 @@ final class PrefetchScheduler implements AutoCloseable {
    *     that was too long, or whose fetch the cache did not store, is left out. Empty if {@code
    *     source} threw. A fetch that fails after this method returns is not reported here: the cache
    *     drops its range, and a read of those bytes goes to the object.
+   * @throws NullPointerException if {@code source} or {@code byteRanges} is null
    * @throws IllegalArgumentException if {@code fileSize} is negative
    */
   ImmutableList<Range<Long>> schedule(
       VectoredSeekableByteChannel source, Collection<Range<Long>> byteRanges, long fileSize) {
+    checkNotNull(source, "source cannot be null");
+    checkNotNull(byteRanges, "byteRanges cannot be null");
     checkArgument(fileSize >= 0, "fileSize must not be negative: %s", fileSize);
     Range<Long> file = Range.closedOpen(0L, fileSize);
     List<Range<Long>> cachedRanges = new ArrayList<>(byteRanges.size());

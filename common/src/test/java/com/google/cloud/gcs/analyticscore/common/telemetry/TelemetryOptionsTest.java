@@ -16,6 +16,7 @@
 package com.google.cloud.gcs.analyticscore.common.telemetry;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import java.util.HashMap;
@@ -94,5 +95,27 @@ class TelemetryOptionsTest {
     assertThat(options.getLoggingTelemetryOptions().get().isEnabled()).isTrue();
     assertThat(options.getOpenTelemetryOptions()).isPresent();
     assertThat(options.getOpenTelemetryOptions().get().isEnabled()).isFalse();
+  }
+
+  @Test
+  void createFromOptions_nullOptions_throwsNullPointerException() {
+    NullPointerException exception =
+        assertThrows(
+            NullPointerException.class, () -> TelemetryOptions.createFromOptions(null, "prefix."));
+
+    assertThat(exception).hasMessageThat().isEqualTo("analyticsCoreOptions cannot be null");
+  }
+
+  @Test
+  void createFromOptions_nullPrefix_throwsNullPointerException() {
+    Map<String, String> optionsMap = new HashMap<>();
+    optionsMap.put("nulltelemetry.logging.enabled", "true");
+    optionsMap.put("nulltelemetry.opentelemetry.enabled", "true");
+
+    NullPointerException exception =
+        assertThrows(
+            NullPointerException.class, () -> TelemetryOptions.createFromOptions(optionsMap, null));
+
+    assertThat(exception).hasMessageThat().isEqualTo("prefix cannot be null");
   }
 }
