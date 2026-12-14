@@ -1763,17 +1763,7 @@ class GcsClientImpl implements GcsClient {
   }
 
   private Blob getBlob(GcsItemId itemId) throws IOException {
-    String bucketName = itemId.getBucketName();
-    String objectName = itemId.getObjectName().get();
-    Optional<Long> contentGeneration = itemId.getContentGeneration();
-    contentGeneration.ifPresent(
-        gen ->
-            checkArgument(gen >= 0L, "contentGeneration must not be negative, but got: %s", gen));
-    BlobId blobId =
-        contentGeneration
-            .filter(gen -> gen > 0L)
-            .map(gen -> BlobId.of(bucketName, objectName, gen))
-            .orElseGet(() -> BlobId.of(bucketName, objectName));
+    BlobId blobId = GcsReadChannel.toReadBlobId(itemId);
     try {
       return storage.get(blobId, Storage.BlobGetOption.fields(BLOB_METADATA_FIELDS_ARRAY));
     } catch (StorageException storageException) {

@@ -46,13 +46,10 @@ class SequentialReadStrategy extends AbstractReadStrategy {
 
   @Override
   public void updateItemInfo(GcsItemInfo itemInfo) {
-    Optional<Long> previousGeneration = this.itemId.getContentGeneration().filter(gen -> gen > 0L);
+    Optional<Long> previousGeneration = GcsReadChannel.validatePinnedGeneration(this.itemId);
     super.updateItemInfo(itemInfo);
-    Optional<Long> updatedGeneration = this.itemId.getContentGeneration().filter(gen -> gen > 0L);
-    if (!channelUsed
-        && channel != null
-        && updatedGeneration.isPresent()
-        && !updatedGeneration.equals(previousGeneration)) {
+    Optional<Long> updatedGeneration = GcsReadChannel.validatePinnedGeneration(this.itemId);
+    if (!channelUsed && channel != null && !updatedGeneration.equals(previousGeneration)) {
       ReadChannel channelToClose = channel;
       channel = null;
       channelToClose.close();

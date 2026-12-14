@@ -26,7 +26,6 @@ import java.io.IOException;
 import java.lang.ref.SoftReference;
 import java.nio.ByteBuffer;
 import java.util.List;
-import java.util.Optional;
 import javax.annotation.Nullable;
 
 abstract class AbstractReadStrategy implements ReadStrategy {
@@ -64,7 +63,7 @@ abstract class AbstractReadStrategy implements ReadStrategy {
   @Override
   public void updateItemInfo(GcsItemInfo itemInfo) {
     checkArgument(itemInfo.getSize() >= 0, "Resolved item info must have a size, got %s", itemInfo);
-    if (itemInfo.getItemId().getContentGeneration().filter(gen -> gen > 0L).isPresent()) {
+    if (GcsReadChannel.validatePinnedGeneration(itemInfo.getItemId()).isPresent()) {
       this.itemId = itemInfo.getItemId();
     }
     this.itemInfo = itemInfo;
@@ -95,17 +94,7 @@ abstract class AbstractReadStrategy implements ReadStrategy {
 
   ReadChannel openSdkReadChannel() throws IOException {
     checkArgument(itemId.isGcsObject(), "Expected Gcs Object but got %s", itemId);
-    String bucketName = itemId.getBucketName();
-    String objectName = itemId.getObjectName().get();
-    Optional<Long> contentGeneration = itemId.getContentGeneration();
-    contentGeneration.ifPresent(
-        gen ->
-            checkArgument(gen >= 0L, "contentGeneration must not be negative, but got: %s", gen));
-    BlobId blobId =
-        contentGeneration
-            .filter(gen -> gen > 0L)
-            .map(gen -> BlobId.of(bucketName, objectName, gen))
-            .orElseGet(() -> BlobId.of(bucketName, objectName));
+    BlobId blobId = GcsReadChannel.toReadBlobId(itemId);
     List<BlobSourceOption> sourceOptions = Lists.newArrayList();
     options.getUserProjectId().ifPresent(id -> sourceOptions.add(BlobSourceOption.userProject(id)));
     options
