@@ -15,6 +15,7 @@
  */
 package com.google.cloud.gcs.analyticscore.common.telemetry;
 
+import com.google.common.base.Throwables;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -179,11 +180,8 @@ public class Telemetry implements AutoCloseable {
         }
       }
     }
-    if (primary instanceof RuntimeException) {
-      throw (RuntimeException) primary;
-    }
-    if (primary instanceof Error) {
-      throw (Error) primary;
+    if (primary != null) {
+      Throwables.throwIfUnchecked(primary);
     }
   }
 }

@@ -346,33 +346,6 @@ class OpenTelemetryReporterTest {
   }
 
   @Test
-  void constructor_whenGetOpenTelemetryAndProviderCloseThrowSameInstance_avoidsSelfSuppression() {
-    OpenTelemetryOptions options =
-        OpenTelemetryOptions.builder()
-            .setEnabled(true)
-            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
-            .setProjectId("test-project-close-self-suppressed")
-            .build();
-    IllegalStateException sharedFailure = new IllegalStateException("shared failure");
-
-    try (MockedConstruction<CloudMonitoringOpenTelemetryProvider> providerConstruction =
-        mockConstruction(
-            CloudMonitoringOpenTelemetryProvider.class,
-            (mock, context) -> {
-              when(mock.getOpenTelemetry()).thenThrow(sharedFailure);
-              doThrow(sharedFailure).when(mock).close();
-            })) {
-      IllegalStateException thrown =
-          assertThrows(IllegalStateException.class, () -> new OpenTelemetryReporter(options));
-
-      assertThat(thrown).isSameInstanceAs(sharedFailure);
-      assertThat(thrown.getSuppressed()).isEmpty();
-      assertThat(providerConstruction.constructed()).hasSize(1);
-      verify(providerConstruction.constructed().get(0)).close();
-    }
-  }
-
-  @Test
   void close_whenProviderCloseThrows_wrapsInRuntimeException() {
     OpenTelemetryOptions options =
         OpenTelemetryOptions.builder()

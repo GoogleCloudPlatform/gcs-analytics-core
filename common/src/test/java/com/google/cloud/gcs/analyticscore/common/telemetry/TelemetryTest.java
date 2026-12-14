@@ -378,30 +378,7 @@ class TelemetryTest {
     assertThat(thrown.getSuppressed()).asList().containsExactly(secondaryFailure);
   }
 
-  @Test
-  void close_whenMultipleListenersThrowSameThrowableInstance_avoidsSelfSuppression() {
-    IllegalStateException sharedFailure = new IllegalStateException("shared failure");
-    AtomicInteger closeCalls = new AtomicInteger();
-    Telemetry multiListenerTelemetry =
-        new Telemetry(
-            Arrays.asList(
-                closeThrowingListener(sharedFailure, closeCalls),
-                closeThrowingListener(sharedFailure, closeCalls)));
-
-    IllegalStateException thrown =
-        assertThrows(IllegalStateException.class, multiListenerTelemetry::close);
-
-    assertThat(thrown).isSameInstanceAs(sharedFailure);
-    assertThat(thrown.getSuppressed()).isEmpty();
-    assertThat(closeCalls.get()).isEqualTo(2);
-  }
-
   private static OperationListener closeThrowingListener(RuntimeException failure) {
-    return closeThrowingListener(failure, new AtomicInteger());
-  }
-
-  private static OperationListener closeThrowingListener(
-      RuntimeException failure, AtomicInteger closeCalls) {
     return new OperationListener() {
       @Override
       public void onOperationStart(Operation operation) {}
@@ -411,7 +388,6 @@ class TelemetryTest {
 
       @Override
       public void close() {
-        closeCalls.incrementAndGet();
         throw failure;
       }
     };

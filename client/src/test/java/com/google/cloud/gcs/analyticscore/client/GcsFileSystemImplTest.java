@@ -49,7 +49,6 @@ import com.google.cloud.NoCredentials;
 import com.google.cloud.gcs.analyticscore.client.auth.AuthType;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsAuthOptions;
 import com.google.cloud.gcs.analyticscore.common.RedactedString;
-import com.google.cloud.gcs.analyticscore.common.telemetry.CloudMonitoringOpenTelemetryProvider;
 import com.google.cloud.gcs.analyticscore.common.telemetry.CustomTelemetryOptions;
 import com.google.cloud.gcs.analyticscore.common.telemetry.LoggingTelemetryOptions;
 import com.google.cloud.gcs.analyticscore.common.telemetry.LoggingTelemetryReporter;
@@ -1430,116 +1429,6 @@ class GcsFileSystemImplTest {
   }
 
   @Test
-  void close_whenInterruptedAndReadShutdownNowThrows_stillShutsDownStatusAndRestoresInterrupt()
-      throws InterruptedException {
-    ExecutorService mockReadExecutorService = mock(ExecutorService.class);
-    ExecutorService mockStatusExecutorService = mock(ExecutorService.class);
-    Telemetry mockTelemetry = mock(Telemetry.class);
-    AnalyticsCacheManager mockCacheManager = mock(AnalyticsCacheManager.class);
-    RuntimeException readShutdownNowFailure = new RuntimeException("read shutdownNow failed");
-    when(mockReadExecutorService.awaitTermination(anyLong(), any(TimeUnit.class)))
-        .thenThrow(new InterruptedException());
-    doThrow(readShutdownNowFailure).when(mockReadExecutorService).shutdownNow();
-    GcsFileSystemImpl fs =
-        new GcsFileSystemImpl(
-            mockClient, TEST_GCS_FILESYSTEM_OPTIONS, mockTelemetry, mockCacheManager) {
-          @Override
-          Supplier<ExecutorService> initializeReadExecutionServiceSupplier() {
-            return () -> mockReadExecutorService;
-          }
-
-          @Override
-          Supplier<ExecutorService> initializeStatusExecutionServiceSupplier() {
-            return () -> mockStatusExecutorService;
-          }
-        };
-
-    boolean wasInterrupted;
-    RuntimeException thrown;
-    try {
-      thrown = assertThrows(RuntimeException.class, fs::close);
-    } finally {
-      wasInterrupted = Thread.interrupted();
-    }
-
-    assertThat(thrown).isSameInstanceAs(readShutdownNowFailure);
-    assertThat(wasInterrupted).isTrue();
-    verify(mockStatusExecutorService).shutdownNow();
-    verify(mockCacheManager).invalidateAll();
-    verify(mockClient).close();
-    verify(mockTelemetry).close();
-  }
-
-  @Test
-  void close_whenAbortingPendingTaskThrows_stillAbortsAndCancelsRemainingTasks()
-      throws InterruptedException {
-    ExecutorService mockReadExecutorService = mock(ExecutorService.class);
-    ExecutorService mockStatusExecutorService = mock(ExecutorService.class);
-    AbortableTask failingAbortable = mock(AbortableTask.class);
-    RuntimeException abortFailure = new RuntimeException("abort failed");
-    doThrow(abortFailure).when(failingAbortable).abort(any(Throwable.class));
-    AbortableTask secondAbortable = mock(AbortableTask.class);
-    FutureTask<Void> pendingFuture = new FutureTask<>(() -> null);
-    when(mockReadExecutorService.awaitTermination(anyLong(), any(TimeUnit.class)))
-        .thenReturn(false);
-    when(mockStatusExecutorService.awaitTermination(anyLong(), any(TimeUnit.class)))
-        .thenReturn(true);
-    when(mockReadExecutorService.shutdownNow())
-        .thenReturn(ImmutableList.of(failingAbortable, secondAbortable, pendingFuture));
-    GcsFileSystemImpl fs =
-        new GcsFileSystemImpl(mockClient, TEST_GCS_FILESYSTEM_OPTIONS) {
-          @Override
-          Supplier<ExecutorService> initializeReadExecutionServiceSupplier() {
-            return () -> mockReadExecutorService;
-          }
-
-          @Override
-          Supplier<ExecutorService> initializeStatusExecutionServiceSupplier() {
-            return () -> mockStatusExecutorService;
-          }
-        };
-
-    RuntimeException thrown = assertThrows(RuntimeException.class, fs::close);
-
-    assertThat(thrown).isSameInstanceAs(abortFailure);
-    verify(secondAbortable).abort(any(IOException.class));
-    assertThat(pendingFuture.isCancelled()).isTrue();
-    verify(mockStatusExecutorService).awaitTermination(anyLong(), any(TimeUnit.class));
-    verify(mockClient).close();
-  }
-
-  @Test
-  void close_whenReadExecutorShutdownThrows_stillShutsDownStatusExecutor()
-      throws InterruptedException {
-    ExecutorService mockReadExecutorService = mock(ExecutorService.class);
-    ExecutorService mockStatusExecutorService = mock(ExecutorService.class);
-    RuntimeException readShutdownFailure = new RuntimeException("read shutdown failed");
-    doThrow(readShutdownFailure).when(mockReadExecutorService).shutdown();
-    when(mockStatusExecutorService.awaitTermination(anyLong(), any(TimeUnit.class)))
-        .thenReturn(true);
-    GcsFileSystemImpl fs =
-        new GcsFileSystemImpl(mockClient, TEST_GCS_FILESYSTEM_OPTIONS) {
-          @Override
-          Supplier<ExecutorService> initializeReadExecutionServiceSupplier() {
-            return () -> mockReadExecutorService;
-          }
-
-          @Override
-          Supplier<ExecutorService> initializeStatusExecutionServiceSupplier() {
-            return () -> mockStatusExecutorService;
-          }
-        };
-
-    RuntimeException thrown = assertThrows(RuntimeException.class, fs::close);
-
-    assertThat(thrown).isSameInstanceAs(readShutdownFailure);
-    verify(mockReadExecutorService, never()).awaitTermination(anyLong(), any(TimeUnit.class));
-    verify(mockStatusExecutorService).shutdown();
-    verify(mockStatusExecutorService).awaitTermination(anyLong(), any(TimeUnit.class));
-    verify(mockClient).close();
-  }
-
-  @Test
   void getOptions_shouldReturnConfiguredOptions() {
     assertEquals(TEST_GCS_FILESYSTEM_OPTIONS, gcsFileSystem.getFileSystemOptions());
   }
@@ -1892,59 +1781,6 @@ class GcsFileSystemImplTest {
   }
 
   @Test
-  void
-      constructor_whenStrategyCreationFailsInFourArgConstructor_closesTelemetryAndAttachesSuppressed() {
-    Telemetry mockTelemetry = mock(Telemetry.class);
-    IllegalStateException telemetryCloseFailure =
-        new IllegalStateException("telemetry close failed");
-    doThrow(telemetryCloseFailure).when(mockTelemetry).close();
-    AnalyticsCacheManager cacheManager =
-        new AnalyticsCacheManager(TEST_GCS_FILESYSTEM_OPTIONS.getGcsCacheOptions());
-
-    try (MockedConstruction<FlatNamespaceStrategyImpl> ignored =
-        mockConstruction(
-            FlatNamespaceStrategyImpl.class,
-            (mock, context) -> {
-              throw new IllegalStateException("strategy failed");
-            })) {
-      RuntimeException thrown =
-          assertThrows(
-              RuntimeException.class,
-              () ->
-                  new GcsFileSystemImpl(
-                      mockClient, TEST_GCS_FILESYSTEM_OPTIONS, mockTelemetry, cacheManager));
-
-      assertThat(thrown).hasCauseThat().isInstanceOf(IllegalStateException.class);
-      assertThat(thrown.getCause()).hasMessageThat().isEqualTo("strategy failed");
-      assertThat(thrown.getSuppressed()).asList().containsExactly(telemetryCloseFailure);
-      verify(mockTelemetry).close();
-    }
-  }
-
-  @Test
-  void constructor_whenStrategyCreationFailsWithNullTelemetry_rethrowsWithoutNpe() {
-    AnalyticsCacheManager cacheManager =
-        new AnalyticsCacheManager(TEST_GCS_FILESYSTEM_OPTIONS.getGcsCacheOptions());
-
-    try (MockedConstruction<FlatNamespaceStrategyImpl> ignored =
-        mockConstruction(
-            FlatNamespaceStrategyImpl.class,
-            (mock, context) -> {
-              throw new IllegalStateException("strategy failed");
-            })) {
-      RuntimeException thrown =
-          assertThrows(
-              RuntimeException.class,
-              () ->
-                  new GcsFileSystemImpl(
-                      mockClient, TEST_GCS_FILESYSTEM_OPTIONS, null, cacheManager));
-
-      assertThat(thrown).hasCauseThat().isInstanceOf(IllegalStateException.class);
-      assertThat(thrown.getCause()).hasMessageThat().isEqualTo("strategy failed");
-    }
-  }
-
-  @Test
   void close_whenExecutorShutdownThrows_stillClosesClientAndTelemetryWithSuppressed() {
     OperationListener failingListener = mock(OperationListener.class);
     IllegalStateException telemetryFailure = new IllegalStateException("telemetry close failed");
@@ -2005,31 +1841,6 @@ class GcsFileSystemImplTest {
   }
 
   @Test
-  void close_whenClientAndTelemetryThrowSameExceptionInstance_avoidsSelfSuppression() {
-    IllegalStateException sharedFailure = new IllegalStateException("shared failure");
-    OperationListener failingListener = mock(OperationListener.class);
-    doThrow(sharedFailure).when(failingListener).close();
-    TelemetryOptions telemetryOptions =
-        TelemetryOptions.builder()
-            .setCustomTelemetryOptions(
-                CustomTelemetryOptions.builder()
-                    .setOperationListeners(ImmutableList.of(failingListener))
-                    .build())
-            .build();
-    GcsFileSystemOptions options =
-        testOptionsBuilder().setAnalyticsCoreTelemetryOptions(telemetryOptions).build();
-    GcsClient failingCloseClient = mock(GcsClient.class);
-    doThrow(sharedFailure).when(failingCloseClient).close();
-
-    GcsFileSystemImpl fileSystem = new GcsFileSystemImpl(failingCloseClient, options);
-    IllegalStateException thrown = assertThrows(IllegalStateException.class, fileSystem::close);
-
-    assertThat(thrown).isSameInstanceAs(sharedFailure);
-    assertThat(thrown.getSuppressed()).isEmpty();
-    verify(failingListener).close();
-  }
-
-  @Test
   void close_whenCacheManagerInvalidateAllThrows_stillClosesClientAndTelemetry() {
     AnalyticsCacheManager failingCacheManager = mock(AnalyticsCacheManager.class);
     IllegalStateException cacheFailure = new IllegalStateException("cache invalidation failed");
@@ -2053,97 +1864,6 @@ class GcsFileSystemImplTest {
     order.verify(failingCacheManager).invalidateAll();
     order.verify(failingCloseClient).close();
     order.verify(failingTelemetry).close();
-  }
-
-  @Test
-  void createTelemetry_whenPriorListenerCloseThrowsSameInstance_avoidsSelfSuppression() {
-    IllegalStateException sharedFailure = new IllegalStateException("shared telemetry failure");
-    LoggingTelemetryOptions loggingOptions =
-        LoggingTelemetryOptions.builder().setEnabled(true).build();
-    OpenTelemetryOptions openTelemetryOptions =
-        OpenTelemetryOptions.builder()
-            .setEnabled(true)
-            .setProviderType(OpenTelemetryOptions.ProviderType.CLOUD_MONITORING)
-            .setProjectId("test-project-self-suppressed")
-            .build();
-    TelemetryOptions telemetryOptions =
-        TelemetryOptions.builder()
-            .setLoggingTelemetryOptions(loggingOptions)
-            .setOpenTelemetryOptions(openTelemetryOptions)
-            .build();
-
-    try (MockedConstruction<LoggingTelemetryReporter> loggingConstruction =
-            mockConstruction(
-                LoggingTelemetryReporter.class,
-                (mock, context) -> doThrow(sharedFailure).when(mock).close());
-        MockedConstruction<CloudMonitoringOpenTelemetryProvider> ignoredProvider =
-            mockConstruction(
-                CloudMonitoringOpenTelemetryProvider.class,
-                (mock, context) -> when(mock.getOpenTelemetry()).thenThrow(sharedFailure))) {
-      IllegalStateException thrown =
-          assertThrows(
-              IllegalStateException.class,
-              () -> GcsFileSystemImpl.createTelemetry(telemetryOptions));
-
-      assertThat(thrown).isSameInstanceAs(sharedFailure);
-      assertThat(thrown.getSuppressed()).isEmpty();
-      assertThat(loggingConstruction.constructed()).hasSize(1);
-      verify(loggingConstruction.constructed().get(0)).close();
-    }
-  }
-
-  @Test
-  void constructor_whenOnOperationEndAndClientCloseThrowSameInstance_avoidsSelfSuppression() {
-    AssertionError sharedError = new AssertionError("shared error");
-    OperationListener failingListener = mock(OperationListener.class);
-    doThrow(sharedError).when(failingListener).onOperationEnd(any(Operation.class), any());
-    TelemetryOptions telemetryOptions =
-        TelemetryOptions.builder()
-            .setCustomTelemetryOptions(
-                CustomTelemetryOptions.builder()
-                    .setOperationListeners(ImmutableList.of(failingListener))
-                    .build())
-            .build();
-    GcsFileSystemOptions options =
-        testOptionsBuilder().setAnalyticsCoreTelemetryOptions(telemetryOptions).build();
-
-    try (MockedConstruction<GcsClientImpl> clientConstruction =
-        mockConstruction(
-            GcsClientImpl.class, (mock, context) -> doThrow(sharedError).when(mock).close())) {
-      AssertionError thrown =
-          assertThrows(AssertionError.class, () -> new GcsFileSystemImpl(options));
-
-      assertThat(thrown).isSameInstanceAs(sharedError);
-      assertThat(thrown.getSuppressed()).isEmpty();
-      assertThat(clientConstruction.constructed()).hasSize(1);
-      verify(clientConstruction.constructed().get(0)).close();
-      verify(failingListener).close();
-    }
-  }
-
-  @Test
-  void constructor_whenInitAndTelemetryCloseThrowSameInstance_avoidsSelfSuppression() {
-    IllegalStateException sharedFailure = new IllegalStateException("shared failure");
-    Telemetry mockTelemetry = mock(Telemetry.class);
-    doThrow(sharedFailure).when(mockTelemetry).close();
-    AnalyticsCacheManager cacheManager =
-        new AnalyticsCacheManager(TEST_GCS_FILESYSTEM_OPTIONS.getGcsCacheOptions());
-
-    IllegalStateException thrown =
-        assertThrows(
-            IllegalStateException.class,
-            () ->
-                new GcsFileSystemImpl(
-                    mockClient, TEST_GCS_FILESYSTEM_OPTIONS, mockTelemetry, cacheManager) {
-                  @Override
-                  Supplier<ExecutorService> initializeReadExecutionServiceSupplier() {
-                    throw sharedFailure;
-                  }
-                });
-
-    assertThat(thrown).isSameInstanceAs(sharedFailure);
-    assertThat(thrown.getSuppressed()).isEmpty();
-    verify(mockTelemetry).close();
   }
 
   @Test

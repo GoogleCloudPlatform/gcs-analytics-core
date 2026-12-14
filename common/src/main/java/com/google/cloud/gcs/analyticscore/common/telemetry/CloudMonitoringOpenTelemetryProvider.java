@@ -17,6 +17,8 @@ package com.google.cloud.gcs.analyticscore.common.telemetry;
 
 import com.google.cloud.opentelemetry.metric.GoogleCloudMetricExporter;
 import com.google.cloud.opentelemetry.metric.MetricConfiguration;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.contrib.gcp.resource.GCPResourceProvider;
@@ -48,9 +50,13 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Active providers sharing the same configuration reuse a single SDK instance via reference
  * counting; when the last provider for a configuration closes, the shared SDK is flushed and shut
- * down. A deterministic {@code service.instance.id} is derived per {@code (JVM, configuration)} so
- * concurrent configurations targeting the same project stay distinct while reopened configurations
- * within the same JVM retain time-series continuity.
+ * down. The registry entry is removed under {@code REGISTRY_LOCK} before the out-of-lock {@code
+ * forceFlush} and SDK shutdown (up to 10s + 10s), so shutdown I/O never blocks new or unrelated
+ * providers; as an accepted trade-off, a provider reopened for the same {@code (projectId,
+ * exportInterval)} while shutdown is still in flight may briefly export under the same
+ * deterministic {@code service.instance.id}. A deterministic {@code service.instance.id} is derived
+ * per {@code (JVM, configuration)} so concurrent configurations targeting the same project stay
+ * distinct while reopened configurations within the same JVM retain time-series continuity.
  */
 public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvider {
   private static final Logger LOG =
@@ -65,7 +71,12 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
   private volatile boolean closed = false;
 
   public CloudMonitoringOpenTelemetryProvider(OpenTelemetryOptions openTelemetryOptions) {
-    Duration exportInterval = Duration.ofSeconds(openTelemetryOptions.getExportIntervalSeconds());
+    int exportIntervalSeconds = openTelemetryOptions.getExportIntervalSeconds();
+    Preconditions.checkArgument(
+        exportIntervalSeconds > 0,
+        "Export interval must be positive, but was %s seconds",
+        exportIntervalSeconds);
+    Duration exportInterval = Duration.ofSeconds(exportIntervalSeconds);
     Optional<String> projectId = openTelemetryOptions.getProjectId();
     this.sdkKey = new SdkKey(projectId, exportInterval);
     synchronized (REGISTRY_LOCK) {
@@ -94,13 +105,12 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
     OpenTelemetrySdk discardedSdk = null;
     IllegalStateException closedFailure = null;
     synchronized (sharedSdk.initLock) {
-      synchronized (REGISTRY_LOCK) {
-        if (closed) {
-          throw new IllegalStateException("CloudMonitoringOpenTelemetryProvider is closed");
-        }
-        if (sharedSdk.sdk != null) {
-          return sharedSdk.sdk;
-        }
+      if (closed) {
+        throw new IllegalStateException("CloudMonitoringOpenTelemetryProvider is closed");
+      }
+      existing = sharedSdk.sdk;
+      if (existing != null) {
+        return existing;
       }
 
       OpenTelemetrySdk created = buildOpenTelemetrySdk(sdkKey);
@@ -184,9 +194,6 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
   }
 
   private SdkMeterProvider getMeterProviderWithCloudMonitoringExporter(SdkKey key) {
-    if (key.exportInterval.compareTo(Duration.ZERO) <= 0) {
-      throw new IllegalArgumentException("Export interval must be positive: " + key.exportInterval);
-    }
     Resource resource =
         Resource.getDefault().merge(getGcpResource()).merge(getInstanceResource(key));
     SdkMeterProviderBuilder meterProviderBuilder = SdkMeterProvider.builder().setResource(resource);
@@ -245,6 +252,13 @@ public class CloudMonitoringOpenTelemetryProvider implements OpenTelemetryProvid
     MetricConfiguration.Builder configBuilder = MetricConfiguration.builder();
     projectId.ifPresent(configBuilder::setProjectId);
     return configBuilder.build();
+  }
+
+  @VisibleForTesting
+  static int getRegistrySize() {
+    synchronized (REGISTRY_LOCK) {
+      return REGISTRY.size();
+    }
   }
 
   static final class SdkKey {

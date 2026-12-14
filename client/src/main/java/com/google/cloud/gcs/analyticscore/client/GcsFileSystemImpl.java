@@ -176,9 +176,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
         try {
           createdClientHolder[0].close();
         } catch (Throwable closeThrowable) {
-          if (closeThrowable != t) {
-            t.addSuppressed(closeThrowable);
-          }
+          recordFailure(t, closeThrowable);
         }
       }
       closeTelemetryQuietly(this.telemetry, t);
@@ -217,22 +215,17 @@ public class GcsFileSystemImpl implements GcsFileSystem {
       GcsFileSystemOptions fileSystemOptions,
       Telemetry telemetry,
       AnalyticsCacheManager cacheManager) {
-    try {
-      this.gcsClient = gcsClient;
-      this.fileSystemOptions = fileSystemOptions;
-      this.readExecutorServiceSupplier = initializeReadExecutionServiceSupplier();
-      this.statusExecutorServiceSupplier = initializeStatusExecutionServiceSupplier();
-      this.telemetry = telemetry;
-      this.cacheManager = cacheManager;
-      this.flatStrategy =
-          new FlatNamespaceStrategyImpl(
-              this.gcsClient, this.fileSystemOptions, /* markerFilePattern= */ Optional.empty());
-      this.hnsStrategy =
-          new HierarchicalNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
-    } catch (Throwable t) {
-      closeTelemetryQuietly(telemetry, t);
-      throw t;
-    }
+    this.gcsClient = gcsClient;
+    this.fileSystemOptions = fileSystemOptions;
+    this.readExecutorServiceSupplier = initializeReadExecutionServiceSupplier();
+    this.statusExecutorServiceSupplier = initializeStatusExecutionServiceSupplier();
+    this.telemetry = telemetry;
+    this.cacheManager = cacheManager;
+    this.flatStrategy =
+        new FlatNamespaceStrategyImpl(
+            this.gcsClient, this.fileSystemOptions, /* markerFilePattern= */ Optional.empty());
+    this.hnsStrategy =
+        new HierarchicalNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
   }
 
   private static AnalyticsCacheManager createCacheManagerOrCloseTelemetry(
@@ -246,15 +239,10 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   }
 
   private static void closeTelemetryQuietly(Telemetry telemetry, Throwable primary) {
-    if (telemetry == null) {
-      return;
-    }
     try {
       telemetry.close();
     } catch (Throwable closeThrowable) {
-      if (closeThrowable != primary) {
-        primary.addSuppressed(closeThrowable);
-      }
+      recordFailure(primary, closeThrowable);
     }
   }
 
@@ -534,82 +522,53 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   public void close() {
     Throwable primaryThrowable = null;
     try {
-      ExecutorService readExecutorService = readExecutorServiceSupplier.get();
-      ExecutorService statusExecutorService = statusExecutorServiceSupplier.get();
-      boolean readShutdownSucceeded = false;
-      try {
-        readExecutorService.shutdown();
-        readShutdownSucceeded = true;
-      } catch (Throwable t) {
-        primaryThrowable = recordFailure(primaryThrowable, t);
-      }
-      boolean statusShutdownSucceeded = false;
-      try {
-        statusExecutorService.shutdown();
-        statusShutdownSucceeded = true;
-      } catch (Throwable t) {
-        primaryThrowable = recordFailure(primaryThrowable, t);
-      }
-      boolean readShutdownNowAttempted = false;
-      try {
-        // Wait a total of EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS for both thread pools to terminate.
-        long deadline =
-            System.nanoTime() + TimeUnit.SECONDS.toNanos(EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS);
-        // First, wait for the read executor service to terminate.
-        if (readShutdownSucceeded
-            && !readExecutorService.awaitTermination(
-                EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-          readShutdownNowAttempted = true;
-          try {
-            shutdownNowAndAbortPending(readExecutorService);
-          } catch (Throwable t) {
-            primaryThrowable = recordFailure(primaryThrowable, t);
-          }
-        }
-        // Then, wait for the status executor service to terminate, with the remaining time.
-        if (statusShutdownSucceeded
-            && !statusExecutorService.awaitTermination(
-                Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
-          shutdownNowAndAbortPending(statusExecutorService);
-        }
-      } catch (InterruptedException e) {
-        try {
-          if (!readShutdownNowAttempted) {
-            shutdownNowAndAbortPending(readExecutorService);
-          }
-        } catch (Throwable t) {
-          primaryThrowable = recordFailure(primaryThrowable, t);
-        } finally {
-          try {
-            shutdownNowAndAbortPending(statusExecutorService);
-          } finally {
-            Thread.currentThread().interrupt();
-          }
-        }
-      }
+      shutdownExecutors();
     } catch (Throwable t) {
       primaryThrowable = recordFailure(primaryThrowable, t);
-    } finally {
-      try {
-        cacheManager.invalidateAll();
-      } catch (Throwable t) {
-        primaryThrowable = recordFailure(primaryThrowable, t);
-      } finally {
-        try {
-          gcsClient.close();
-        } catch (Throwable t) {
-          primaryThrowable = recordFailure(primaryThrowable, t);
-        } finally {
-          try {
-            telemetry.close();
-          } catch (Throwable t) {
-            primaryThrowable = recordFailure(primaryThrowable, t);
-          }
-        }
-      }
+    }
+    try {
+      cacheManager.invalidateAll();
+    } catch (Throwable t) {
+      primaryThrowable = recordFailure(primaryThrowable, t);
+    }
+    try {
+      gcsClient.close();
+    } catch (Throwable t) {
+      primaryThrowable = recordFailure(primaryThrowable, t);
+    }
+    try {
+      telemetry.close();
+    } catch (Throwable t) {
+      primaryThrowable = recordFailure(primaryThrowable, t);
     }
     if (primaryThrowable != null) {
       Throwables.throwIfUnchecked(primaryThrowable);
+    }
+  }
+
+  private void shutdownExecutors() {
+    ExecutorService readExecutorService = readExecutorServiceSupplier.get();
+    ExecutorService statusExecutorService = statusExecutorServiceSupplier.get();
+    readExecutorService.shutdown();
+    statusExecutorService.shutdown();
+    try {
+      // Wait a total of EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS for both thread pools to terminate.
+      long deadline =
+          System.nanoTime() + TimeUnit.SECONDS.toNanos(EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS);
+      // First, wait for the read executor service to terminate.
+      if (!readExecutorService.awaitTermination(
+          EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+        shutdownNowAndAbortPending(readExecutorService);
+      }
+      // Then, wait for the status executor service to terminate, with the remaining time.
+      if (!statusExecutorService.awaitTermination(
+          Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+        shutdownNowAndAbortPending(statusExecutorService);
+      }
+    } catch (InterruptedException e) {
+      shutdownNowAndAbortPending(readExecutorService);
+      shutdownNowAndAbortPending(statusExecutorService);
+      Thread.currentThread().interrupt();
     }
   }
 
@@ -624,21 +583,13 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   }
 
   private static void shutdownNowAndAbortPending(ExecutorService executorService) {
-    Throwable primary = null;
     for (Runnable task : executorService.shutdownNow()) {
-      try {
-        if (task instanceof AbortableTask) {
-          ((AbortableTask) task)
-              .abort(new IOException("Read cancelled because GcsFileSystem is closed"));
-        } else if (task instanceof Future<?>) {
-          ((Future<?>) task).cancel(false);
-        }
-      } catch (Throwable t) {
-        primary = recordFailure(primary, t);
+      if (task instanceof AbortableTask) {
+        ((AbortableTask) task)
+            .abort(new IOException("Read cancelled because GcsFileSystem is closed"));
+      } else if (task instanceof Future<?>) {
+        ((Future<?>) task).cancel(false);
       }
-    }
-    if (primary != null) {
-      Throwables.throwIfUnchecked(primary);
     }
   }
 
@@ -882,9 +833,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
         try {
           listener.close();
         } catch (Throwable closeThrowable) {
-          if (closeThrowable != t) {
-            t.addSuppressed(closeThrowable);
-          }
+          recordFailure(t, closeThrowable);
         }
       }
       throw t;

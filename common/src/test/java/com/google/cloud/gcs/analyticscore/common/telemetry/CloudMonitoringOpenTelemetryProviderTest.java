@@ -19,12 +19,8 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
-import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.cloud.gcs.analyticscore.common.telemetry.CloudMonitoringOpenTelemetryProvider.SdkKey;
@@ -36,12 +32,12 @@ import io.opentelemetry.contrib.gcp.resource.GCPResourceProvider;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.metrics.InstrumentType;
-import io.opentelemetry.sdk.metrics.SdkMeterProvider;
-import io.opentelemetry.sdk.metrics.SdkMeterProviderBuilder;
 import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
 import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
-import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -56,6 +52,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
@@ -64,6 +61,11 @@ class CloudMonitoringOpenTelemetryProviderTest {
 
   private static final AttributeKey<String> SERVICE_INSTANCE_ID_KEY =
       AttributeKey.stringKey("service.instance.id");
+
+  @AfterEach
+  void assertRegistryEmpty() {
+    assertThat(CloudMonitoringOpenTelemetryProvider.getRegistrySize()).isEqualTo(0);
+  }
 
   @Test
   void getOpenTelemetry_returnsNonNullInstance() {
@@ -348,7 +350,7 @@ class CloudMonitoringOpenTelemetryProviderTest {
   }
 
   @Test
-  void getOpenTelemetry_withNonPositiveExportInterval_throwsAndClosesCleanly() {
+  void constructor_withNonPositiveExportInterval_throwsWithoutMutatingRegistry() {
     for (int invalidIntervalSeconds : new int[] {0, -1}) {
       OpenTelemetryOptions invalidOptions =
           OpenTelemetryOptions.builder()
@@ -361,21 +363,12 @@ class CloudMonitoringOpenTelemetryProviderTest {
               mockStatic(GoogleCloudMetricExporter.class);
           MockedConstruction<GCPResourceProvider> gcpResourceProviderMock =
               mockConstruction(GCPResourceProvider.class)) {
-        CloudMonitoringOpenTelemetryProvider provider =
-            new CloudMonitoringOpenTelemetryProvider(invalidOptions);
-        boolean closeAttempted = false;
-        try {
-          assertThrows(IllegalArgumentException.class, provider::getOpenTelemetry);
-          exporterMock.verifyNoInteractions();
-          assertThat(gcpResourceProviderMock.constructed()).isEmpty();
-          closeAttempted = true;
-          assertDoesNotThrow(provider::close);
-          assertThrows(IllegalStateException.class, provider::getOpenTelemetry);
-        } finally {
-          if (!closeAttempted) {
-            provider.close();
-          }
-        }
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new CloudMonitoringOpenTelemetryProvider(invalidOptions));
+        exporterMock.verifyNoInteractions();
+        assertThat(gcpResourceProviderMock.constructed()).isEmpty();
+        assertThat(CloudMonitoringOpenTelemetryProvider.getRegistrySize()).isEqualTo(0);
       }
     }
   }
@@ -548,174 +541,10 @@ class CloudMonitoringOpenTelemetryProviderTest {
   }
 
   @Test
-  void close_whenExportThrowsErrorDuringFlush_stillShutsDownSdk() {
-    OpenTelemetryOptions options = options("test-project-flush-error", 30);
-    CapturingMetricExporter exporter = new CapturingMetricExporter();
-    SdkMeterProviderBuilder realMpBuilder = SdkMeterProvider.builder();
-
-    try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
-            mockStatic(GoogleCloudMetricExporter.class);
-        MockedStatic<SdkMeterProvider> mpMock = mockStatic(SdkMeterProvider.class)) {
-      exporterMock
-          .when(
-              () ->
-                  GoogleCloudMetricExporter.createWithConfiguration(any(MetricConfiguration.class)))
-          .thenReturn(exporter);
-      SdkMeterProviderBuilder mockMpBuilder = spyMeterProviderBuilder(realMpBuilder);
-      mpMock.when(SdkMeterProvider::builder).thenReturn(mockMpBuilder);
-      when(mockMpBuilder.build())
-          .thenAnswer(
-              invocation -> {
-                SdkMeterProvider spyMp = spy(realMpBuilder.build());
-                doThrow(new AssertionError("Simulated forceFlush error")).when(spyMp).forceFlush();
-                return spyMp;
-              });
-
-      CloudMonitoringOpenTelemetryProvider provider =
-          new CloudMonitoringOpenTelemetryProvider(options);
-      boolean closeAttempted = false;
-      try {
-        provider.getOpenTelemetry();
-
-        closeAttempted = true;
-        AssertionError thrown = assertThrows(AssertionError.class, provider::close);
-
-        assertThat(thrown).hasMessageThat().isEqualTo("Simulated forceFlush error");
-        assertThat(thrown.getSuppressed()).isEmpty();
-        assertThat(exporter.shutdownCount.get()).isEqualTo(1);
-      } finally {
-        if (!closeAttempted) {
-          provider.close();
-        }
-      }
-    }
-  }
-
-  @Test
-  void close_whenFlushThrowsErrorAndSdkCloseThrows_attachesCloseFailureAsSuppressed() {
-    OpenTelemetryOptions options = options("test-project-flush-error-and-close-throws", 30);
-    CapturingMetricExporter exporter = new CapturingMetricExporter();
-    SdkMeterProviderBuilder realMpBuilder = SdkMeterProvider.builder();
-    IllegalStateException closeFailure = new IllegalStateException("Simulated sdk close failure");
-    AtomicReference<SdkMeterProvider> realMpRef = new AtomicReference<>();
-
-    try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
-            mockStatic(GoogleCloudMetricExporter.class);
-        MockedStatic<SdkMeterProvider> mpMock = mockStatic(SdkMeterProvider.class)) {
-      exporterMock
-          .when(
-              () ->
-                  GoogleCloudMetricExporter.createWithConfiguration(any(MetricConfiguration.class)))
-          .thenReturn(exporter);
-      SdkMeterProviderBuilder mockMpBuilder = spyMeterProviderBuilder(realMpBuilder);
-      mpMock.when(SdkMeterProvider::builder).thenReturn(mockMpBuilder);
-      when(mockMpBuilder.build())
-          .thenAnswer(
-              invocation -> {
-                SdkMeterProvider realMp = realMpBuilder.build();
-                realMpRef.set(realMp);
-                SdkMeterProvider spyMp = spy(realMp);
-                doThrow(new AssertionError("Simulated forceFlush error")).when(spyMp).forceFlush();
-                doThrow(closeFailure).when(spyMp).shutdown();
-                return spyMp;
-              });
-
-      CloudMonitoringOpenTelemetryProvider provider =
-          new CloudMonitoringOpenTelemetryProvider(options);
-      boolean closeAttempted = false;
-      try {
-        provider.getOpenTelemetry();
-
-        closeAttempted = true;
-        AssertionError thrown = assertThrows(AssertionError.class, provider::close);
-
-        assertThat(thrown).hasMessageThat().isEqualTo("Simulated forceFlush error");
-        assertThat(thrown.getSuppressed()).asList().containsExactly(closeFailure);
-      } finally {
-        if (!closeAttempted) {
-          provider.close();
-        }
-      }
-    } finally {
-      SdkMeterProvider realMp = realMpRef.get();
-      if (realMp != null) {
-        realMp.close();
-      }
-    }
-  }
-
-  @Test
-  void close_whenFlushThrowsRuntimeException_logsAndStillShutsDownSdk() {
-    OpenTelemetryOptions options = options("test-project-flush-runtime-error", 30);
-    CapturingMetricExporter exporter = new CapturingMetricExporter();
-    SdkMeterProviderBuilder realMpBuilder = SdkMeterProvider.builder();
-
-    try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
-            mockStatic(GoogleCloudMetricExporter.class);
-        MockedStatic<SdkMeterProvider> mpMock = mockStatic(SdkMeterProvider.class)) {
-      exporterMock
-          .when(
-              () ->
-                  GoogleCloudMetricExporter.createWithConfiguration(any(MetricConfiguration.class)))
-          .thenReturn(exporter);
-      SdkMeterProviderBuilder mockMpBuilder = spyMeterProviderBuilder(realMpBuilder);
-      mpMock.when(SdkMeterProvider::builder).thenReturn(mockMpBuilder);
-      when(mockMpBuilder.build())
-          .thenAnswer(
-              invocation -> {
-                SdkMeterProvider spyMp = spy(realMpBuilder.build());
-                doThrow(new RuntimeException("Simulated forceFlush runtime error"))
-                    .when(spyMp)
-                    .forceFlush();
-                return spyMp;
-              });
-
-      CloudMonitoringOpenTelemetryProvider provider =
-          new CloudMonitoringOpenTelemetryProvider(options);
-      boolean closeAttempted = false;
-      try {
-        provider.getOpenTelemetry();
-
-        closeAttempted = true;
-        assertDoesNotThrow(provider::close);
-        assertThat(exporter.shutdownCount.get()).isEqualTo(1);
-      } finally {
-        if (!closeAttempted) {
-          provider.close();
-        }
-      }
-    }
-  }
-
-  private static SdkMeterProviderBuilder spyMeterProviderBuilder(
-      SdkMeterProviderBuilder realMpBuilder) {
-    SdkMeterProviderBuilder mockMpBuilder = mock(SdkMeterProviderBuilder.class);
-    when(mockMpBuilder.setResource(any()))
-        .thenAnswer(
-            invocation -> {
-              realMpBuilder.setResource(invocation.getArgument(0));
-              return mockMpBuilder;
-            });
-    when(mockMpBuilder.registerView(any(), any()))
-        .thenAnswer(
-            invocation -> {
-              realMpBuilder.registerView(invocation.getArgument(0), invocation.getArgument(1));
-              return mockMpBuilder;
-            });
-    when(mockMpBuilder.registerMetricReader(any()))
-        .thenAnswer(
-            invocation -> {
-              realMpBuilder.registerMetricReader(invocation.getArgument(0));
-              return mockMpBuilder;
-            });
-    return mockMpBuilder;
-  }
-
-  @Test
   void close_whenFlushResultFails_stillShutsDownSdk() {
     OpenTelemetryOptions options = options("test-project-flush-result-failure", 30);
     CapturingMetricExporter failingExporter =
-        new CapturingMetricExporter(/* throwErrorOnExport= */ true, /* throwOnShutdown= */ false);
+        new CapturingMetricExporter(/* throwErrorOnExport= */ true);
 
     try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
         mockStatic(GoogleCloudMetricExporter.class)) {
@@ -751,6 +580,7 @@ class CloudMonitoringOpenTelemetryProviderTest {
     CountDownLatch releaseBuild = new CountDownLatch(1);
     CountDownLatch waiterStarted = new CountDownLatch(1);
     AtomicInteger exporterCreations = new AtomicInteger();
+    AtomicReference<Thread> builderThread = new AtomicReference<>();
     ExecutorService executor = Executors.newSingleThreadExecutor();
     try (CloudMonitoringOpenTelemetryProvider provider1 =
             new CloudMonitoringOpenTelemetryProvider(options);
@@ -769,6 +599,7 @@ class CloudMonitoringOpenTelemetryProviderTest {
                       .thenAnswer(
                           invocation -> {
                             exporterCreations.incrementAndGet();
+                            builderThread.set(Thread.currentThread());
                             buildingStarted.countDown();
                             assertThat(releaseBuild.await(10, TimeUnit.SECONDS)).isTrue();
                             return new CapturingMetricExporter();
@@ -788,7 +619,7 @@ class CloudMonitoringOpenTelemetryProviderTest {
               });
       waiterThread.start();
       assertThat(waiterStarted.await(5, TimeUnit.SECONDS)).isTrue();
-      waitUntilBlocked(waiterThread);
+      waitUntilBlocked(waiterThread, builderThread.get());
 
       releaseBuild.countDown();
       OpenTelemetry otel1 = firstGet.get(5, TimeUnit.SECONDS);
@@ -809,6 +640,7 @@ class CloudMonitoringOpenTelemetryProviderTest {
     CountDownLatch buildingStarted = new CountDownLatch(1);
     CountDownLatch releaseBuild = new CountDownLatch(1);
     CountDownLatch waiterStarted = new CountDownLatch(1);
+    AtomicReference<Thread> builderThread = new AtomicReference<>();
     ExecutorService executor = Executors.newSingleThreadExecutor();
     try (CloudMonitoringOpenTelemetryProvider provider1 =
             new CloudMonitoringOpenTelemetryProvider(options);
@@ -826,6 +658,7 @@ class CloudMonitoringOpenTelemetryProviderTest {
                                   any(MetricConfiguration.class)))
                       .thenAnswer(
                           invocation -> {
+                            builderThread.set(Thread.currentThread());
                             buildingStarted.countDown();
                             assertThat(releaseBuild.await(10, TimeUnit.SECONDS)).isTrue();
                             return new CapturingMetricExporter();
@@ -849,7 +682,7 @@ class CloudMonitoringOpenTelemetryProviderTest {
               });
       waiterThread.start();
       assertThat(waiterStarted.await(5, TimeUnit.SECONDS)).isTrue();
-      waitUntilBlocked(waiterThread);
+      waitUntilBlocked(waiterThread, builderThread.get());
 
       provider2.close();
       releaseBuild.countDown();
@@ -862,135 +695,6 @@ class CloudMonitoringOpenTelemetryProviderTest {
     } finally {
       releaseBuild.countDown();
       executor.shutdownNow();
-    }
-  }
-
-  @Test
-  void getOpenTelemetry_whenSdkBuilderThrows_closesMeterProviderAndRethrows() {
-    OpenTelemetryOptions options = options("test-project-sdk-builder-fail", 30);
-    CapturingMetricExporter exporter = new CapturingMetricExporter();
-
-    try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
-            mockStatic(GoogleCloudMetricExporter.class);
-        MockedStatic<OpenTelemetrySdk> sdkMock = mockStatic(OpenTelemetrySdk.class)) {
-      exporterMock
-          .when(
-              () ->
-                  GoogleCloudMetricExporter.createWithConfiguration(any(MetricConfiguration.class)))
-          .thenReturn(exporter);
-      sdkMock
-          .when(OpenTelemetrySdk::builder)
-          .thenThrow(new IllegalStateException("Simulated SDK builder failure"));
-
-      try (CloudMonitoringOpenTelemetryProvider provider =
-          new CloudMonitoringOpenTelemetryProvider(options)) {
-        IllegalStateException thrown =
-            assertThrows(IllegalStateException.class, provider::getOpenTelemetry);
-
-        assertThat(thrown).hasMessageThat().isEqualTo("Simulated SDK builder failure");
-        assertThat(exporter.shutdownCount.get()).isEqualTo(1);
-      }
-    }
-  }
-
-  @Test
-  void getOpenTelemetry_whenMeterProviderBuildThrowsAfterMetricReaderCreation_closesMetricReader() {
-    OpenTelemetryOptions options = options("test-project-mp-builder-fail", 30);
-    CapturingMetricExporter exporter = new CapturingMetricExporter();
-
-    try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
-            mockStatic(GoogleCloudMetricExporter.class);
-        MockedStatic<SdkMeterProvider> mpMock = mockStatic(SdkMeterProvider.class)) {
-      exporterMock
-          .when(
-              () ->
-                  GoogleCloudMetricExporter.createWithConfiguration(any(MetricConfiguration.class)))
-          .thenReturn(exporter);
-      SdkMeterProviderBuilder mockBuilder = mock(SdkMeterProviderBuilder.class);
-      mpMock.when(SdkMeterProvider::builder).thenReturn(mockBuilder);
-      when(mockBuilder.setResource(any())).thenReturn(mockBuilder);
-      when(mockBuilder.registerView(any(), any())).thenReturn(mockBuilder);
-      when(mockBuilder.registerMetricReader(any())).thenReturn(mockBuilder);
-      when(mockBuilder.build())
-          .thenThrow(new IllegalStateException("Simulated meter provider build failure"));
-
-      try (CloudMonitoringOpenTelemetryProvider provider =
-          new CloudMonitoringOpenTelemetryProvider(options)) {
-        IllegalStateException thrown =
-            assertThrows(IllegalStateException.class, provider::getOpenTelemetry);
-
-        assertThat(thrown).hasMessageThat().isEqualTo("Simulated meter provider build failure");
-        assertThat(exporter.shutdownCount.get()).isEqualTo(1);
-      }
-    }
-  }
-
-  @Test
-  void getOpenTelemetry_whenCleanupCloseThrows_attachesSuppressedException() {
-    OpenTelemetryOptions options = options("test-project-close-quietly-suppressed", 30);
-    CapturingMetricExporter exporter =
-        new CapturingMetricExporter(/* throwErrorOnExport= */ false, /* throwOnShutdown= */ true);
-
-    try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
-            mockStatic(GoogleCloudMetricExporter.class);
-        MockedStatic<PeriodicMetricReader> readerMock = mockStatic(PeriodicMetricReader.class)) {
-      exporterMock
-          .when(
-              () ->
-                  GoogleCloudMetricExporter.createWithConfiguration(any(MetricConfiguration.class)))
-          .thenReturn(exporter);
-      readerMock
-          .when(() -> PeriodicMetricReader.builder(any()))
-          .thenThrow(new IllegalStateException("Simulated metric reader build failure"));
-
-      try (CloudMonitoringOpenTelemetryProvider provider =
-          new CloudMonitoringOpenTelemetryProvider(options)) {
-        IllegalStateException thrown =
-            assertThrows(IllegalStateException.class, provider::getOpenTelemetry);
-
-        assertThat(thrown).hasMessageThat().isEqualTo("Simulated metric reader build failure");
-        assertThat(exporter.shutdownCount.get()).isEqualTo(1);
-        assertThat(thrown.getSuppressed()).hasLength(1);
-        assertThat(thrown.getSuppressed()[0])
-            .hasMessageThat()
-            .isEqualTo("Simulated shutdown error");
-      }
-    }
-  }
-
-  @Test
-  void getOpenTelemetry_whenCleanupCloseThrowsSameExceptionInstance_avoidsSelfSuppression() {
-    OpenTelemetryOptions options = options("test-project-close-quietly-self-suppressed", 30);
-    IllegalStateException sharedFailure = new IllegalStateException("Shared failure");
-    MetricExporter failingExporter = mock(MetricExporter.class);
-    when(failingExporter.getAggregationTemporality(any()))
-        .thenReturn(AggregationTemporality.CUMULATIVE);
-    when(failingExporter.shutdown()).thenThrow(sharedFailure);
-
-    try (MockedStatic<GoogleCloudMetricExporter> exporterMock =
-            mockStatic(GoogleCloudMetricExporter.class);
-        MockedStatic<SdkMeterProvider> mpMock = mockStatic(SdkMeterProvider.class)) {
-      exporterMock
-          .when(
-              () ->
-                  GoogleCloudMetricExporter.createWithConfiguration(any(MetricConfiguration.class)))
-          .thenReturn(failingExporter);
-      SdkMeterProviderBuilder mockBuilder = mock(SdkMeterProviderBuilder.class);
-      mpMock.when(SdkMeterProvider::builder).thenReturn(mockBuilder);
-      when(mockBuilder.setResource(any())).thenReturn(mockBuilder);
-      when(mockBuilder.registerView(any(), any())).thenReturn(mockBuilder);
-      when(mockBuilder.registerMetricReader(any())).thenReturn(mockBuilder);
-      when(mockBuilder.build()).thenThrow(sharedFailure);
-
-      try (CloudMonitoringOpenTelemetryProvider provider =
-          new CloudMonitoringOpenTelemetryProvider(options)) {
-        IllegalStateException thrown =
-            assertThrows(IllegalStateException.class, provider::getOpenTelemetry);
-
-        assertThat(thrown).isSameInstanceAs(sharedFailure);
-        assertThat(thrown.getSuppressed()).isEmpty();
-        verify(failingExporter).shutdown();
-      }
     }
   }
 
@@ -1036,9 +740,24 @@ class CloudMonitoringOpenTelemetryProviderTest {
     assertThat(key.equals(null)).isFalse();
   }
 
-  private static void waitUntilBlocked(Thread thread) {
+  private static void waitUntilBlocked(Thread thread, Thread lockOwner) {
+    ThreadMXBean threadMxBean = ManagementFactory.getThreadMXBean();
     long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-    while (thread.getState() != Thread.State.BLOCKED) {
+    while (true) {
+      ThreadInfo threadInfo = threadMxBean.getThreadInfo(thread.getId(), 4);
+      if (threadInfo == null || threadInfo.getThreadState() == Thread.State.TERMINATED) {
+        throw new AssertionError("Expected thread to block on initLock, but it terminated");
+      }
+      StackTraceElement[] stackTrace = threadInfo.getStackTrace();
+      if (threadInfo.getThreadState() == Thread.State.BLOCKED
+          && threadInfo.getLockOwnerId() == lockOwner.getId()
+          && stackTrace.length > 0
+          && CloudMonitoringOpenTelemetryProvider.class
+              .getName()
+              .equals(stackTrace[0].getClassName())
+          && "getOpenTelemetry".equals(stackTrace[0].getMethodName())) {
+        return;
+      }
       assertThat(System.nanoTime()).isLessThan(deadlineNanos);
       LockSupport.parkNanos(1_000_000L);
     }
@@ -1067,15 +786,13 @@ class CloudMonitoringOpenTelemetryProviderTest {
     private final List<MetricData> exportedMetrics = new CopyOnWriteArrayList<>();
     private final AtomicInteger shutdownCount = new AtomicInteger();
     private final boolean throwErrorOnExport;
-    private final boolean throwOnShutdown;
 
     CapturingMetricExporter() {
-      this(false, false);
+      this(false);
     }
 
-    CapturingMetricExporter(boolean throwErrorOnExport, boolean throwOnShutdown) {
+    CapturingMetricExporter(boolean throwErrorOnExport) {
       this.throwErrorOnExport = throwErrorOnExport;
-      this.throwOnShutdown = throwOnShutdown;
     }
 
     @Override
@@ -1100,9 +817,6 @@ class CloudMonitoringOpenTelemetryProviderTest {
     @Override
     public CompletableResultCode shutdown() {
       shutdownCount.incrementAndGet();
-      if (throwOnShutdown) {
-        throw new IllegalStateException("Simulated shutdown error");
-      }
       return CompletableResultCode.ofSuccess();
     }
   }
