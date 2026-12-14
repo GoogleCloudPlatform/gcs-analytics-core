@@ -1755,17 +1755,15 @@ class GcsClientImpl implements GcsClient {
 
   private GcsItemInfo getGcsObjectInfo(GcsItemId itemId) throws IOException {
     checkArgument(itemId.isGcsObject(), String.format("Expected gcs object got %s", itemId));
-    Blob blob = getBlob(itemId.getBucketName(), itemId.getObjectName().get());
+    Blob blob = getBlob(itemId);
     if (blob == null) {
       throw GcsExceptionUtil.createFileNotFoundException(itemId);
     }
     return fromBlob(blob);
   }
 
-  private Blob getBlob(String bucketName, String objectName) throws IOException {
-    checkNotNull(bucketName);
-    checkNotNull(objectName);
-    BlobId blobId = BlobId.of(bucketName, objectName);
+  private Blob getBlob(GcsItemId itemId) throws IOException {
+    BlobId blobId = GcsReadChannel.toReadBlobId(itemId);
     try {
       return storage.get(blobId, Storage.BlobGetOption.fields(BLOB_METADATA_FIELDS_ARRAY));
     } catch (StorageException storageException) {
