@@ -21,17 +21,27 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.api.client.googleapis.GoogleUtils;
 import com.google.api.client.http.HttpTransport;
+import com.google.api.client.http.javanet.ConnectionFactory;
+import com.google.api.client.http.javanet.DefaultConnectionFactory;
 import com.google.api.client.http.javanet.NetHttpTransport;
+import com.google.auto.value.AutoValue;
+import com.google.cloud.gcs.analyticscore.common.RedactedString;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.Authenticator;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.PasswordAuthentication;
 import java.net.Proxy;
 import java.net.Socket;
 import java.net.URI;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
+import java.util.Locale;
 import javax.annotation.Nullable;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLSocketFactory;
@@ -48,6 +58,13 @@ import org.slf4j.LoggerFactory;
 final class GcsHttpTransportFactory {
 
   private static final Logger LOG = LoggerFactory.getLogger(GcsHttpTransportFactory.class);
+  private static final String SHOULD_USE_PROXY_PROPERTY = "com.google.api.client.should_use_proxy";
+  private static final int MAX_CACHED_PROXY_AUTHENTICATORS = 64;
+
+  // Bounded strong cache avoids unbounded AuthCacheImpl growth on JDK 11-20 while capping
+  // retention on JDK 21+ and across credential rotations.
+  private static final Cache<ProxyAuthenticatorKey, Authenticator> PROXY_AUTHENTICATOR_CACHE =
+      CacheBuilder.newBuilder().maximumSize(MAX_CACHED_PROXY_AUTHENTICATORS).build();
 
   private GcsHttpTransportFactory() {}
 
@@ -57,8 +74,11 @@ final class GcsHttpTransportFactory {
    * <p>The proxy is always reached over plain HTTP. An {@code https://} scheme in the proxy address
    * is checked but otherwise ignored.
    *
-   * <p>Does not set the proxy username and password; see {@link
-   * GcsCredentialsFactory#installProxyCredentialsIfConfigured(GcsAuthOptions)}.
+   * <p>When proxy credentials are configured in {@code options}, they are attached per transport
+   * instance via {@link HttpURLConnection#setAuthenticator(Authenticator)} rather than modifying
+   * the JVM-wide default {@link Authenticator}. Call {@link
+   * GcsCredentialsFactory#enableBasicProxyTunnelingIfConfigured(GcsAuthOptions)} before opening the
+   * JVM's first HTTP connection when using Basic authentication over HTTPS proxy tunneling.
    *
    * @param options The authentication options containing proxy and timeout configurations.
    * @param trustStoreSource The certificate trust store to validate TLS certificates against.
@@ -95,7 +115,19 @@ final class GcsHttpTransportFactory {
       GcsAuthOptions options, TrustStoreSource trustStoreSource)
       throws IOException, GeneralSecurityException {
     URI proxyUri = GcsAuthOptions.parseProxyAddress(options.getProxyAddress().orElse(null));
-    return createNetHttpTransportBuilder(proxyUri, options.getHttpReadTimeout(), trustStoreSource);
+    Proxy proxy = createProxy(proxyUri);
+    Authenticator proxyAuthenticator = null;
+    if (options.getProxyUsername().isPresent()) {
+      InetSocketAddress proxyAddress = (InetSocketAddress) proxy.address();
+      proxyAuthenticator =
+          getOrCreateProxyAuthenticator(
+              proxyAddress.getHostString(),
+              proxyAddress.getPort(),
+              options.getProxyUsername().orElseThrow(),
+              options.getProxyPassword().orElseThrow());
+    }
+    return createNetHttpTransportBuilder(
+        proxy, options.getHttpReadTimeout(), trustStoreSource, proxyAuthenticator);
   }
 
   /**
@@ -112,6 +144,16 @@ final class GcsHttpTransportFactory {
   static NetHttpTransport.Builder createNetHttpTransportBuilder(
       @Nullable URI proxyUri, Duration readTimeout, TrustStoreSource trustStoreSource)
       throws IOException, GeneralSecurityException {
+    return createNetHttpTransportBuilder(
+        createProxy(proxyUri), readTimeout, trustStoreSource, /* proxyAuthenticator= */ null);
+  }
+
+  private static NetHttpTransport.Builder createNetHttpTransportBuilder(
+      @Nullable Proxy proxy,
+      Duration readTimeout,
+      TrustStoreSource trustStoreSource,
+      @Nullable Authenticator proxyAuthenticator)
+      throws IOException, GeneralSecurityException {
     NetHttpTransport.Builder builder = new NetHttpTransport.Builder();
     if (!trustStoreSource.isSystemDefault()) {
       builder.trustCertificates(GoogleUtils.getCertificateTrustStore());
@@ -120,11 +162,96 @@ final class GcsHttpTransportFactory {
     if (wrappedSslSocketFactory == null) {
       wrappedSslSocketFactory = HttpsURLConnection.getDefaultSSLSocketFactory();
     }
-    return builder
-        .setSslSocketFactory(
-            new KeepAliveSslSocketFactory(
-                wrappedSslSocketFactory, toReadTimeoutMillis(readTimeout)))
-        .setProxy(createProxy(proxyUri));
+    builder.setSslSocketFactory(
+        new KeepAliveSslSocketFactory(wrappedSslSocketFactory, toReadTimeoutMillis(readTimeout)));
+    // NetHttpTransport.Builder.build() calls setProxy(defaultProxy()) whenever
+    // com.google.api.client.should_use_proxy is set (non-null), overriding any configured proxy
+    // and ignoring custom connection factories.
+    if (proxy != null && System.getProperty(SHOULD_USE_PROXY_PROPERTY) != null) {
+      LOG.warn(
+          "System property {} is set; NetHttpTransport.Builder delegates to"
+              + " NetHttpTransport.defaultProxy(), overriding analytics-core.auth.proxy.address"
+              + " and any per-transport proxy credentials.",
+          SHOULD_USE_PROXY_PROPERTY);
+    }
+    if (proxyAuthenticator != null) {
+      // Do not also call builder.setProxy(proxy): NetHttpTransport.Builder.build() ignores
+      // connectionFactory whenever builder.proxy is non-null.
+      builder.setConnectionFactory(
+          createProxyConnectionFactory(new DefaultConnectionFactory(proxy), proxyAuthenticator));
+    } else {
+      builder.setProxy(proxy);
+    }
+    return builder;
+  }
+
+  @VisibleForTesting
+  static ConnectionFactory createProxyConnectionFactory(
+      ConnectionFactory delegate, Authenticator proxyAuthenticator) {
+    checkNotNull(delegate, "delegate cannot be null");
+    checkNotNull(proxyAuthenticator, "proxyAuthenticator cannot be null");
+    return url -> {
+      HttpURLConnection connection = delegate.openConnection(url);
+      try {
+        connection.setAuthenticator(proxyAuthenticator);
+      } catch (UnsupportedOperationException e) {
+        connection.disconnect();
+        throw new IOException(
+            "Per-connection proxy authentication is not supported by the installed HTTP handler: "
+                + connection.getClass().getName(),
+            e);
+      }
+      return connection;
+    };
+  }
+
+  /**
+   * Returns a per-transport {@link Authenticator} that supplies {@code proxyUsername} and {@code
+   * proxyPassword} only for {@code proxyHost} and {@code proxyPort}, reusing an existing instance
+   * for identical proxy credentials via a bounded cache.
+   */
+  @VisibleForTesting
+  static Authenticator getOrCreateProxyAuthenticator(
+      String proxyHost, int proxyPort, RedactedString proxyUsername, RedactedString proxyPassword) {
+    String normalizedHost = proxyHost.toLowerCase(Locale.ROOT);
+    ProxyAuthenticatorKey cacheKey =
+        ProxyAuthenticatorKey.create(normalizedHost, proxyPort, proxyUsername, proxyPassword);
+    return PROXY_AUTHENTICATOR_CACHE
+        .asMap()
+        .computeIfAbsent(
+            cacheKey,
+            key ->
+                new Authenticator() {
+                  @Nullable
+                  @Override
+                  protected PasswordAuthentication getPasswordAuthentication() {
+                    if (getRequestorType() == RequestorType.PROXY
+                        && getRequestingPort() == key.port()
+                        && key.normalizedHost().equalsIgnoreCase(getRequestingHost())) {
+                      return new PasswordAuthentication(
+                          key.username().value(), key.password().value().toCharArray());
+                    }
+                    return null;
+                  }
+                });
+  }
+
+  @AutoValue
+  abstract static class ProxyAuthenticatorKey {
+
+    static ProxyAuthenticatorKey create(
+        String normalizedHost, int port, RedactedString username, RedactedString password) {
+      return new AutoValue_GcsHttpTransportFactory_ProxyAuthenticatorKey(
+          normalizedHost, port, username, password);
+    }
+
+    abstract String normalizedHost();
+
+    abstract int port();
+
+    abstract RedactedString username();
+
+    abstract RedactedString password();
   }
 
   /**
