@@ -3349,9 +3349,9 @@ class GcsFileSystemImplTest {
   }
 
   @Test
-  void
-      constructor_withOptionsAndProxyCredentials_installsAuthenticatorBeforeResolvingCredentials() {
-    Authenticator.setDefault(null);
+  void constructor_withOptionsAndProxyCredentials_leavesDefaultAuthenticatorUnchanged() {
+    Authenticator sentinelAuthenticator = new Authenticator() {};
+    Authenticator.setDefault(sentinelAuthenticator);
     AtomicReference<Authenticator> authenticatorWhenResolvingCredentials = new AtomicReference<>();
     GcsFileSystemOptions options = proxyCredentialsAdcOptions(GcsClientOptions.Protocol.HTTP);
 
@@ -3368,7 +3368,8 @@ class GcsFileSystemImplTest {
       new GcsFileSystemImpl(options).close();
     }
 
-    assertThat(authenticatorWhenResolvingCredentials.get()).isNotNull();
+    assertThat(authenticatorWhenResolvingCredentials.get()).isSameInstanceAs(sentinelAuthenticator);
+    assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
   }
 
   @Test
