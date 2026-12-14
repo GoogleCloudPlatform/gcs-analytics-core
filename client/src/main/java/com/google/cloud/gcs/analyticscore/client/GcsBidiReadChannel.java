@@ -266,13 +266,8 @@ class GcsBidiReadChannel extends GcsReadChannel {
   }
 
   private BlobId initBlobId() {
-    String bucketName = itemId.getBucketName();
     checkArgument(itemId.getObjectName().isPresent(), "ObjectName cannot be empty");
-    String objectName = itemId.getObjectName().get();
-    return itemId
-        .getContentGeneration()
-        .map(gen -> BlobId.of(bucketName, objectName, gen))
-        .orElse(BlobId.of(bucketName, objectName));
+    return toReadBlobId(itemId);
   }
 
   private int readBytesFromSession(ByteBuffer dst, long offset, long length) throws IOException {

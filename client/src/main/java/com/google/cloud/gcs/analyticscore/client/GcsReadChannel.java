@@ -15,6 +15,7 @@
  */
 package com.google.cloud.gcs.analyticscore.client;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.cloud.ReadChannel;
@@ -24,6 +25,7 @@ import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConsta
 import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants.Metric;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Operation;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
+import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.Storage;
 import com.google.common.base.Supplier;
 import com.google.common.collect.ImmutableList;
@@ -36,6 +38,7 @@ import java.nio.channels.ClosedChannelException;
 import java.nio.channels.SeekableByteChannel;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.IntFunction;
@@ -97,7 +100,7 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
       ItemInfoProvider itemInfoProvider)
       throws IOException {
     checkNotNull(storage, "Storage instance cannot be null");
-    checkNotNull(itemId, "Item id cannot be null");
+    validateItemId(itemId);
     checkNotNull(executorServiceSupplier, "Thread pool supplier must not be null");
     checkNotNull(telemetry, "Telemetry instance cannot be null");
     this.storage = storage;
@@ -118,7 +121,7 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
       Telemetry telemetry)
       throws IOException {
     checkNotNull(storage, "Storage instance cannot be null");
-    checkNotNull(itemId, "Item id cannot be null");
+    validateItemId(itemId);
     checkNotNull(executorServiceSupplier, "Thread pool supplier must not be null");
     checkNotNull(telemetry, "Telemetry instance cannot be null");
     this.storage = storage;
@@ -130,6 +133,27 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     this.itemInfoProvider = null;
     this.strategy = createReadStrategy(storage, itemId, readOptions, itemInfo);
     this.itemInfoAppliedToStrategy = itemInfo;
+  }
+
+  private static void validateItemId(GcsItemId itemId) {
+    checkNotNull(itemId, "Item id cannot be null");
+    validatePinnedGeneration(itemId);
+  }
+
+  static Optional<Long> validatePinnedGeneration(GcsItemId itemId) {
+    Optional<Long> contentGeneration = itemId.getContentGeneration();
+    contentGeneration.ifPresent(
+        gen ->
+            checkArgument(gen >= 0L, "contentGeneration must not be negative, but got: %s", gen));
+    return contentGeneration.filter(gen -> gen > 0L);
+  }
+
+  static BlobId toReadBlobId(GcsItemId itemId) {
+    String bucketName = itemId.getBucketName();
+    String objectName = itemId.getObjectName().get();
+    return validatePinnedGeneration(itemId)
+        .map(gen -> BlobId.of(bucketName, objectName, gen))
+        .orElseGet(() -> BlobId.of(bucketName, objectName));
   }
 
   protected ReadStrategy createReadStrategy(
@@ -158,6 +182,7 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
 
   private int readNextChunk(ByteBuffer dst) throws IOException {
     syncStrategyItemInfo();
+    int startPosition = dst.position();
     int bytesRead;
     try {
       ReadChannel sdkChannel = strategy.getReadChannel(gcsReadChannelPosition, dst.remaining());
@@ -166,7 +191,17 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
       rethrowAsFileNotFoundIf404(e);
       throw e;
     }
-    extractMetadataAfterRead(this.strategy, /* responseReceived= */ true);
+    try {
+      extractMetadataAfterRead(this.strategy, /* responseReceived= */ true);
+    } catch (IOException | RuntimeException e) {
+      dst.position(startPosition);
+      try {
+        strategy.close();
+      } catch (IOException | RuntimeException closeException) {
+        e.addSuppressed(closeException);
+      }
+      throw e;
+    }
     if (bytesRead >= 0) {
       gcsReadChannelPosition += bytesRead;
       strategy.position(gcsReadChannelPosition);
@@ -352,8 +387,10 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     telemetry.measure(
         operation,
         recorder -> {
+          GcsItemInfo currentItemInfo = itemInfo;
+          GcsItemId currentItemId = currentItemInfo != null ? currentItemInfo.getItemId() : itemId;
           ReadStrategy readStrategy =
-              new RandomReadStrategy(storage, itemId, readOptions, itemInfo);
+              new RandomReadStrategy(storage, currentItemId, readOptions, currentItemInfo);
           try (ReadChannel channel =
               readStrategy.getReadChannel(
                   combinedObjectRange.getOffset(), combinedObjectRange.getLength())) {
@@ -485,7 +522,8 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     }
   }
 
-  private boolean extractMetadataAfterRead(ReadStrategy strategy, boolean responseReceived) {
+  private boolean extractMetadataAfterRead(ReadStrategy strategy, boolean responseReceived)
+      throws IOException {
     if (hasResolvedSize(itemInfo) || metadataExtractionAttempted) {
       return hasResolvedSize(itemInfo);
     }
@@ -505,11 +543,11 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     }
   }
 
-  protected void updateGcsItemMetadata(ExtractedMetadata metadata) {
+  protected void updateGcsItemMetadata(ExtractedMetadata metadata) throws IOException {
     long genToSet =
-        metadata.getGeneration() >= 0
+        metadata.getGeneration() > 0
             ? metadata.getGeneration()
-            : itemId.getContentGeneration().orElse(-1L);
+            : itemId.getContentGeneration().orElse(metadata.getGeneration());
 
     GcsItemId.Builder itemIdBuilder = GcsItemId.builder().setBucketName(itemId.getBucketName());
     itemId.getObjectName().ifPresent(itemIdBuilder::setObjectName);
@@ -524,9 +562,22 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     applyItemInfo(itemInfoBuilder.setItemId(itemIdBuilder.build()).build());
   }
 
-  private void applyItemInfo(GcsItemInfo resolvedItemInfo) {
-    itemInfo = resolvedItemInfo;
+  private void applyItemInfo(GcsItemInfo resolvedItemInfo) throws IOException {
+    Optional<Long> pinnedGeneration = itemId.getContentGeneration().filter(gen -> gen > 0L);
+    if (pinnedGeneration.isPresent()
+        && (!pinnedGeneration.equals(resolvedItemInfo.getContentGeneration())
+            || !pinnedGeneration.equals(resolvedItemInfo.getItemId().getContentGeneration()))) {
+      throw new IOException(
+          String.format(
+              "Resolved item info generation mismatch for %s: expected %d, got itemInfo=%s,"
+                  + " itemId=%s",
+              itemId,
+              pinnedGeneration.get(),
+              resolvedItemInfo.getContentGeneration().orElse(null),
+              resolvedItemInfo.getItemId().getContentGeneration().orElse(null)));
+    }
     itemId = resolvedItemInfo.getItemId();
+    itemInfo = resolvedItemInfo;
   }
 
   private final class CombinedRangeReadTask implements AbortableTask {
