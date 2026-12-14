@@ -101,8 +101,9 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   /**
    * Creates a file system whose credentials are resolved from {@code fileSystemOptions}.
    *
-   * <p>First sets any proxy username and password for the whole JVM; see {@link
-   * GcsCredentialsFactory#installProxyCredentialsIfConfigured}.
+   * <p>Enables Basic HTTPS proxy tunneling if proxy credentials are configured; see {@link
+   * GcsCredentialsFactory#enableBasicProxyTunnelingIfConfigured}. Proxy credentials are scoped per
+   * transport instance.
    *
    * @param fileSystemOptions The file system options, including the authentication options.
    * @throws UncheckedIOException If credentials cannot be resolved from the authentication options.
@@ -115,8 +116,9 @@ public class GcsFileSystemImpl implements GcsFileSystem {
    * Creates a file system that uses {@code credentials} instead of resolving credentials from the
    * authentication options in {@code fileSystemOptions}.
    *
-   * <p>First sets any proxy username and password for the whole JVM; see {@link
-   * GcsCredentialsFactory#installProxyCredentialsIfConfigured}.
+   * <p>Enables Basic HTTPS proxy tunneling if proxy credentials are configured; see {@link
+   * GcsCredentialsFactory#enableBasicProxyTunnelingIfConfigured}. Proxy credentials are scoped per
+   * transport instance.
    *
    * @param credentials The credentials for GCS requests.
    * @param fileSystemOptions The file system options.
@@ -136,7 +138,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     checkNotNull(fileSystemOptions, "fileSystemOptions should not be null");
     // Must run first. Telemetry, the project ID lookup, and token requests can open the JVM's
     // first HTTP connection.
-    GcsCredentialsFactory.installProxyCredentialsIfConfigured(
+    GcsCredentialsFactory.enableBasicProxyTunnelingIfConfigured(
         fileSystemOptions.getGcsAuthOptions());
     Credentials credentials = credentialsSupplier.get();
     this.fileSystemOptions = fileSystemOptions;
