@@ -54,8 +54,10 @@ public final class GcsTransportOptionsFactory {
   /**
    * Creates the transport options for GCS JSON API requests.
    *
-   * <p>Call {@link GcsCredentialsFactory#installProxyCredentialsIfConfigured(GcsAuthOptions)}
-   * first, because this method does not set the proxy username and password.
+   * <p>Call {@link GcsCredentialsFactory#enableBasicProxyTunnelingIfConfigured(GcsAuthOptions)}
+   * before opening the JVM's first HTTP connection when using an HTTP proxy with Basic
+   * authentication. Proxy credentials configured in {@code options} are attached per transport
+   * instance.
    *
    * @param options The authentication options supplying the proxy and timeouts.
    * @param storageEndpoint The configured storage endpoint, or {@code null} for the default one.
