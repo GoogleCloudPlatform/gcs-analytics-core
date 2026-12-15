@@ -292,6 +292,28 @@ final class UriUtil {
   }
 
   /**
+   * Returns the leaf name of {@code itemId} without a trailing {@code "/"}: empty for root, the
+   * bucket name for a bucket, or the final path segment for an object or directory.
+   */
+  static Optional<String> getLeafName(GcsItemId itemId) {
+    if (itemId.isRoot()) {
+      return Optional.empty();
+    }
+    if (itemId.isBucket()) {
+      return Optional.of(itemId.getBucketName());
+    }
+    checkArgument(
+        itemId.isGcsObject(), "Expected root, bucket, or GCS object itemId, but got: %s", itemId);
+    String trimmed = removeTrailingSlash(itemId.getObjectName().get());
+    if (trimmed.isEmpty()) {
+      return Optional.empty();
+    }
+    int lastSlash = trimmed.lastIndexOf('/');
+    String leaf = lastSlash < 0 ? trimmed : trimmed.substring(lastSlash + 1);
+    return leaf.isEmpty() ? Optional.empty() : Optional.of(leaf);
+  }
+
+  /**
    * Returns {@code true} if {@code dst} is in the same bucket and strictly inside {@code srcDir}.
    */
   static boolean isSubdirectory(GcsItemId srcDir, GcsItemId dst) {

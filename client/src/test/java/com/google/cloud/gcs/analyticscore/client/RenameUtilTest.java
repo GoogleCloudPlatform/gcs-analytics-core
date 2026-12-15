@@ -114,6 +114,33 @@ class RenameUtilTest {
   }
 
   @ParameterizedTest
+  @MethodSource("idsThatAreNotObjects")
+  void moveObjectWithRetryRecovery_sourceOrDestinationNotAnObject_throwsIllegalArgumentException(
+      GcsItemId notAnObject) {
+    GcsItemInfo notAnObjectInfo = GcsItemInfo.builder().setItemId(notAnObject).setSize(0L).build();
+
+    IllegalArgumentException srcFailure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> RenameUtil.moveObjectWithRetryRecovery(mockClient, notAnObjectInfo, MOVE_DST));
+    IllegalArgumentException dstFailure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> RenameUtil.moveObjectWithRetryRecovery(mockClient, moveSrcInfo(), notAnObject));
+
+    assertThat(srcFailure).hasMessageThat().contains("source of a move");
+    assertThat(dstFailure).hasMessageThat().contains("destination of a move");
+    verifyNoInteractions(mockClient);
+  }
+
+  /** A bucket ID, and an ID whose object name is present but empty. */
+  private static Stream<GcsItemId> idsThatAreNotObjects() {
+    return Stream.of(
+        GcsItemId.builder().setBucketName(TEST_BUCKET).build(),
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("").build());
+  }
+
+  @ParameterizedTest
   @CsvSource({"true, false", "false, true", "true, true"})
   void moveObjectWithRetryRecovery_404AndDestinationHasSameChecksums_recovers(
       boolean hasMd5, boolean hasCrc32c) throws IOException {

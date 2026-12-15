@@ -168,12 +168,23 @@ final class RenameUtil {
    * all 0-byte objects (such as directory placeholders and empty marker files) share one checksum.
    * Recovery therefore also accepts a destination that another writer created with the same content
    * as the source; the destination holds the same bytes either way.
+   *
+   * @throws IllegalArgumentException if the item of {@code srcItemInfo} or {@code dstId} is not an
+   *     object in a bucket
    */
   static void moveObjectWithRetryRecovery(
       GcsClient gcsClient, GcsItemInfo srcItemInfo, GcsItemId dstId) throws IOException {
     checkNotNull(gcsClient, "gcsClient should not be null");
     checkNotNull(srcItemInfo, "srcItemInfo should not be null");
     checkNotNull(dstId, "dstId should not be null");
+    checkArgument(
+        srcItemInfo.getItemId().isGcsObject(),
+        "Expected a GCS object as the source of a move, but got: %s",
+        srcItemInfo.getItemId());
+    checkArgument(
+        dstId.isGcsObject(),
+        "Expected a GCS object as the destination of a move, but got: %s",
+        dstId);
 
     GcsItemId srcIdWithoutGen = UriUtil.withoutContentGeneration(srcItemInfo.getItemId());
     GcsItemId.Builder srcIdBuilder =
@@ -274,17 +285,11 @@ final class RenameUtil {
     } catch (FileNotFoundException ignored) {
       liveSrcInfoOpt = Optional.empty();
     } catch (IOException probeFailure) {
-      if (probeFailure instanceof InterruptedIOException
-          && Thread.currentThread().isInterrupted()) {
-        probeFailure.addSuppressed(preconditionFailed);
-        throw probeFailure;
-      }
-      preconditionFailed.addSuppressed(probeFailure);
-      throw preconditionFailed;
+      throw failureOfMoveRecoveryProbe(probeFailure, preconditionFailed);
     }
 
     if (liveSrcInfoOpt.isEmpty()) {
-      if (hasChecksum(srcItemInfo) && checksumsMatch(srcItemInfo, dstInfo)) {
+      if (checksumsMatch(srcItemInfo, dstInfo)) {
         LOG.debug(
             "Recovered from 412 on retried move {} -> {}: destination matches source checksum and"
                 + " source no longer exists.",
@@ -304,7 +309,6 @@ final class RenameUtil {
     if (srcGeneration.isPresent()
         && liveSrcGen.isPresent()
         && !srcGeneration.get().equals(liveSrcGen.get())
-        && hasChecksum(srcItemInfo)
         && checksumsMatch(srcItemInfo, dstInfo)) {
       LOG.debug(
           "Recovered from 412 on retried move {} -> {}: destination matches source checksum"
@@ -318,19 +322,30 @@ final class RenameUtil {
     throw preconditionFailed;
   }
 
+  /** Looks up the destination of a failed move. A missing destination is a lookup failure. */
   private static GcsItemInfo probeForMoveRecovery(
       GcsClient gcsClient, GcsItemId itemId, IOException originalFailure) throws IOException {
     try {
       return gcsClient.getGcsItemInfo(itemId);
     } catch (IOException probeFailure) {
-      if (probeFailure instanceof InterruptedIOException
-          && Thread.currentThread().isInterrupted()) {
-        probeFailure.addSuppressed(originalFailure);
-        throw probeFailure;
-      }
-      originalFailure.addSuppressed(probeFailure);
-      throw originalFailure;
+      throw failureOfMoveRecoveryProbe(probeFailure, originalFailure);
     }
+  }
+
+  /**
+   * Returns the exception to throw when a lookup made to recover from {@code originalFailure}
+   * fails: {@code originalFailure}, with {@code probeFailure} suppressed. If the lookup was
+   * interrupted on a thread that is now interrupted, {@code probeFailure} is returned instead, with
+   * {@code originalFailure} suppressed, so that the caller sees the interrupt.
+   */
+  private static IOException failureOfMoveRecoveryProbe(
+      IOException probeFailure, IOException originalFailure) {
+    if (probeFailure instanceof InterruptedIOException && Thread.currentThread().isInterrupted()) {
+      probeFailure.addSuppressed(originalFailure);
+      return probeFailure;
+    }
+    originalFailure.addSuppressed(probeFailure);
+    return originalFailure;
   }
 
   private static boolean isPreconditionFailed(IOException e) {

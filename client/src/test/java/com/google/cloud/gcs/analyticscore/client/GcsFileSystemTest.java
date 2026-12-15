@@ -33,8 +33,11 @@ import org.junit.jupiter.api.Test;
 class GcsFileSystemTest {
 
   private static final URI DIR_URI = URI.create("gs://test-bucket/dir/");
+  private static final URI DST_URI = URI.create("gs://test-bucket/dst/");
   private static final GcsItemId DIR_ITEM_ID =
       GcsItemId.builder().setBucketName("test-bucket").setObjectName("dir/").build();
+  private static final GcsItemId DST_ITEM_ID =
+      GcsItemId.builder().setBucketName("test-bucket").setObjectName("dst/").build();
 
   @Test
   void mkdirs_itemIdNotOverridden_throwsUnsupportedOperationException() {
@@ -132,6 +135,97 @@ class GcsFileSystemTest {
   @Test
   void publicSignatures_containNoGuavaTypes() {
     ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(
-        GcsFileSystem.class, GcsFileSystemOptions.class, GcsFileSystemOptions.Builder.class);
+        GcsFileSystem.class,
+        GcsFileSystemOptions.class,
+        GcsFileSystemOptions.Builder.class,
+        GcsRenameOptions.class,
+        GcsRenameOptions.Builder.class,
+        GcsRenameOptions.DEFAULT.getClass(),
+        GcsRenameOptions.builder().getClass());
+  }
+
+  @Test
+  void rename_itemIdWithOptionsNotOverridden_throwsUnsupportedOperationException() {
+    GcsFileSystem fileSystem = mock(GcsFileSystem.class, CALLS_REAL_METHODS);
+
+    UnsupportedOperationException e =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () -> fileSystem.rename(DIR_ITEM_ID, DST_ITEM_ID, GcsRenameOptions.DEFAULT));
+    assertThat(e).hasMessageThat().startsWith("rename is not supported by ");
+  }
+
+  @Test
+  void rename_itemIdWithoutOptions_delegatesWithDefaultOptions() throws IOException {
+    GcsFileSystem fileSystem = mock(GcsFileSystem.class, CALLS_REAL_METHODS);
+    doNothing().when(fileSystem).rename(DIR_ITEM_ID, DST_ITEM_ID, GcsRenameOptions.DEFAULT);
+
+    fileSystem.rename(DIR_ITEM_ID, DST_ITEM_ID);
+
+    verify(fileSystem).rename(DIR_ITEM_ID, DST_ITEM_ID, GcsRenameOptions.DEFAULT);
+  }
+
+  @Test
+  void rename_uri_delegatesToItemIdOverloadWithDefaultOptions() throws IOException {
+    GcsFileSystem fileSystem = mock(GcsFileSystem.class, CALLS_REAL_METHODS);
+    doNothing().when(fileSystem).rename(DIR_ITEM_ID, DST_ITEM_ID, GcsRenameOptions.DEFAULT);
+
+    fileSystem.rename(DIR_URI, DST_URI);
+
+    verify(fileSystem).rename(DIR_ITEM_ID, DST_ITEM_ID, GcsRenameOptions.DEFAULT);
+  }
+
+  @Test
+  void rename_uriWithOptions_forwardsOptionsToItemIdOverload() throws IOException {
+    GcsFileSystem fileSystem = mock(GcsFileSystem.class, CALLS_REAL_METHODS);
+    GcsRenameOptions options =
+        GcsRenameOptions.builder().setMoveIntoExistingDirectory(true).build();
+    doNothing().when(fileSystem).rename(DIR_ITEM_ID, DST_ITEM_ID, options);
+
+    fileSystem.rename(DIR_URI, DST_URI, options);
+
+    verify(fileSystem).rename(DIR_ITEM_ID, DST_ITEM_ID, options);
+  }
+
+  @Test
+  void rename_percentEncodedUri_decodesAndDelegatesToItemIdOverload() throws IOException {
+    GcsFileSystem fileSystem = mock(GcsFileSystem.class, CALLS_REAL_METHODS);
+    GcsItemId expectedSrc =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("a b?c#d%e.txt").build();
+    GcsItemId expectedDst =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("x y%20z.txt").build();
+    doNothing().when(fileSystem).rename(expectedSrc, expectedDst, GcsRenameOptions.DEFAULT);
+
+    fileSystem.rename(expectedSrc.toUri(), expectedDst.toUri());
+
+    verify(fileSystem).rename(expectedSrc, expectedDst, GcsRenameOptions.DEFAULT);
+  }
+
+  @Test
+  void rename_uriWithItemIdNotOverridden_throwsUnsupportedOperationException() {
+    GcsFileSystem fileSystem = mock(GcsFileSystem.class, CALLS_REAL_METHODS);
+
+    assertThrows(UnsupportedOperationException.class, () -> fileSystem.rename(DIR_URI, DST_URI));
+    assertThrows(
+        UnsupportedOperationException.class,
+        () -> fileSystem.rename(DIR_URI, DST_URI, GcsRenameOptions.DEFAULT));
+  }
+
+  @Test
+  void rename_nullUriOrOptions_throwsNullPointerException() {
+    GcsFileSystem fileSystem = mock(GcsFileSystem.class, CALLS_REAL_METHODS);
+
+    assertThrows(NullPointerException.class, () -> fileSystem.rename((URI) null, DST_URI));
+    assertThrows(NullPointerException.class, () -> fileSystem.rename(DIR_URI, (URI) null));
+    assertThrows(
+        NullPointerException.class,
+        () -> fileSystem.rename((URI) null, DST_URI, GcsRenameOptions.DEFAULT));
+    assertThrows(
+        NullPointerException.class,
+        () -> fileSystem.rename(DIR_URI, (URI) null, GcsRenameOptions.DEFAULT));
+    assertThrows(NullPointerException.class, () -> fileSystem.rename(DIR_URI, DST_URI, null));
+    assertThrows(
+        NullPointerException.class,
+        () -> fileSystem.rename(URI.create("gs://test-bucket/a?b.txt"), DST_URI, null));
   }
 }
