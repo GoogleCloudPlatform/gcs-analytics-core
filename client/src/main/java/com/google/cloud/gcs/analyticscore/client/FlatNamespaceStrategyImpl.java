@@ -63,20 +63,16 @@ final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
    * @param gcsClient the client that sends the requests
    * @param fileSystemOptions the options of the file system. Its client options set the maximum
    *     number of threads that send the requests of one batch operation, such as the object moves
-   *     of {@link #renameDirectory}
-   * @param markerFilePattern the pattern of the marker files (for example {@code _SUCCESS}) that
-   *     {@link #renameDirectory} moves last, or empty to move all objects in one phase. It is
+   *     of {@link #renameDirectory}. Its {@link GcsFileSystemOptions#getMarkerFilePattern() marker
+   *     file pattern} names the marker files (for example {@code _SUCCESS}) that {@link
+   *     #renameDirectory} moves last; when it is empty, all objects are moved in one phase. It is
    *     matched with {@link java.util.regex.Matcher#matches()} against the path of each
-   *     non-directory object relative to the renamed directory, so a pattern for a file name must
-   *     also allow parent directories, for example {@code ^(.+/)?_SUCCESS$}
+   *     non-directory object relative to the renamed directory
    */
-  FlatNamespaceStrategyImpl(
-      GcsClient gcsClient,
-      GcsFileSystemOptions fileSystemOptions,
-      Optional<Pattern> markerFilePattern) {
+  FlatNamespaceStrategyImpl(GcsClient gcsClient, GcsFileSystemOptions fileSystemOptions) {
     this.gcsClient = checkNotNull(gcsClient, "gcsClient must not be null");
-    this.fileSystemOptions = checkNotNull(fileSystemOptions, "fileSystemOptions must not be null");
-    this.markerFilePattern = checkNotNull(markerFilePattern, "markerFilePattern must not be null");
+    this.fileSystemOptions = fileSystemOptions;
+    this.markerFilePattern = fileSystemOptions.getMarkerFilePattern();
   }
 
   @Override
