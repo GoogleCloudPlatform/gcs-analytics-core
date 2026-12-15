@@ -55,6 +55,7 @@ import com.google.auth.Credentials;
 import com.google.cloud.NoCredentials;
 import com.google.cloud.ReadChannel;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsAuthOptions;
+import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants;
 import com.google.cloud.gcs.analyticscore.common.cache.AnalyticsCache;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.cloud.http.HttpTransportOptions;
@@ -3237,6 +3238,52 @@ class GcsClientImplTest {
   }
 
   @Test
+  void renameFolder_success_recordsTelemetryOperationAndDuration() throws Exception {
+    StorageControlClient mockControlClient = mock(StorageControlClient.class);
+    OperationFuture<Folder, RenameFolderMetadata> future =
+        renameFolderMockFuture(mockControlClient);
+    when(future.get()).thenReturn(Folder.getDefaultInstance());
+    GcsFileSystemImplTelemetryTest.CapturingOperationListener listener =
+        new GcsFileSystemImplTelemetryTest.CapturingOperationListener();
+    GcsClientImpl clientWithMockControl =
+        createClientWithMockControl(mockControlClient, new Telemetry(ImmutableList.of(listener)));
+
+    clientWithMockControl.renameFolder(renameFolderTestId("src/"), renameFolderTestId("dst/"));
+
+    GcsFileSystemImplTelemetryTest.assertSingleOperationRecorded(
+        listener,
+        GcsAnalyticsCoreTelemetryConstants.Operation.RENAME_FOLDER,
+        GcsAnalyticsCoreTelemetryConstants.Metric.RENAME_FOLDER_DURATION);
+  }
+
+  @Test
+  void renameFolder_failure_propagatesExceptionAndRecordsTelemetryDuration() throws Exception {
+    StorageControlClient mockControlClient = mock(StorageControlClient.class);
+    OperationFuture<Folder, RenameFolderMetadata> future =
+        renameFolderMockFuture(mockControlClient);
+    NotFoundException notFound = mock(NotFoundException.class);
+    ExecutionException failure = new ExecutionException(notFound);
+    when(future.get()).thenThrow(failure);
+    GcsFileSystemImplTelemetryTest.CapturingOperationListener listener =
+        new GcsFileSystemImplTelemetryTest.CapturingOperationListener();
+    GcsClientImpl clientWithMockControl =
+        createClientWithMockControl(mockControlClient, new Telemetry(ImmutableList.of(listener)));
+
+    FileNotFoundException e =
+        assertThrows(
+            FileNotFoundException.class,
+            () ->
+                clientWithMockControl.renameFolder(
+                    renameFolderTestId("src/"), renameFolderTestId("dst/")));
+
+    assertFileNotFoundException(e, renameFolderTestId("src/"));
+    GcsFileSystemImplTelemetryTest.assertSingleOperationRecorded(
+        listener,
+        GcsAnalyticsCoreTelemetryConstants.Operation.RENAME_FOLDER,
+        GcsAnalyticsCoreTelemetryConstants.Metric.RENAME_FOLDER_DURATION);
+  }
+
+  @Test
   void renameFolder_defaultMethodOnUnimplementedClient_throwsUnsupportedOperationException() {
     GcsClient minimalClient = mock(GcsClient.class, Answers.CALLS_REAL_METHODS);
 
@@ -3755,8 +3802,16 @@ class GcsClientImplTest {
   }
 
   private GcsClientImpl createClientWithMockControl(StorageControlClient mockControlClient) {
+    return createClientWithMockControl(mockControlClient, telemetry);
+  }
+
+  private GcsClientImpl createClientWithMockControl(
+      StorageControlClient mockControlClient, Telemetry clientTelemetry) {
     return new GcsClientImpl(
-        TEST_GCS_CLIENT_OPTIONS, executorServiceSupplier, telemetry, newBucketPropertiesCache()) {
+        TEST_GCS_CLIENT_OPTIONS,
+        executorServiceSupplier,
+        clientTelemetry,
+        newBucketPropertiesCache()) {
       @Override
       protected Storage createStorage(Optional<Credentials> credentials) {
         return GcsClientImplTest.this.storage;
@@ -6333,6 +6388,49 @@ class GcsClientImplTest {
             NullPointerException.class, () -> clientWithMockControl.deleteFolderRecursive(null));
 
     assertThat(e).hasMessageThat().isEqualTo("folderId must not be null");
+  }
+
+  @Test
+  void deleteFolderRecursive_success_recordsTelemetryOperationAndDuration() throws Exception {
+    StorageControlClient mockControlClient = mock(StorageControlClient.class);
+    OperationFuture<Empty, DeleteFolderRecursiveMetadata> future =
+        stubDeleteFolderRecursiveAsync(mockControlClient);
+    when(future.get()).thenReturn(Empty.getDefaultInstance());
+    GcsFileSystemImplTelemetryTest.CapturingOperationListener listener =
+        new GcsFileSystemImplTelemetryTest.CapturingOperationListener();
+    GcsClientImpl clientWithMockControl =
+        createClientWithMockControl(mockControlClient, new Telemetry(ImmutableList.of(listener)));
+
+    clientWithMockControl.deleteFolderRecursive(TEST_DIR_ITEM_ID);
+
+    GcsFileSystemImplTelemetryTest.assertSingleOperationRecorded(
+        listener,
+        GcsAnalyticsCoreTelemetryConstants.Operation.DELETE_FOLDER_RECURSIVE,
+        GcsAnalyticsCoreTelemetryConstants.Metric.DELETE_FOLDER_RECURSIVE_DURATION);
+  }
+
+  @Test
+  void deleteFolderRecursive_failure_propagatesExceptionAndRecordsTelemetryDuration()
+      throws Exception {
+    StorageControlClient mockControlClient = mock(StorageControlClient.class);
+    OperationFuture<Empty, DeleteFolderRecursiveMetadata> future =
+        stubDeleteFolderRecursiveAsync(mockControlClient);
+    PermissionDeniedException permissionDenied = mock(PermissionDeniedException.class);
+    ExecutionException failure = new ExecutionException(permissionDenied);
+    when(future.get()).thenThrow(failure);
+    GcsFileSystemImplTelemetryTest.CapturingOperationListener listener =
+        new GcsFileSystemImplTelemetryTest.CapturingOperationListener();
+    GcsClientImpl clientWithMockControl =
+        createClientWithMockControl(mockControlClient, new Telemetry(ImmutableList.of(listener)));
+
+    assertThrows(
+        AccessDeniedException.class,
+        () -> clientWithMockControl.deleteFolderRecursive(TEST_DIR_ITEM_ID));
+
+    GcsFileSystemImplTelemetryTest.assertSingleOperationRecorded(
+        listener,
+        GcsAnalyticsCoreTelemetryConstants.Operation.DELETE_FOLDER_RECURSIVE,
+        GcsAnalyticsCoreTelemetryConstants.Metric.DELETE_FOLDER_RECURSIVE_DURATION);
   }
 
   @Test

@@ -1377,6 +1377,9 @@ class GoogleCloudStorageInputStreamTest {
             GoogleCloudStorageInputStream.class.getName());
     assertThat(recorded)
         .containsExactly(
+            Map.entry(
+                GcsAnalyticsCoreTelemetryConstants.Operation.GET_FILE_INFO.name(),
+                ImmutableMap.of()),
             Map.entry(GcsAnalyticsCoreTelemetryConstants.Operation.OPEN.name(), expectedAttrs),
             Map.entry(GcsAnalyticsCoreTelemetryConstants.Operation.SEEK.name(), expectedAttrs),
             Map.entry(GcsAnalyticsCoreTelemetryConstants.Operation.READ.name(), expectedAttrs),

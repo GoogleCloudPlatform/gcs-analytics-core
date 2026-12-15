@@ -286,7 +286,11 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @Override
   public GcsFileInfo getFileInfo(GcsItemId itemId) throws IOException {
-    return getFileInfoInternal(itemId, /* inferImplicitDirectories= */ true);
+    return telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.GET_FILE_INFO.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.GET_FILE_INFO_DURATION,
+        Collections.emptyMap(),
+        recorder -> getFileInfoInternal(itemId, /* inferImplicitDirectories= */ true));
   }
 
   @Override
@@ -307,6 +311,14 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @Override
   public List<GcsFileInfo> listFileInfo(GcsItemId itemId) throws IOException {
+    return telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.LIST_FILE_INFO.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.LIST_FILE_INFO_DURATION,
+        Collections.emptyMap(),
+        recorder -> listFileInfoInternal(itemId));
+  }
+
+  private List<GcsFileInfo> listFileInfoInternal(GcsItemId itemId) throws IOException {
     checkNotNull(itemId, "itemId should not be null");
     if (itemId.isRoot()) {
       // Listing the root means listing buckets, which GcsClient does not support yet.
@@ -617,6 +629,17 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @Override
   public void mkdirs(GcsItemId itemId) throws IOException {
+    telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.MKDIRS.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.MKDIRS_DURATION,
+        Collections.emptyMap(),
+        recorder -> {
+          mkdirsInternal(itemId);
+          return null;
+        });
+  }
+
+  private void mkdirsInternal(GcsItemId itemId) throws IOException {
     checkNotNull(itemId, "itemId should not be null");
     if (itemId.isRoot()) {
       // Root path always exists.
@@ -645,6 +668,17 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @Override
   public void delete(GcsItemId itemId, boolean recursive) throws IOException {
+    telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.DELETE.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.DELETE_DURATION,
+        Collections.emptyMap(),
+        recorder -> {
+          deleteInternal(itemId, recursive);
+          return null;
+        });
+  }
+
+  private void deleteInternal(GcsItemId itemId, boolean recursive) throws IOException {
     checkNotNull(itemId, "itemId should not be null");
     checkArgument(!itemId.isRoot(), "Cannot delete root path (%s)", UriUtil.getStringPath(itemId));
     checkArgument(!itemId.getBucketName().isEmpty(), "Bucket name must not be empty: %s", itemId);
@@ -685,6 +719,18 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @Override
   public void rename(GcsItemId src, GcsItemId dst, GcsRenameOptions options) throws IOException {
+    telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.RENAME.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.RENAME_DURATION,
+        Collections.emptyMap(),
+        recorder -> {
+          renameInternal(src, dst, options);
+          return null;
+        });
+  }
+
+  private void renameInternal(GcsItemId src, GcsItemId dst, GcsRenameOptions options)
+      throws IOException {
     checkNotNull(src, "src should not be null");
     checkNotNull(dst, "dst should not be null");
     checkNotNull(options, "options should not be null");

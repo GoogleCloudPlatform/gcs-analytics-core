@@ -34,6 +34,7 @@ import com.google.cloud.gcs.analyticscore.client.GcsClientOptions.Protocol;
 import com.google.cloud.gcs.analyticscore.client.GcsReadChannel.ItemInfoProvider;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsAuthOptions;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsTransportOptionsFactory;
+import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants;
 import com.google.cloud.gcs.analyticscore.common.cache.AnalyticsCache;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.cloud.storage.Blob;
@@ -89,6 +90,7 @@ import java.nio.channels.WritableByteChannel;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -811,6 +813,18 @@ class GcsClientImpl implements GcsClient {
 
   @Override
   public void renameFolder(GcsItemId srcFolderId, GcsItemId dstFolderId) throws IOException {
+    telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.RENAME_FOLDER.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.RENAME_FOLDER_DURATION,
+        Collections.emptyMap(),
+        recorder -> {
+          renameFolderInternal(srcFolderId, dstFolderId);
+          return null;
+        });
+  }
+
+  private void renameFolderInternal(GcsItemId srcFolderId, GcsItemId dstFolderId)
+      throws IOException {
     checkNotNull(srcFolderId, "srcFolderId must not be null");
     checkNotNull(dstFolderId, "dstFolderId must not be null");
     checkArgument(
@@ -1178,6 +1192,17 @@ class GcsClientImpl implements GcsClient {
 
   @Override
   public void deleteFolderRecursive(GcsItemId folderId) throws IOException {
+    telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.DELETE_FOLDER_RECURSIVE.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.DELETE_FOLDER_RECURSIVE_DURATION,
+        Collections.emptyMap(),
+        recorder -> {
+          deleteFolderRecursiveInternal(folderId);
+          return null;
+        });
+  }
+
+  private void deleteFolderRecursiveInternal(GcsItemId folderId) throws IOException {
     checkNotNull(folderId, "folderId must not be null");
     checkArgument(
         folderId.isGcsObject(),
