@@ -57,11 +57,15 @@ class SequentialReadStrategy extends AbstractReadStrategy {
   }
 
   private void openUnboundedReadChannel(long requestedPosition) throws IOException {
-    if (channel != null && channel.isOpen()) {
-      channel.close();
+    close();
+    ReadChannel newChannel = openSdkReadChannel();
+    try {
+      newChannel.seek(requestedPosition);
+    } catch (Throwable t) {
+      closeSuppressed(newChannel, t);
+      throw t;
     }
-    channel = openSdkReadChannel();
-    channel.seek(requestedPosition);
+    channel = newChannel;
     position = requestedPosition;
   }
 
