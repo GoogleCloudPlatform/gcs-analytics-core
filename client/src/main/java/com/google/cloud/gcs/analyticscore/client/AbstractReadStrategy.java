@@ -83,6 +83,16 @@ abstract class AbstractReadStrategy implements ReadStrategy {
     }
   }
 
+  static void closeSuppressed(ReadChannel channelToClose, Throwable primary) {
+    try {
+      channelToClose.close();
+    } catch (Throwable suppressed) {
+      if (suppressed != primary) {
+        primary.addSuppressed(suppressed);
+      }
+    }
+  }
+
   @Override
   public boolean isEof(long position) {
     if (itemInfo != null) {
@@ -125,7 +135,6 @@ abstract class AbstractReadStrategy implements ReadStrategy {
       skipBuffer.limit(bufferSize);
       int bytesRead = channel.read(skipBuffer);
       if (bytesRead <= 0) {
-        channel.close();
         return false;
       }
       seekDistance -= bytesRead;
