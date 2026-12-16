@@ -45,12 +45,8 @@ class RandomReadStrategy extends AbstractReadStrategy {
 
   private ReadChannel openBoundedReadChannel(long requestedPosition, int bytesToRead)
       throws IOException {
-    ReadChannel oldChannel = channel;
-    channel = null;
     currentLimit = -1;
-    if (oldChannel != null && oldChannel.isOpen()) {
-      oldChannel.close();
-    }
+    close();
 
     long newLimit =
         LongMath.saturatedAdd(
@@ -69,14 +65,6 @@ class RandomReadStrategy extends AbstractReadStrategy {
     currentLimit = newLimit;
     position = requestedPosition;
     return newChannel;
-  }
-
-  private static void closeSuppressed(ReadChannel channelToClose, Throwable primary) {
-    try {
-      channelToClose.close();
-    } catch (Throwable suppressed) {
-      primary.addSuppressed(suppressed);
-    }
   }
 
   @Override
