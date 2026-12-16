@@ -503,6 +503,30 @@ class FlatNamespaceStrategyImplTest {
   }
 
   @Test
+  void deleteDirectory_recursiveInferredDirectory_deletesDescendantsButNotSelf()
+      throws IOException {
+    GcsItemId rootDir = createGcsItemId("root/");
+    GcsItemId fileTop = createGcsItemIdWithGen("root/a.txt", 2L);
+    GcsItemId subDir = createGcsItemIdWithGen("root/sub/", 3L);
+    GcsItemId fileSub = createGcsItemIdWithGen("root/sub/b.txt", 4L);
+    GcsItemInfo rootInfo = GcsItemInfo.createInferredDirectory(rootDir);
+    when(mockClient.listObjectsPage(rootDir.toDirectoryId(), DeleteUtil.DELETE_LIST_OPTIONS))
+        .thenReturn(
+            GcsListPage.<GcsItemInfo>builder()
+                .setItems(
+                    List.of(
+                        createObjectInfo(fileTop),
+                        createPlaceholderInfo(subDir),
+                        createObjectInfo(fileSub)))
+                .build());
+    List<GcsItemId> deleteOrder = recordDeletedObjects();
+
+    createSyncStrategy().deleteDirectory(rootInfo, true);
+
+    assertThat(deleteOrder).containsExactly(fileTop, fileSub, subDir).inOrder();
+  }
+
+  @Test
   void deleteDirectory_recursiveConcurrent_parentsWaitForChildren() throws Exception {
     GcsItemId rootDir = createGcsItemIdWithGen("root/", 1L);
     GcsItemId subDir = createGcsItemIdWithGen("root/sub/", 2L);
