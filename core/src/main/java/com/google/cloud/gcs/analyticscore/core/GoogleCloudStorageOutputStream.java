@@ -31,6 +31,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.WritableByteChannel;
 import java.util.Collections;
 
@@ -54,6 +55,7 @@ public class GoogleCloudStorageOutputStream extends OutputStream {
   // Used for single-byte writes to avoid repeated allocation.
   private final ByteBuffer singleByteBuffer = ByteBuffer.allocate(1);
   private long totalBytesWritten = 0;
+  private boolean closed;
 
   /**
    * Creates a new instance of {@link GoogleCloudStorageOutputStream} for the given file info.
@@ -144,6 +146,7 @@ public class GoogleCloudStorageOutputStream extends OutputStream {
 
   @Override
   public void write(int b) throws IOException {
+    checkOpen();
     gcsFileSystem
         .getTelemetry()
         .measure(
@@ -171,6 +174,7 @@ public class GoogleCloudStorageOutputStream extends OutputStream {
     if (off < 0 || len < 0 || len > b.length - off) {
       throw new IndexOutOfBoundsException();
     }
+    checkOpen();
     if (len == 0) {
       return;
     }
@@ -194,8 +198,21 @@ public class GoogleCloudStorageOutputStream extends OutputStream {
             });
   }
 
+  /**
+   * Closes this output stream and releases any system resources associated with this stream.
+   *
+   * <p>The underlying channel is closed at most once. Subsequent calls to {@code close()} are
+   * no-ops even if a previous {@code close()} call failed. Once {@code close()} has been called,
+   * subsequent writes throw {@link ClosedChannelException}. This method is not thread-safe.
+   *
+   * @throws IOException if an I/O error occurs
+   */
   @Override
   public void close() throws IOException {
+    if (closed) {
+      return;
+    }
+    closed = true;
     gcsFileSystem
         .getTelemetry()
         .measure(
@@ -216,5 +233,11 @@ public class GoogleCloudStorageOutputStream extends OutputStream {
    */
   public long getBytesWritten() {
     return totalBytesWritten;
+  }
+
+  private void checkOpen() throws ClosedChannelException {
+    if (closed) {
+      throw new ClosedChannelException();
+    }
   }
 }
