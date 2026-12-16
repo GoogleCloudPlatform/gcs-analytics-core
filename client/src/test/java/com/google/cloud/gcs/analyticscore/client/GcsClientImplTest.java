@@ -3284,6 +3284,27 @@ class GcsClientImplTest {
   }
 
   @Test
+  void renameFolder_invalidArguments_doesNotRecordTelemetry() {
+    StorageControlClient mockControlClient = mock(StorageControlClient.class);
+    GcsFileSystemImplTelemetryTest.CapturingOperationListener listener =
+        new GcsFileSystemImplTelemetryTest.CapturingOperationListener();
+    GcsClientImpl clientWithMockControl =
+        createClientWithMockControl(mockControlClient, new Telemetry(ImmutableList.of(listener)));
+
+    assertThrows(
+        NullPointerException.class,
+        () -> clientWithMockControl.renameFolder(null, renameFolderTestId("dst/")));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            clientWithMockControl.renameFolder(
+                renameFolderTestId("same/"), renameFolderTestId("same/")));
+
+    GcsFileSystemImplTelemetryTest.assertNoOperationRecorded(listener);
+    verifyNoInteractions(mockControlClient);
+  }
+
+  @Test
   void renameFolder_defaultMethodOnUnimplementedClient_throwsUnsupportedOperationException() {
     GcsClient minimalClient = mock(GcsClient.class, Answers.CALLS_REAL_METHODS);
 
@@ -6431,6 +6452,26 @@ class GcsClientImplTest {
         listener,
         GcsAnalyticsCoreTelemetryConstants.Operation.DELETE_FOLDER_RECURSIVE,
         GcsAnalyticsCoreTelemetryConstants.Metric.DELETE_FOLDER_RECURSIVE_DURATION);
+  }
+
+  @Test
+  void deleteFolderRecursive_invalidArguments_doesNotRecordTelemetry() {
+    StorageControlClient mockControlClient = mock(StorageControlClient.class);
+    GcsFileSystemImplTelemetryTest.CapturingOperationListener listener =
+        new GcsFileSystemImplTelemetryTest.CapturingOperationListener();
+    GcsClientImpl clientWithMockControl =
+        createClientWithMockControl(mockControlClient, new Telemetry(ImmutableList.of(listener)));
+
+    assertThrows(
+        NullPointerException.class, () -> clientWithMockControl.deleteFolderRecursive(null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            clientWithMockControl.deleteFolderRecursive(
+                GcsItemId.builder().setBucketName(TEST_BUCKET).build()));
+
+    GcsFileSystemImplTelemetryTest.assertNoOperationRecorded(listener);
+    verifyNoInteractions(mockControlClient);
   }
 
   @Test

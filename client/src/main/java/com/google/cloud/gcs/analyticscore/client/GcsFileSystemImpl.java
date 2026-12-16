@@ -286,6 +286,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @Override
   public GcsFileInfo getFileInfo(GcsItemId itemId) throws IOException {
+    checkNotNull(itemId, "itemId should not be null");
     return telemetry.measure(
         GcsAnalyticsCoreTelemetryConstants.Operation.GET_FILE_INFO.name(),
         GcsAnalyticsCoreTelemetryConstants.Metric.GET_FILE_INFO_DURATION,
@@ -311,14 +312,6 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @Override
   public List<GcsFileInfo> listFileInfo(GcsItemId itemId) throws IOException {
-    return telemetry.measure(
-        GcsAnalyticsCoreTelemetryConstants.Operation.LIST_FILE_INFO.name(),
-        GcsAnalyticsCoreTelemetryConstants.Metric.LIST_FILE_INFO_DURATION,
-        Collections.emptyMap(),
-        recorder -> listFileInfoInternal(itemId));
-  }
-
-  private List<GcsFileInfo> listFileInfoInternal(GcsItemId itemId) throws IOException {
     checkNotNull(itemId, "itemId should not be null");
     if (itemId.isRoot()) {
       // Listing the root means listing buckets, which GcsClient does not support yet.
@@ -328,6 +321,14 @@ public class GcsFileSystemImpl implements GcsFileSystem {
         !itemId.getBucketName().isEmpty(),
         "Expected a bucket, directory or object but got: %s",
         itemId);
+    return telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.LIST_FILE_INFO.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.LIST_FILE_INFO_DURATION,
+        Collections.emptyMap(),
+        recorder -> listFileInfoInternal(itemId));
+  }
+
+  private List<GcsFileInfo> listFileInfoInternal(GcsItemId itemId) throws IOException {
     // Listing ignores content generation; strip it once so lookups and error messages omit it.
     GcsItemId targetId = UriUtil.withoutContentGeneration(itemId);
     // Checked here, before any request: a listing handed to the status executor would not see the
@@ -629,6 +630,10 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @Override
   public void mkdirs(GcsItemId itemId) throws IOException {
+    checkNotNull(itemId, "itemId should not be null");
+    if (!itemId.isRoot() && !itemId.isBucket()) {
+      UriUtil.validateDirectoryItemId(itemId);
+    }
     telemetry.measure(
         GcsAnalyticsCoreTelemetryConstants.Operation.MKDIRS.name(),
         GcsAnalyticsCoreTelemetryConstants.Metric.MKDIRS_DURATION,
@@ -640,7 +645,6 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   }
 
   private void mkdirsInternal(GcsItemId itemId) throws IOException {
-    checkNotNull(itemId, "itemId should not be null");
     if (itemId.isRoot()) {
       // Root path always exists.
       return;
@@ -654,7 +658,6 @@ public class GcsFileSystemImpl implements GcsFileSystem {
       return;
     }
 
-    UriUtil.validateDirectoryItemId(itemId);
     GcsItemId dirItemId = itemId.toDirectoryId();
 
     NamespaceStrategy strategy = resolveStrategy(itemId.getBucketName());
@@ -668,6 +671,9 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @Override
   public void delete(GcsItemId itemId, boolean recursive) throws IOException {
+    checkNotNull(itemId, "itemId should not be null");
+    checkArgument(!itemId.isRoot(), "Cannot delete root path (%s)", UriUtil.getStringPath(itemId));
+    checkArgument(!itemId.getBucketName().isEmpty(), "Bucket name must not be empty: %s", itemId);
     telemetry.measure(
         GcsAnalyticsCoreTelemetryConstants.Operation.DELETE.name(),
         GcsAnalyticsCoreTelemetryConstants.Metric.DELETE_DURATION,
@@ -679,9 +685,6 @@ public class GcsFileSystemImpl implements GcsFileSystem {
   }
 
   private void deleteInternal(GcsItemId itemId, boolean recursive) throws IOException {
-    checkNotNull(itemId, "itemId should not be null");
-    checkArgument(!itemId.isRoot(), "Cannot delete root path (%s)", UriUtil.getStringPath(itemId));
-    checkArgument(!itemId.getBucketName().isEmpty(), "Bucket name must not be empty: %s", itemId);
     // Delete ignores caller-supplied content generation; strip it once so lookups and error
     // messages omit it while live lookup/listing generations still guard object deletes.
     GcsItemId targetId = UriUtil.withoutContentGeneration(itemId);
@@ -719,6 +722,10 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @Override
   public void rename(GcsItemId src, GcsItemId dst, GcsRenameOptions options) throws IOException {
+    checkNotNull(src, "src should not be null");
+    checkNotNull(dst, "dst should not be null");
+    checkNotNull(options, "options should not be null");
+    validateRenameArguments(src, dst);
     telemetry.measure(
         GcsAnalyticsCoreTelemetryConstants.Operation.RENAME.name(),
         GcsAnalyticsCoreTelemetryConstants.Metric.RENAME_DURATION,
@@ -731,11 +738,6 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   private void renameInternal(GcsItemId src, GcsItemId dst, GcsRenameOptions options)
       throws IOException {
-    checkNotNull(src, "src should not be null");
-    checkNotNull(dst, "dst should not be null");
-    checkNotNull(options, "options should not be null");
-    validateRenameArguments(src, dst);
-
     GcsItemId srcLookupId = UriUtil.withoutContentGeneration(src);
     GcsItemId dstLookupId = UriUtil.withoutContentGeneration(dst);
     if (Thread.currentThread().isInterrupted()) {

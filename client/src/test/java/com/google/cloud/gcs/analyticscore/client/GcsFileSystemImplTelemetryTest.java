@@ -43,6 +43,7 @@ import java.util.concurrent.Executors;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -281,6 +282,84 @@ class GcsFileSystemImplTelemetryTest {
     action.run(fileSystem, bucketName);
 
     assertSingleOperationRecorded(listener, expectedOperation, expectedMetric);
+  }
+
+  private static Stream<Arguments> invalidArgumentOperations() {
+    return Stream.of(
+        Arguments.of(
+            "getFileInfo(null)",
+            NullPointerException.class,
+            (FsOperation) (fs, bucket) -> fs.getFileInfo((GcsItemId) null)),
+        Arguments.of(
+            "listFileInfo(null)",
+            NullPointerException.class,
+            (FsOperation) (fs, bucket) -> fs.listFileInfo((GcsItemId) null)),
+        Arguments.of(
+            "listFileInfo(ROOT)",
+            UnsupportedOperationException.class,
+            (FsOperation) (fs, bucket) -> fs.listFileInfo(GcsItemId.ROOT)),
+        Arguments.of(
+            "mkdirs(null)",
+            NullPointerException.class,
+            (FsOperation) (fs, bucket) -> fs.mkdirs((GcsItemId) null)),
+        Arguments.of(
+            "mkdirs(leading-slash)",
+            IllegalArgumentException.class,
+            (FsOperation) (fs, bucket) -> fs.mkdirs(itemId(bucket, "/invalid-dir/"))),
+        Arguments.of(
+            "delete(null)",
+            NullPointerException.class,
+            (FsOperation) (fs, bucket) -> fs.delete((GcsItemId) null, false)),
+        Arguments.of(
+            "delete(ROOT)",
+            IllegalArgumentException.class,
+            (FsOperation) (fs, bucket) -> fs.delete(GcsItemId.ROOT, false)),
+        Arguments.of(
+            "rename(null src)",
+            NullPointerException.class,
+            (FsOperation)
+                (fs, bucket) ->
+                    fs.rename(null, itemId(bucket, "dst.txt"), GcsRenameOptions.DEFAULT)),
+        Arguments.of(
+            "rename(ROOT src)",
+            IllegalArgumentException.class,
+            (FsOperation)
+                (fs, bucket) ->
+                    fs.rename(GcsItemId.ROOT, itemId(bucket, "dst.txt"), GcsRenameOptions.DEFAULT)),
+        Arguments.of(
+            "rename(cross-bucket)",
+            UnsupportedOperationException.class,
+            (FsOperation)
+                (fs, bucket) ->
+                    fs.rename(
+                        itemId(bucket, "src.txt"),
+                        itemId(bucket + "-other", "dst.txt"),
+                        GcsRenameOptions.DEFAULT)));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("invalidArgumentOperations")
+  void directoryOperation_invalidArguments_doesNotRecordTelemetry(
+      String caseName, Class<? extends Throwable> expectedException, FsOperation action) {
+    assertThrows(expectedException, () -> action.run(fileSystem, bucketName));
+
+    assertNoOperationRecorded(listener);
+  }
+
+  @Test
+  void mkdirs_root_recordsOperationAndDuration() throws IOException {
+    fileSystem.mkdirs(GcsItemId.ROOT);
+
+    assertSingleOperationRecorded(
+        listener,
+        GcsAnalyticsCoreTelemetryConstants.Operation.MKDIRS,
+        GcsAnalyticsCoreTelemetryConstants.Metric.MKDIRS_DURATION);
+  }
+
+  static void assertNoOperationRecorded(CapturingOperationListener listener) {
+    assertThat(listener.startedOperations).isEmpty();
+    assertThat(listener.endedOperations).isEmpty();
+    assertThat(listener.endedMetrics).isEmpty();
   }
 
   static void assertSingleOperationRecorded(

@@ -813,18 +813,6 @@ class GcsClientImpl implements GcsClient {
 
   @Override
   public void renameFolder(GcsItemId srcFolderId, GcsItemId dstFolderId) throws IOException {
-    telemetry.measure(
-        GcsAnalyticsCoreTelemetryConstants.Operation.RENAME_FOLDER.name(),
-        GcsAnalyticsCoreTelemetryConstants.Metric.RENAME_FOLDER_DURATION,
-        Collections.emptyMap(),
-        recorder -> {
-          renameFolderInternal(srcFolderId, dstFolderId);
-          return null;
-        });
-  }
-
-  private void renameFolderInternal(GcsItemId srcFolderId, GcsItemId dstFolderId)
-      throws IOException {
     checkNotNull(srcFolderId, "srcFolderId must not be null");
     checkNotNull(dstFolderId, "dstFolderId must not be null");
     checkArgument(
@@ -855,6 +843,23 @@ class GcsClientImpl implements GcsClient {
         !UriUtil.toDirectoryPath(srcObjectName).equals(dstFolder),
         "Source and destination folders must differ: %s",
         srcFolderId);
+    telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.RENAME_FOLDER.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.RENAME_FOLDER_DURATION,
+        Collections.emptyMap(),
+        recorder -> {
+          renameFolderInternal(srcFolderId, dstFolderId, bucketName, srcObjectName, dstFolder);
+          return null;
+        });
+  }
+
+  private void renameFolderInternal(
+      GcsItemId srcFolderId,
+      GcsItemId dstFolderId,
+      String bucketName,
+      String srcObjectName,
+      String dstFolder)
+      throws IOException {
     if (Thread.currentThread().isInterrupted()) {
       throw new InterruptedIOException(
           String.format(
@@ -1192,17 +1197,6 @@ class GcsClientImpl implements GcsClient {
 
   @Override
   public void deleteFolderRecursive(GcsItemId folderId) throws IOException {
-    telemetry.measure(
-        GcsAnalyticsCoreTelemetryConstants.Operation.DELETE_FOLDER_RECURSIVE.name(),
-        GcsAnalyticsCoreTelemetryConstants.Metric.DELETE_FOLDER_RECURSIVE_DURATION,
-        Collections.emptyMap(),
-        recorder -> {
-          deleteFolderRecursiveInternal(folderId);
-          return null;
-        });
-  }
-
-  private void deleteFolderRecursiveInternal(GcsItemId folderId) throws IOException {
     checkNotNull(folderId, "folderId must not be null");
     checkArgument(
         folderId.isGcsObject(),
@@ -1211,6 +1205,18 @@ class GcsClientImpl implements GcsClient {
     String objectName = folderId.getObjectName().orElse("");
     checkArgument(
         !UriUtil.removeTrailingSlash(objectName).isEmpty(), "Folder name cannot be empty");
+    telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.DELETE_FOLDER_RECURSIVE.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.DELETE_FOLDER_RECURSIVE_DURATION,
+        Collections.emptyMap(),
+        recorder -> {
+          deleteFolderRecursiveInternal(folderId, objectName);
+          return null;
+        });
+  }
+
+  private void deleteFolderRecursiveInternal(GcsItemId folderId, String objectName)
+      throws IOException {
     if (Thread.currentThread().isInterrupted()) {
       throw new InterruptedIOException(
           "Interrupted before deleting folder recursively: " + UriUtil.getStringPath(folderId));
