@@ -519,6 +519,11 @@ public interface GcsFileSystem extends AutoCloseable {
    *       moves objects individually and may leave empty source HNS folders behind.
    * </ul>
    *
+   * <p>The lookups that resolve {@code src} and {@code dst} are not atomic with the move, so a
+   * concurrent writer can change either path in between. Each object move is still protected by
+   * preconditions: it applies only to the source generation that was looked up, and it never
+   * overwrites an existing destination object.
+   *
    * <p>On flat buckets, after a file or a directory has been renamed, the implicit parent directory
    * of {@code src} is repaired best-effort when {@link
    * GcsFileSystemOptions#isAutoRepairImplicitDirectoriesEnabled()} is {@code true}: if the parent

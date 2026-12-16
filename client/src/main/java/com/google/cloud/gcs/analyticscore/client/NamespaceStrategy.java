@@ -26,13 +26,6 @@ import java.util.List;
 /**
  * Strategy interface for handling directory operations across different namespace models (Flat vs.
  * HNS).
- *
- * <p>Methods for directory operations will be added in follow-up PRs. These methods will include:
- *
- * <ul>
- *   <li>{@code boolean isDirectoryEmpty(GcsItemId id) throws IOException;}
- *   <li>{@code java.util.List<GcsItemInfo> listRecursive(GcsItemId id) throws IOException;}
- * </ul>
  */
 interface NamespaceStrategy {
 
