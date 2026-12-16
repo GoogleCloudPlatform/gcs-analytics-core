@@ -20,7 +20,7 @@ These properties govern the core connections, identity, and access parameters be
 | `user-project` | Project ID whose Google Cloud Project's billing account should be charged for the operation being executed. | - |
 | `decryption-key` | Decryption key for the object. | - |
 | `kms-key-name` | Name of the Cloud KMS key that encrypts the objects that the library writes. | - |
-| `encryption-key` | Customer-supplied encryption key (a Base64-encoded AES-256 key) that encrypts the objects that the library writes. To read these objects, set the same key as `decryption-key`. Treat it as a secret. | - |
+| `encryption-key` | Customer-supplied encryption key (a Base64-encoded AES-256 key) that encrypts the objects that the library writes. To read these objects over `HTTP` or `GRPC`, set the same key as `decryption-key` (`decryption-key` is not applied when `client.protocol` is `BIDI`). Treat it as a secret. | - |
 | `client.protocol` | Transport protocol for the GCS client. Supported values: `HTTP`, `GRPC`, `BIDI` (gRPC with bidi streaming reads; required for `channel.write.bidi.enabled`). | `HTTP` |
 
 ### Authentication Options
@@ -123,13 +123,13 @@ These settings control how the library writes objects: the upload strategy and i
 | `channel.write.upload-type` | Upload strategy for object writes. Supported values: `CHUNK_UPLOAD` (resumable upload from an in-memory buffer of one chunk), `WRITE_TO_DISK_THEN_UPLOAD` (buffers the object in a local file and uploads it on close), `PARALLEL_COMPOSITE_UPLOAD` (uploads parts in parallel as temporary objects and composes them). `JOURNALING` is not supported. Values are not case-sensitive, and `-` can be used in place of `_`. | `CHUNK_UPLOAD` |
 | `channel.write.chunk-size-bytes` | Chunk size (in bytes) for `CHUNK_UPLOAD`. Must be at least `262144` (256 KB). Other upload types ignore it. | `25165824` (24 MB) |
 | `channel.write.temporary-paths` | Comma-separated list of local directories in which `WRITE_TO_DISK_THEN_UPLOAD` creates its buffer files. When unset, it uses the `google-cloud-storage` directory under the JVM temporary directory (`java.io.tmpdir`). | - |
-| `channel.write.pcu.buffer.count` | Number of buffers in the buffer pool of `PARALLEL_COMPOSITE_UPLOAD`. Must be positive. | `1` |
+| `channel.write.pcu.buffer.count` | Number of buffers in the buffer pool of `PARALLEL_COMPOSITE_UPLOAD`, shared across concurrent writers on the same client. Must be positive. | `1` |
 | `channel.write.pcu.buffer.capacity-bytes` | Capacity (in bytes) of each buffer in that pool. Must be positive. | `33554432` (32 MB) |
-| `channel.write.pcu.part-file.cleanup-type` | When `PARALLEL_COMPOSITE_UPLOAD` deletes its temporary part objects. Supported values: `ALWAYS`, `ON_SUCCESS` (only after a successful upload), `NEVER`. | `ALWAYS` |
-| `channel.write.pcu.part-file.name-prefix` | Prefix for the names of the temporary part objects of `PARALLEL_COMPOSITE_UPLOAD`. | - |
+| `channel.write.pcu.part-file.cleanup-type` | When `PARALLEL_COMPOSITE_UPLOAD` deletes its temporary part objects. Supported values: `ALWAYS`, `ON_SUCCESS` (only after a successful upload), `NEVER`. Values are not case-sensitive, and `-` can be used in place of `_`. | `ALWAYS` |
+| `channel.write.pcu.part-file.name-prefix` | Prefix for the names of the temporary part objects of `PARALLEL_COMPOSITE_UPLOAD`. With the default empty prefix, temporary part names start with `/`. | `""` |
 | `channel.write.overwrite-existing` | Controls whether a write may replace an existing object. With `false`, the write carries a precondition that the object does not exist, and it fails with `FileAlreadyExistsException` if the object exists. | `true` |
-| `channel.write.disable-gzip-content` | Controls whether uploads are sent without gzip compression of the request body. | `true` |
-| `channel.write.bidi.enabled` | Enables appendable writes. They work only on zonal buckets that use the Rapid storage class, and they require `client.protocol` `BIDI`; any other protocol is rejected. | `false` |
+| `channel.write.disable-gzip-content` | Controls whether uploads are sent without gzip compression of the request body. Applies only when `client.protocol` is `HTTP`. | `true` |
+| `channel.write.bidi.enabled` | Enables appendable writes. They work only on zonal buckets that use the Rapid storage class, and they require `client.protocol` `BIDI`; any other protocol is rejected. When enabled, writes bypass `channel.write.upload-type`, `channel.write.chunk-size-bytes`, `channel.write.temporary-paths`, and `channel.write.pcu.*`, though client creation still validates those settings. | `false` |
 | `channel.write.bidi.finalize-on-close` | Controls whether closing an appendable write finalizes the object. With `false`, the object stays appendable; Cloud Storage does not finalize it automatically. Writes that are not appendable always finalize on close. | `false` |
 
 ### Retry Options
