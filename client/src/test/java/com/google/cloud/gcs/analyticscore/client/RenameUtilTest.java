@@ -205,6 +205,20 @@ class RenameUtilTest {
     verify(mockClient, never()).getGcsItemInfo(any());
   }
 
+  @ParameterizedTest(name = "[{index}]")
+  @MethodSource("emptyVerificationAttributes")
+  void moveObjectWithRetryRecovery_404AndSourceHasEmptyChecksums_rethrowsWithoutProbing(
+      VerificationAttributes emptyAttrs) throws IOException {
+    FileNotFoundException notFound = stubMoveSourceNotFound();
+    GcsItemInfo srcInfo = itemInfoWithVerificationAttributes("src.txt", 10L, emptyAttrs);
+
+    FileNotFoundException thrown =
+        assertThrows(FileNotFoundException.class, () -> moveWithRetryRecovery(srcInfo));
+
+    assertThat(thrown).isSameInstanceAs(notFound);
+    verify(mockClient, never()).getGcsItemInfo(any());
+  }
+
   @ParameterizedTest
   @MethodSource("probeFailuresWithoutInterrupt")
   void moveObjectWithRetryRecovery_404AndDestinationProbeFails_rethrowsWithProbeFailureSuppressed(
@@ -350,6 +364,32 @@ class RenameUtilTest {
     assertThat(thrown).isSameInstanceAs(preconditionFailed);
   }
 
+  @ParameterizedTest(name = "[{index}]")
+  @MethodSource("emptyVerificationAttributes")
+  void moveObjectWithRetryRecovery_412AndSourceReplacedWithEmptyChecksums_rethrows(
+      VerificationAttributes emptyAttrs) throws IOException {
+    IOException preconditionFailed = stubMovePreconditionFailed();
+    GcsItemInfo srcInfo = itemInfoWithVerificationAttributes("src.txt", 10L, emptyAttrs);
+    doReturn(itemInfoWithVerificationAttributes("dst.txt", 20L, emptyAttrs))
+        .when(mockClient)
+        .getGcsItemInfo(MOVE_DST);
+    doReturn(itemInfoWithVerificationAttributes("src.txt", 99L, emptyAttrs))
+        .when(mockClient)
+        .getGcsItemInfo(MOVE_SRC);
+
+    IOException thrown = assertThrows(IOException.class, () -> moveWithRetryRecovery(srcInfo));
+
+    assertThat(thrown).isSameInstanceAs(preconditionFailed);
+    verify(mockClient).getGcsItemInfo(MOVE_DST);
+    verify(mockClient).getGcsItemInfo(MOVE_SRC);
+  }
+
+  private static Stream<VerificationAttributes> emptyVerificationAttributes() {
+    return Stream.of(
+        VerificationAttributes.create(null, null),
+        VerificationAttributes.create(new byte[0], new byte[0]));
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
   void moveObjectWithRetryRecovery_412AndSourceUnchanged_throwsFileAlreadyExistsException(
@@ -408,6 +448,28 @@ class RenameUtilTest {
             () -> moveWithRetryRecovery(srcInfoWithoutGeneration));
 
     assertThat(thrown).isSameInstanceAs(alreadyExists);
+  }
+
+  @Test
+  void moveObjectWithRetryRecovery_412AndLiveSourceLacksPositiveGeneration_rethrows()
+      throws IOException {
+    IOException preconditionFailed = stubMovePreconditionFailed();
+    doReturn(objectInfo("dst.txt", 10L)).when(mockClient).getGcsItemInfo(MOVE_DST);
+    GcsItemInfo liveSrcWithoutGen =
+        GcsItemInfo.builder()
+            .setItemId(MOVE_SRC)
+            .setSize(16L)
+            .setItemType(GcsItemInfo.ItemType.OBJECT)
+            .setVerificationAttributes(VerificationAttributes.create(MD5_A, CRC_A))
+            .build();
+    doReturn(liveSrcWithoutGen).when(mockClient).getGcsItemInfo(MOVE_SRC);
+
+    IOException thrown =
+        assertThrows(IOException.class, () -> moveWithRetryRecovery(moveSrcInfo()));
+
+    assertThat(thrown).isSameInstanceAs(preconditionFailed);
+    verify(mockClient).getGcsItemInfo(MOVE_DST);
+    verify(mockClient).getGcsItemInfo(MOVE_SRC);
   }
 
   @Test
@@ -655,6 +717,16 @@ class RenameUtilTest {
         .isEqualTo(itemId("dst/item/"));
   }
 
+  @Test
+  void resolveChildId_rootDestination_throwsIllegalArgumentException() {
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> RenameUtil.resolveChildId(GcsItemId.ROOT, "item", itemId("src/item"), false));
+
+    assertThat(thrown).hasMessageThat().contains("Destination directory must not be root");
+  }
+
   private void stubLookupMissingByDefault() throws IOException {
     lenient()
         .doAnswer(
@@ -715,6 +787,17 @@ class RenameUtilTest {
       builder.setVerificationAttributes(VerificationAttributes.create(md5, crc));
     }
     return builder.build();
+  }
+
+  private static GcsItemInfo itemInfoWithVerificationAttributes(
+      String objectName, long gen, VerificationAttributes attrs) {
+    return GcsItemInfo.builder()
+        .setItemId(itemIdWithGen(objectName, gen))
+        .setSize(16L)
+        .setContentGeneration(gen)
+        .setItemType(GcsItemInfo.ItemType.OBJECT)
+        .setVerificationAttributes(attrs)
+        .build();
   }
 
   private static <T extends Throwable> T assertThrowsAndStaysInterrupted(
