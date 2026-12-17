@@ -307,7 +307,11 @@ public class GcsFileSystemImpl implements GcsFileSystem {
         itemId.isGcsObject() && itemId.resolvePathType() != PathType.DIRECTORY,
         "Expected GCS object to be provided. But got: %s",
         itemId);
-    return toGcsFileInfo(gcsClient.getGcsItemInfo(itemId));
+    return telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.GET_FILE_INFO_OBJECT.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.GET_FILE_INFO_OBJECT_DURATION,
+        Collections.emptyMap(),
+        recorder -> toGcsFileInfo(gcsClient.getGcsItemInfo(itemId)));
   }
 
   @Override

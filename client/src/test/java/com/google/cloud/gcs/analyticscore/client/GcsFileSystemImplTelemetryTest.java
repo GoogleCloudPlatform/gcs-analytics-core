@@ -109,6 +109,14 @@ class GcsFileSystemImplTelemetryTest {
                   fs.getFileInfo(itemId(bucket, "alpha-get.txt"));
                 }),
         Arguments.of(
+            GcsAnalyticsCoreTelemetryConstants.Operation.GET_FILE_INFO_OBJECT,
+            GcsAnalyticsCoreTelemetryConstants.Metric.GET_FILE_INFO_OBJECT_DURATION,
+            (FsOperation)
+                (fs, bucket) -> {
+                  createBlob(bucket, "alpha-get-obj.txt", "alpha-obj-data");
+                  fs.getFileInfoObject(itemId(bucket, "alpha-get-obj.txt"));
+                }),
+        Arguments.of(
             GcsAnalyticsCoreTelemetryConstants.Operation.LIST_FILE_INFO,
             GcsAnalyticsCoreTelemetryConstants.Metric.LIST_FILE_INFO_DURATION,
             (FsOperation)
@@ -160,6 +168,12 @@ class GcsFileSystemImplTelemetryTest {
             GcsAnalyticsCoreTelemetryConstants.Metric.GET_FILE_INFO_DURATION,
             FileNotFoundException.class,
             (FsOperation) (fs, bucket) -> fs.getFileInfo(itemId(bucket, "missing-get.txt"))),
+        Arguments.of(
+            GcsAnalyticsCoreTelemetryConstants.Operation.GET_FILE_INFO_OBJECT,
+            GcsAnalyticsCoreTelemetryConstants.Metric.GET_FILE_INFO_OBJECT_DURATION,
+            FileNotFoundException.class,
+            (FsOperation)
+                (fs, bucket) -> fs.getFileInfoObject(itemId(bucket, "missing-get-obj.txt"))),
         Arguments.of(
             GcsAnalyticsCoreTelemetryConstants.Operation.LIST_FILE_INFO,
             GcsAnalyticsCoreTelemetryConstants.Metric.LIST_FILE_INFO_DURATION,
@@ -213,6 +227,15 @@ class GcsFileSystemImplTelemetryTest {
                 (fs, bucket) -> {
                   createBlob(bucket, "uri-get.txt", "get-bytes");
                   fs.getFileInfo(gcsUri(bucket, "uri-get.txt"));
+                }),
+        Arguments.of(
+            "getFileInfoObject(URI)",
+            GcsAnalyticsCoreTelemetryConstants.Operation.GET_FILE_INFO_OBJECT,
+            GcsAnalyticsCoreTelemetryConstants.Metric.GET_FILE_INFO_OBJECT_DURATION,
+            (FsOperation)
+                (fs, bucket) -> {
+                  createBlob(bucket, "uri-get-obj.txt", "get-obj-bytes");
+                  fs.getFileInfoObject(gcsUri(bucket, "uri-get-obj.txt"));
                 }),
         Arguments.of(
             "listFileInfo(URI)",
@@ -290,6 +313,20 @@ class GcsFileSystemImplTelemetryTest {
             "getFileInfo(null)",
             NullPointerException.class,
             (FsOperation) (fs, bucket) -> fs.getFileInfo((GcsItemId) null)),
+        Arguments.of(
+            "getFileInfoObject(null)",
+            NullPointerException.class,
+            (FsOperation) (fs, bucket) -> fs.getFileInfoObject((GcsItemId) null)),
+        Arguments.of(
+            "getFileInfoObject(directory)",
+            IllegalArgumentException.class,
+            (FsOperation) (fs, bucket) -> fs.getFileInfoObject(itemId(bucket, "dir-invalid/"))),
+        Arguments.of(
+            "getFileInfoObject(bucket)",
+            IllegalArgumentException.class,
+            (FsOperation)
+                (fs, bucket) ->
+                    fs.getFileInfoObject(GcsItemId.builder().setBucketName(bucket).build())),
         Arguments.of(
             "listFileInfo(null)",
             NullPointerException.class,

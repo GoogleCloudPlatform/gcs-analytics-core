@@ -45,6 +45,8 @@ public class GcsAnalyticsCoreTelemetryConstants {
     WRITE_CLOSE_DURATION("gcs.analytics-core.client.write.close.duration", MetricType.DURATION),
     GCS_CLIENT_CREATE_DURATION("gcs.analytics-core.client.create.duration", MetricType.DURATION),
     GET_FILE_INFO_DURATION("gcs.analytics-core.client.get.file.info.duration", MetricType.DURATION),
+    GET_FILE_INFO_OBJECT_DURATION(
+        "gcs.analytics-core.client.get.file.info.object.duration", MetricType.DURATION),
     LIST_FILE_INFO_DURATION(
         "gcs.analytics-core.client.list.file.info.duration", MetricType.DURATION),
     MKDIRS_DURATION("gcs.analytics-core.client.mkdirs.duration", MetricType.DURATION),
@@ -87,6 +89,7 @@ public class GcsAnalyticsCoreTelemetryConstants {
     WRITE_CLOSE,
     GCS_CLIENT_CREATE,
     GET_FILE_INFO,
+    GET_FILE_INFO_OBJECT,
     LIST_FILE_INFO,
     MKDIRS,
     DELETE,

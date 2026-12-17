@@ -48,6 +48,9 @@ class GcsAnalyticsCoreTelemetryConstantsTest {
             GcsAnalyticsCoreTelemetryConstants.Metric.GET_FILE_INFO_DURATION,
             "gcs.analytics-core.client.get.file.info.duration"),
         Arguments.of(
+            GcsAnalyticsCoreTelemetryConstants.Metric.GET_FILE_INFO_OBJECT_DURATION,
+            "gcs.analytics-core.client.get.file.info.object.duration"),
+        Arguments.of(
             GcsAnalyticsCoreTelemetryConstants.Metric.LIST_FILE_INFO_DURATION,
             "gcs.analytics-core.client.list.file.info.duration"),
         Arguments.of(
@@ -81,6 +84,7 @@ class GcsAnalyticsCoreTelemetryConstantsTest {
         .asList()
         .containsAtLeast(
             GcsAnalyticsCoreTelemetryConstants.Operation.GET_FILE_INFO,
+            GcsAnalyticsCoreTelemetryConstants.Operation.GET_FILE_INFO_OBJECT,
             GcsAnalyticsCoreTelemetryConstants.Operation.LIST_FILE_INFO,
             GcsAnalyticsCoreTelemetryConstants.Operation.MKDIRS,
             GcsAnalyticsCoreTelemetryConstants.Operation.DELETE,
