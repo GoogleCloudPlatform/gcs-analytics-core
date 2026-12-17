@@ -152,7 +152,7 @@ public abstract class GcsRetryOptions {
     }
   }
 
-  private static Duration parseMillis(String key, String value) {
+  static Duration parseMillis(String key, String value) {
     try {
       return Duration.ofMillis(Long.parseLong(value));
     } catch (NumberFormatException e) {
@@ -161,7 +161,7 @@ public abstract class GcsRetryOptions {
     }
   }
 
-  private static double parseDouble(String key, String value) {
+  static double parseDouble(String key, String value) {
     try {
       return Double.parseDouble(value);
     } catch (NumberFormatException e) {
