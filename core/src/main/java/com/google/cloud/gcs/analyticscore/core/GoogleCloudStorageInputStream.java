@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.IntFunction;
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 
 /** This is a seekable input stream for GCS objects. It is backed by a GcsFileSystem instance. */
 public class GoogleCloudStorageInputStream extends SeekableInputStream {
@@ -316,13 +317,10 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
   }
 
   private static VectoredSeekableByteChannel openStreamChannel(
-      GcsFileSystem gcsFileSystem, GcsItemId gcsItemId, GcsFileInfo gcsFileInfo)
+      GcsFileSystem gcsFileSystem, GcsItemId gcsItemId, @Nullable GcsFileInfo gcsFileInfo)
       throws IOException {
-    GcsReadOptions readOptions =
-        gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions();
-    Optional<PredictivePrefetchOptimizer> prefetchOptimizer =
-        createPrefetchOptimizer(gcsFileSystem.getCacheManager(), readOptions);
-    return openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, prefetchOptimizer);
+    return openReadChannel(
+        gcsFileSystem, gcsItemId, gcsFileInfo, /* enablePredictivePrefetch= */ true);
   }
 
   /**
@@ -331,47 +329,72 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
    * single dictionary-page read as a dictionary filter in schema history.
    */
   private static VectoredSeekableByteChannel openPositionalChannel(
-      GcsFileSystem gcsFileSystem, GcsItemId gcsItemId, GcsFileInfo gcsFileInfo)
+      GcsFileSystem gcsFileSystem, GcsItemId gcsItemId, @Nullable GcsFileInfo gcsFileInfo)
       throws IOException {
-    GcsReadOptions readOptions =
-        gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions();
-    return openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, Optional.empty());
+    return openReadChannel(
+        gcsFileSystem, gcsItemId, gcsFileInfo, /* enablePredictivePrefetch= */ false);
   }
 
   private static VectoredSeekableByteChannel openReadChannel(
       GcsFileSystem gcsFileSystem,
       GcsItemId gcsItemId,
-      GcsFileInfo gcsFileInfo,
-      GcsReadOptions readOptions,
-      Optional<PredictivePrefetchOptimizer> prefetchOptimizer)
+      @Nullable GcsFileInfo gcsFileInfo,
+      boolean enablePredictivePrefetch)
       throws IOException {
+    GcsReadOptions readOptions =
+        gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions();
     return gcsFileSystem
         .getTelemetry()
         .measure(
             Operation.OPEN.name(),
             Metric.OPEN_DURATION,
             COMMON_ATTRIBUTES,
-            recorder -> {
-              SmartReadChannel.Builder channelBuilder =
-                  SmartReadChannel.builder()
-                      .setItemId(gcsItemId)
-                      .setFileInfo(gcsFileInfo)
-                      .setCacheManager(gcsFileSystem.getCacheManager())
-                      .addOptimizer(
-                          new SmallObjectOptimizer(
-                              gcsFileSystem.getFileSystemOptions().getGcsCacheOptions(),
-                              readOptions,
-                              gcsFileSystem.getTelemetry()))
-                      .addOptimizer(
-                          new GcsFooterOptimizer(readOptions, gcsFileSystem.getTelemetry()));
-              // Runs after the footer optimizer, so footer reads it serves are not prefetch misses.
-              prefetchOptimizer.ifPresent(channelBuilder::addOptimizer);
-              VectoredSeekableByteChannel rawChannel =
-                  gcsFileInfo != null
-                      ? gcsFileSystem.open(gcsFileInfo, readOptions)
-                      : gcsFileSystem.open(gcsItemId, readOptions);
-              return channelBuilder.setDelegate(rawChannel).build();
-            });
+            recorder ->
+                openChannel(
+                    gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, enablePredictivePrefetch));
+  }
+
+  private static VectoredSeekableByteChannel openChannel(
+      GcsFileSystem gcsFileSystem,
+      GcsItemId gcsItemId,
+      @Nullable GcsFileInfo gcsFileInfo,
+      GcsReadOptions readOptions,
+      boolean enablePredictivePrefetch)
+      throws IOException {
+    VectoredSeekableByteChannel rawChannel =
+        gcsFileInfo != null
+            ? gcsFileSystem.open(gcsFileInfo, readOptions)
+            : gcsFileSystem.open(gcsItemId, readOptions);
+    checkNotNull(rawChannel, "rawChannel cannot be null");
+    GcsCacheOptions cacheOptions = gcsFileSystem.getFileSystemOptions().getGcsCacheOptions();
+    // SmallObjectOptimizer caches and serves the entire object, making GcsFooterOptimizer and
+    // PredictivePrefetchOptimizer redundant.
+    if (SmallObjectOptimizer.isApplicable(gcsFileInfo, cacheOptions, readOptions)) {
+      return SmartReadChannel.builder()
+          .setDelegate(rawChannel)
+          .setItemId(gcsItemId)
+          .setFileInfo(gcsFileInfo)
+          .setCacheManager(gcsFileSystem.getCacheManager())
+          .addOptimizer(
+              new SmallObjectOptimizer(cacheOptions, readOptions, gcsFileSystem.getTelemetry()))
+          .build();
+    }
+    if (GcsFooterOptimizer.isApplicable(gcsItemId, readOptions)) {
+      AnalyticsCacheManager cacheManager = gcsFileSystem.getCacheManager();
+      SmartReadChannel.Builder channelBuilder =
+          SmartReadChannel.builder()
+              .setDelegate(rawChannel)
+              .setItemId(gcsItemId)
+              .setFileInfo(gcsFileInfo)
+              .setCacheManager(cacheManager)
+              .addOptimizer(new GcsFooterOptimizer(readOptions, gcsFileSystem.getTelemetry()));
+      if (enablePredictivePrefetch) {
+        // Runs after the footer optimizer, so footer reads it serves are not prefetch misses.
+        createPrefetchOptimizer(cacheManager, readOptions).ifPresent(channelBuilder::addOptimizer);
+      }
+      return channelBuilder.build();
+    }
+    return rawChannel;
   }
 
   private static Optional<PredictivePrefetchOptimizer> createPrefetchOptimizer(
