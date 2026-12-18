@@ -217,6 +217,7 @@ final class GcsReadChannelMetadataExtractor {
           ? ((Method) accessor).invoke(target)
           : ((Field) accessor).get(target);
     } catch (ReflectiveOperationException | RuntimeException e) {
+      throwIfError(e.getCause());
       LOG.debug(
           "Failed reading metadata accessor {} on {}", accessor, target.getClass().getName(), e);
       return null;
@@ -238,6 +239,7 @@ final class GcsReadChannelMetadataExtractor {
     try {
       return future.get();
     } catch (CancellationException | ExecutionException e) {
+      throwIfError(e.getCause());
       LOG.debug("Future execution failed or was cancelled", e);
       return null;
     } catch (InterruptedException e) {
@@ -263,11 +265,18 @@ final class GcsReadChannelMetadataExtractor {
         return ((Number) value).longValue();
       }
     } catch (ReflectiveOperationException | RuntimeException e) {
+      throwIfError(e.getCause());
       LOG.debug(
           "Getter invocation failed or inaccessible for method {} on target {}",
           method.getName(),
           target);
     }
     return -1L;
+  }
+
+  private static void throwIfError(@Nullable Throwable cause) {
+    if (cause instanceof Error) {
+      throw (Error) cause;
+    }
   }
 }
