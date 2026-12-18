@@ -34,6 +34,7 @@ import com.google.cloud.gcs.analyticscore.client.GcsClientOptions.Protocol;
 import com.google.cloud.gcs.analyticscore.client.GcsReadChannel.ItemInfoProvider;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsAuthOptions;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsTransportOptionsFactory;
+import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants;
 import com.google.cloud.gcs.analyticscore.common.cache.AnalyticsCache;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.cloud.storage.Blob;
@@ -89,6 +90,7 @@ import java.nio.channels.WritableByteChannel;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -841,6 +843,23 @@ class GcsClientImpl implements GcsClient {
         !UriUtil.toDirectoryPath(srcObjectName).equals(dstFolder),
         "Source and destination folders must differ: %s",
         srcFolderId);
+    telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.RENAME_FOLDER.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.RENAME_FOLDER_DURATION,
+        Collections.emptyMap(),
+        recorder -> {
+          renameFolderInternal(srcFolderId, dstFolderId, bucketName, srcObjectName, dstFolder);
+          return null;
+        });
+  }
+
+  private void renameFolderInternal(
+      GcsItemId srcFolderId,
+      GcsItemId dstFolderId,
+      String bucketName,
+      String srcObjectName,
+      String dstFolder)
+      throws IOException {
     if (Thread.currentThread().isInterrupted()) {
       throw new InterruptedIOException(
           String.format(
@@ -1186,6 +1205,18 @@ class GcsClientImpl implements GcsClient {
     String objectName = folderId.getObjectName().orElse("");
     checkArgument(
         !UriUtil.removeTrailingSlash(objectName).isEmpty(), "Folder name cannot be empty");
+    telemetry.measure(
+        GcsAnalyticsCoreTelemetryConstants.Operation.DELETE_FOLDER_RECURSIVE.name(),
+        GcsAnalyticsCoreTelemetryConstants.Metric.DELETE_FOLDER_RECURSIVE_DURATION,
+        Collections.emptyMap(),
+        recorder -> {
+          deleteFolderRecursiveInternal(folderId, objectName);
+          return null;
+        });
+  }
+
+  private void deleteFolderRecursiveInternal(GcsItemId folderId, String objectName)
+      throws IOException {
     if (Thread.currentThread().isInterrupted()) {
       throw new InterruptedIOException(
           "Interrupted before deleting folder recursively: " + UriUtil.getStringPath(folderId));
