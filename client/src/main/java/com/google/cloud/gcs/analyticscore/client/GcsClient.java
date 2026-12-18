@@ -260,12 +260,11 @@ public interface GcsClient {
    * {@code srcFolderId} or {@code dstFolderId} is ignored, as GCS folders do not support content
    * generations.
    *
-   * <p>This method blocks until the long-running rename operation finishes, polling with the client
-   * library's default settings (currently the first poll within 5 seconds and up to 45 seconds
-   * between polls, targeting up to 5 minutes in total; transient {@code GetOperation} retries can
-   * extend waiting, and defaults may change across client library versions). If waiting stops early
-   * (an interrupt, a timeout or a failed poll), the rename may still complete on the server; the
-   * exception message then names the long-running operation, if the server had accepted it.
+   * <p>This method waits for the rename using {@link
+   * GcsClientOptions#getGcsFolderPollingOptions()}. The default polling budget is one hour. Retries
+   * of individual {@code GetOperation} calls can extend the wait. If a timeout, interruption or
+   * failed poll stops the wait, the rename may still complete on the server. The exception names
+   * the operation if the server accepted it.
    *
    * @param srcFolderId the folder to rename
    * @param dstFolderId the new name of the folder
@@ -329,14 +328,12 @@ public interface GcsClient {
    * Deletes a folder and every object and subfolder under it on the server, using the Storage
    * Control {@code DeleteFolderRecursive} long-running operation.
    *
-   * <p>This operation only applies to buckets with Hierarchical Namespace (HNS) enabled. It blocks
-   * until the operation finishes, polling with the client library's default settings (currently the
-   * first poll within 5 seconds and up to 45 seconds between polls, targeting up to 5 minutes in
-   * total; transient {@code GetOperation} retries can extend waiting, and defaults may change
-   * across client library versions). If waiting stops early (an interrupt, a timeout or a failed
-   * poll), the delete may still complete on the server; the exception message then names the
-   * long-running operation, if the server had accepted it. The delete is not atomic: if it fails,
-   * part of the folder may already be deleted.
+   * <p>This operation only applies to buckets with hierarchical namespace (HNS) enabled. It waits
+   * for the delete using {@link GcsClientOptions#getGcsFolderPollingOptions()}. The default polling
+   * budget is one hour. Retries of individual {@code GetOperation} calls can extend the wait. If a
+   * timeout, interruption or failed poll stops the wait, the delete may still complete on the
+   * server. The exception names the operation if the server accepted it. The delete is not atomic.
+   * If it fails, part of the folder may already be deleted.
    *
    * <p>Any {@link GcsItemId#getContentGeneration()} on {@code folderId} is ignored, as GCS folders
    * do not support content generations.

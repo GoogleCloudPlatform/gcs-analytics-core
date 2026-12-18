@@ -43,6 +43,7 @@ import com.google.api.gax.longrunning.OperationFuture;
 import com.google.api.gax.longrunning.OperationFutureImpl;
 import com.google.api.gax.longrunning.OperationSnapshot;
 import com.google.api.gax.paging.Page;
+import com.google.api.gax.retrying.RetrySettings;
 import com.google.api.gax.retrying.RetryingFuture;
 import com.google.api.gax.retrying.TimedAttemptSettings;
 import com.google.api.gax.rpc.AlreadyExistsException;
@@ -2284,6 +2285,70 @@ class GcsClientImplTest {
       assertThat(controlClient).isNotNull();
       assertThat(controlClient.getSettings().getHeaderProvider().getHeaders())
           .containsEntry("User-Agent", localClient.getUserAgent());
+    }
+  }
+
+  @Test
+  void createStorageControlClient_usesFolderPollingDefaultsForRenameAndRecursiveDelete()
+      throws Exception {
+    assertFolderPollingSettings(
+        TEST_GCS_CLIENT_OPTIONS,
+        Duration.ofMillis(100),
+        1.5,
+        Duration.ofSeconds(5),
+        Duration.ofHours(1));
+  }
+
+  @Test
+  void createStorageControlClient_appliesFolderPollingOverridesIndependentlyOfRequestRetries()
+      throws Exception {
+    GcsClientOptions options =
+        GcsClientOptions.createFromOptions(
+            ImmutableMap.of(
+                "fs.gs.analytics-core.folder-polling.initial-delay-ms", " 250 ",
+                "fs.gs.analytics-core.folder-polling.delay-multiplier", "2.0",
+                "fs.gs.analytics-core.folder-polling.max-delay-ms", "15000",
+                "fs.gs.analytics-core.folder-polling.total-timeout-ms", "600000",
+                "fs.gs.analytics-core.retry.total-timeout-ms", "30000"),
+            "fs.gs.");
+
+    assertFolderPollingSettings(
+        options, Duration.ofMillis(250), 2.0, Duration.ofSeconds(15), Duration.ofMinutes(10));
+    assertThat(options.getGcsRetryOptions().getTotalTimeout()).hasValue(Duration.ofSeconds(30));
+  }
+
+  private void assertFolderPollingSettings(
+      GcsClientOptions options,
+      Duration initialDelay,
+      double multiplier,
+      Duration maxDelay,
+      Duration totalTimeout)
+      throws IOException {
+    GcsClientImpl localClient = createClientWithMockStorage(mock(Storage.class), options);
+    try (StorageControlClient controlClient =
+        localClient.createStorageControlClient(Optional.of(NoCredentials.getInstance()))) {
+      StorageControlSettings settings = controlClient.getSettings();
+      RetrySettings expected =
+          RetrySettings.newBuilder()
+              .setInitialRetryDelayDuration(initialDelay)
+              .setRetryDelayMultiplier(multiplier)
+              .setMaxRetryDelayDuration(maxDelay)
+              .setTotalTimeoutDuration(totalTimeout)
+              .build();
+      assertThat(
+              settings
+                  .renameFolderOperationSettings()
+                  .getPollingAlgorithm()
+                  .createFirstAttempt()
+                  .getGlobalSettings())
+          .isEqualTo(expected);
+      assertThat(
+              settings
+                  .deleteFolderRecursiveOperationSettings()
+                  .getPollingAlgorithm()
+                  .createFirstAttempt()
+                  .getGlobalSettings())
+          .isEqualTo(expected);
     }
   }
 
