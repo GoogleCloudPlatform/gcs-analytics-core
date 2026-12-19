@@ -142,7 +142,7 @@ final class PrefetchScheduler implements AutoCloseable {
 
   @Nullable
   private List<GcsObjectRange> submitFetches(
-      VectoredSeekableByteChannel source, ImmutableList<GcsObjectRange> fetches) {
+      VectoredSeekableByteChannel source, List<GcsObjectRange> fetches) {
     AtomicBoolean submitted = new AtomicBoolean();
     List<GcsObjectRange> registeredFetches = new ArrayList<>(fetches.size());
     List<AtomicBoolean> promotionFlags = new ArrayList<>(fetches.size());

@@ -20,6 +20,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Throwables;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -192,7 +193,7 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
     lock.lock();
     try {
       AbortableTask task = lowPriorityQueue.remove(rangeFuture);
-      if (task == null) {
+      if (task == null || rangeFuture.isDone()) {
         return;
       }
       highPriorityQueue.addLast(task);
@@ -503,17 +504,35 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
       return;
     }
     IOException cause = new IOException("Prefetch cancelled because read executor is shut down");
+    Throwable primary = null;
     for (AbortableTask task : tasks) {
-      task.abort(cause);
+      try {
+        task.abort(cause);
+      } catch (RuntimeException | Error failure) {
+        if (primary == null) {
+          primary = failure;
+        } else if (failure != primary) {
+          primary.addSuppressed(failure);
+        }
+      }
+    }
+    if (primary != null) {
+      Throwables.throwIfUnchecked(primary);
     }
   }
 
   private static void abortTasks(List<Runnable> tasks, Throwable cause) {
     for (Runnable task : tasks) {
-      if (task instanceof AbortableTask) {
-        ((AbortableTask) task).abort(cause);
-      } else if (task instanceof Future<?>) {
-        ((Future<?>) task).cancel(/* mayInterruptIfRunning= */ false);
+      try {
+        if (task instanceof AbortableTask) {
+          ((AbortableTask) task).abort(cause);
+        } else if (task instanceof Future<?>) {
+          ((Future<?>) task).cancel(/* mayInterruptIfRunning= */ false);
+        }
+      } catch (RuntimeException | Error failure) {
+        if (failure != cause) {
+          cause.addSuppressed(failure);
+        }
       }
     }
   }

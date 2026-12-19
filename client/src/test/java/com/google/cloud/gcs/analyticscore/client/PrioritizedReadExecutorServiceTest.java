@@ -19,6 +19,7 @@ package com.google.cloud.gcs.analyticscore.client;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.google.common.base.Throwables;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -33,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import org.junit.jupiter.api.Test;
 
 class PrioritizedReadExecutorServiceTest {
@@ -728,6 +730,102 @@ class PrioritizedReadExecutorServiceTest {
   }
 
   @Test
+  void shutdown_abortThrows_abortsRemainingPrefetchesAndRethrowsFirst() throws Exception {
+    PrioritizedReadExecutorService executor = new PrioritizedReadExecutorService(2, 1);
+    RuntimeException firstFailure = new RuntimeException("first abort failure");
+    Error secondFailure = new OutOfMemoryError("second abort failure");
+    CompletableFuture<Void> remainingFuture = new CompletableFuture<>();
+
+    try (BlockingLowPriorityTask running = startBlockingLowPriorityTask(executor)) {
+      executor.submitLowPriority(throwingOnAbort(firstFailure), new CompletableFuture<>());
+      executor.submitLowPriority(throwingOnAbort(firstFailure), new CompletableFuture<>());
+      executor.submitLowPriority(throwingOnAbort(secondFailure), new CompletableFuture<>());
+      executor.submitLowPriority(abortable(() -> {}, remainingFuture), remainingFuture);
+
+      RuntimeException thrown = assertThrows(RuntimeException.class, executor::shutdown);
+
+      assertThat(thrown).isSameInstanceAs(firstFailure);
+      assertThat(thrown.getSuppressed()).asList().containsExactly(secondFailure);
+      assertThat(remainingFuture.isCompletedExceptionally()).isTrue();
+      running.release();
+      assertThat(executor.awaitTermination(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void dispatchFailure_abortThrowsWithNoActiveWorkers_abortsRemainingTasksAndPreservesCause() {
+    AtomicReference<PrioritizedReadExecutorService> executorRef = new AtomicReference<>();
+    OutOfMemoryError dispatchFailure = new OutOfMemoryError("cannot create thread");
+    RuntimeException abortFailure = new RuntimeException("abort failed");
+    CompletableFuture<Void> remainingFuture = new CompletableFuture<>();
+    ThreadPoolExecutor failingDelegate =
+        new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
+          @Override
+          public void execute(Runnable command) {
+            executorRef.get().execute(throwingOnAbort(dispatchFailure));
+            executorRef.get().execute(abortable(() -> {}, remainingFuture));
+            throw dispatchFailure;
+          }
+        };
+    PrioritizedReadExecutorService executor =
+        new PrioritizedReadExecutorService(failingDelegate, 1);
+    executorRef.set(executor);
+
+    try {
+      OutOfMemoryError thrown =
+          assertThrows(
+              OutOfMemoryError.class, () -> executor.execute(throwingOnAbort(abortFailure)));
+
+      assertThat(thrown).isSameInstanceAs(dispatchFailure);
+      assertThat(thrown.getSuppressed()).asList().containsExactly(abortFailure);
+      assertThat(remainingFuture.isCompletedExceptionally()).isTrue();
+    } finally {
+      failingDelegate.shutdownNow();
+    }
+  }
+
+  @Test
+  void submitLowPriority_whenCompleteThrows_doesNotQueueOrLeakWorker() throws Exception {
+    AtomicInteger dispatchCalls = new AtomicInteger();
+    ThreadPoolExecutor countingDelegate =
+        new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
+          @Override
+          public void execute(Runnable command) {
+            dispatchCalls.incrementAndGet();
+            super.execute(command);
+          }
+        };
+    PrioritizedReadExecutorService executor =
+        new PrioritizedReadExecutorService(countingDelegate, 1);
+    OutOfMemoryError callbackFailure = new OutOfMemoryError("cannot attach callback");
+    CompletableFuture<Void> failingFuture =
+        new CompletableFuture<>() {
+          @Override
+          public CompletableFuture<Void> whenComplete(
+              BiConsumer<? super Void, ? super Throwable> action) {
+            throw callbackFailure;
+          }
+        };
+
+    try {
+      OutOfMemoryError thrown =
+          assertThrows(
+              OutOfMemoryError.class,
+              () -> executor.submitLowPriority(abortable(() -> {}, failingFuture), failingFuture));
+
+      assertThat(thrown).isSameInstanceAs(callbackFailure);
+      assertThat(dispatchCalls.get()).isEqualTo(0);
+      assertThat(executor.shutdownNow()).isEmpty();
+      assertThat(executor.awaitTermination(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      executor.shutdownNow();
+      countingDelegate.shutdownNow();
+    }
+  }
+
+  @Test
   void submitLowPriority_afterShutdownWithCompletedFuture_throwsRejectedExecutionException() {
     PrioritizedReadExecutorService executor = new PrioritizedReadExecutorService(1, 1);
     executor.shutdown();
@@ -940,6 +1038,18 @@ class PrioritizedReadExecutorServiceTest {
       @Override
       public void abort(Throwable cause) {
         done.countDown();
+      }
+    };
+  }
+
+  private static AbortableTask throwingOnAbort(Throwable failure) {
+    return new AbortableTask() {
+      @Override
+      public void run() {}
+
+      @Override
+      public void abort(Throwable cause) {
+        Throwables.throwIfUnchecked(failure);
       }
     };
   }
