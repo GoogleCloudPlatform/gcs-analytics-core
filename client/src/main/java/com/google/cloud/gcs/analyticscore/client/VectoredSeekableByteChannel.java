@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.IntFunction;
 import javax.annotation.Nullable;
 
@@ -55,6 +56,26 @@ public interface VectoredSeekableByteChannel extends SeekableByteChannel {
   default void prefetchVectored(List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate)
       throws IOException {
     throw new UnsupportedOperationException("This channel does not support prefetching");
+  }
+
+  /**
+   * Requests foreground priority for a range previously submitted to {@link #prefetchVectored}.
+   *
+   * <p>Callers must pass the same {@link GcsObjectRange} instance, or a range carrying the same
+   * {@link GcsObjectRange#getByteBufferFuture()}, that was submitted to {@link #prefetchVectored};
+   * newly built ranges with matching offsets and lengths but different futures are ignored.
+   *
+   * <p>Promotion is a best-effort hint; implementations should not throw runtime exceptions for
+   * valid ranges. Implementations must be idempotent, thread-safe, and cheap when called
+   * repeatedly, and must do nothing for unknown, completed, or already-running ranges. Wrapper
+   * channels that delegate {@link #prefetchVectored} should forward this method as well. The
+   * default implementation validates that {@code range} is non-null and does nothing else.
+   *
+   * @param range a range previously submitted to {@link #prefetchVectored}
+   * @throws NullPointerException if {@code range} is null
+   */
+  default void promotePrefetch(GcsObjectRange range) {
+    Objects.requireNonNull(range, "range cannot be null");
   }
 
   /** Returns the item metadata info if available, or null. */

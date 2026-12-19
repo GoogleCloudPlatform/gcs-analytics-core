@@ -31,11 +31,14 @@ import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Range;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.function.IntFunction;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -456,6 +459,138 @@ class PrefetchSchedulerTest {
         .containsExactly(Range.closedOpen(RANGE_OFFSET, RANGE_OFFSET + RANGE_LENGTH));
   }
 
+  @Test
+  void schedule_readerWaitsOnInFlightRange_promotesPrefetchOnce() {
+    channel.deferCompletion();
+    schedule(RANGE_OFFSET);
+    GcsObjectRange submitted = channel.submittedRanges().get(0);
+
+    startWaitingOn(RANGE_OFFSET);
+    startWaitingOn(RANGE_OFFSET);
+
+    assertThat(channel.promotedRanges()).containsExactly(submitted);
+  }
+
+  @Test
+  void schedule_readerWaitsDuringPrefetchVectoredSubmission_promotesAfterSubmission() {
+    channel.deferCompletion();
+    channel.onPrefetchVectored(requested -> startWaitingOn(RANGE_OFFSET));
+
+    schedule(RANGE_OFFSET);
+
+    assertThat(channel.promotedRanges()).containsExactlyElementsIn(channel.submittedRanges());
+  }
+
+  @Test
+  void schedule_prefetchVectoredThrowsAfterEarlyWait_doesNotPromote() {
+    channel.failWith(new IOException("network error"));
+    channel.onPrefetchVectored(requested -> startWaitingOn(RANGE_OFFSET));
+
+    schedule(RANGE_OFFSET);
+
+    assertThat(channel.promotedRanges()).isEmpty();
+  }
+
+  @Test
+  void schedule_promotePrefetchThrowsAfterEarlyWait_returnsScheduledRangesAndPromotesRemaining() {
+    long secondOffset = RANGE_OFFSET + 2 * RANGE_LENGTH;
+    channel.deferCompletion();
+    channel.failPromoteWith(new IllegalStateException("promote failed"));
+    channel.onPrefetchVectored(
+        requested -> {
+          startWaitingOn(RANGE_OFFSET);
+          startWaitingOn(secondOffset);
+        });
+
+    ImmutableList<Range<Long>> scheduled = schedule(RANGE_OFFSET, secondOffset);
+
+    assertThat(scheduled)
+        .containsExactly(
+            Range.closedOpen(RANGE_OFFSET, RANGE_OFFSET + RANGE_LENGTH),
+            Range.closedOpen(secondOffset, secondOffset + RANGE_LENGTH));
+    assertThat(channel.promotedRanges()).containsExactlyElementsIn(channel.submittedRanges());
+    assertThat(channel.submittedRanges().get(0).getByteBufferFuture().isDone()).isFalse();
+    assertThat(channel.submittedRanges().get(1).getByteBufferFuture().isDone()).isFalse();
+  }
+
+  @Test
+  void schedule_promotePrefetchThrowsOnReaderWait_keepsReaderWaitingOnInFlightRange() {
+    channel.deferCompletion();
+    channel.failPromoteWith(new IllegalStateException("promote failed"));
+    schedule(RANGE_OFFSET);
+    GcsObjectRange readerRange =
+        GcsObjectRange.builder()
+            .setOffset(RANGE_OFFSET)
+            .setLength(RANGE_LENGTH)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+
+    List<GcsObjectRange> unserved =
+        bufferCache.serveVectoredFromCache(
+            ITEM_ID, ImmutableList.of(readerRange), ByteBuffer::allocate, failed -> {});
+
+    assertThat(unserved).isEmpty();
+    assertThat(channel.promotedRanges()).containsExactlyElementsIn(channel.submittedRanges());
+    assertThat(readerRange.getByteBufferFuture().isDone()).isFalse();
+  }
+
+  @Test
+  void schedule_afterFetchCompletesWithOtherStreamOpen_doesNotRetainClosedChannel() {
+    try (PrefetchBufferCache.RegisteredStream otherStream = bufferCache.registerStream(ITEM_ID)) {
+      WeakReference<FakePrefetchChannel> channelRef =
+          scheduleAndCloseTransientScheduler(
+              /* deferCompletion= */ false, /* waitBeforeClose= */ false);
+
+      assertThat(bufferCache.isCovered(ITEM_ID, RANGE_OFFSET, RANGE_LENGTH)).isTrue();
+      assertThat(awaitCleared(channelRef)).isTrue();
+    }
+  }
+
+  @Test
+  void schedule_afterPromotionWithOtherStreamOpen_doesNotRetainClosedChannel() {
+    try (PrefetchBufferCache.RegisteredStream otherStream = bufferCache.registerStream(ITEM_ID)) {
+      WeakReference<FakePrefetchChannel> channelRef =
+          scheduleAndCloseTransientScheduler(
+              /* deferCompletion= */ true, /* waitBeforeClose= */ true);
+
+      assertThat(bufferCache.isCovered(ITEM_ID, RANGE_OFFSET, RANGE_LENGTH)).isTrue();
+      assertThat(awaitCleared(channelRef)).isTrue();
+    }
+  }
+
+  private WeakReference<FakePrefetchChannel> scheduleAndCloseTransientScheduler(
+      boolean deferCompletion, boolean waitBeforeClose) {
+    FakePrefetchChannel transientChannel = new FakePrefetchChannel(content);
+    if (deferCompletion) {
+      transientChannel.deferCompletion();
+    }
+    try (PrefetchScheduler transientScheduler =
+        new PrefetchScheduler(
+            bufferCache.registerStream(ITEM_ID), bufferCache.getMaxSizeBytes(), MAX_MERGE_BYTES)) {
+      transientScheduler.schedule(transientChannel, rangesAt(RANGE_OFFSET), CONTENT_LENGTH);
+      if (waitBeforeClose) {
+        startWaitingOn(RANGE_OFFSET);
+      }
+    }
+    return new WeakReference<>(transientChannel);
+  }
+
+  private static boolean awaitCleared(WeakReference<?> reference) {
+    for (int attempt = 0; attempt < 50; attempt++) {
+      if (reference.get() == null) {
+        return true;
+      }
+      System.gc();
+      try {
+        Thread.sleep(10);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        break;
+      }
+    }
+    return reference.get() == null;
+  }
+
   private ImmutableList<Range<Long>> schedule(long... rangeOffsets) {
     return scheduler.schedule(channel, rangesAt(rangeOffsets), CONTENT_LENGTH);
   }
@@ -525,8 +660,11 @@ class PrefetchSchedulerTest {
   private static final class FakePrefetchChannel implements VectoredSeekableByteChannel {
     private final byte[] content;
     private final List<GcsObjectRange> ranges = new ArrayList<>();
+    private final List<GcsObjectRange> promoted = Collections.synchronizedList(new ArrayList<>());
+    private Consumer<List<GcsObjectRange>> prefetchHook;
     private boolean deferCompletion;
     private Throwable failure;
+    private RuntimeException promoteFailure;
 
     private FakePrefetchChannel(byte[] content) {
       this.content = content;
@@ -540,8 +678,24 @@ class PrefetchSchedulerTest {
       this.failure = failure;
     }
 
+    void failPromoteWith(RuntimeException promoteFailure) {
+      this.promoteFailure = promoteFailure;
+    }
+
+    void onPrefetchVectored(Consumer<List<GcsObjectRange>> hook) {
+      this.prefetchHook = hook;
+    }
+
     void record(List<GcsObjectRange> requested) {
       ranges.addAll(requested);
+    }
+
+    List<GcsObjectRange> submittedRanges() {
+      return ranges;
+    }
+
+    List<GcsObjectRange> promotedRanges() {
+      return promoted;
     }
 
     ImmutableList<Range<Long>> fetchedRanges() {
@@ -551,9 +705,20 @@ class PrefetchSchedulerTest {
     }
 
     @Override
+    public void promotePrefetch(GcsObjectRange range) {
+      promoted.add(range);
+      if (promoteFailure != null) {
+        throw promoteFailure;
+      }
+    }
+
+    @Override
     public void prefetchVectored(List<GcsObjectRange> requested, IntFunction<ByteBuffer> allocate)
         throws IOException {
       ranges.addAll(requested);
+      if (prefetchHook != null) {
+        prefetchHook.accept(requested);
+      }
       if (failure instanceof IOException) {
         throw (IOException) failure;
       }

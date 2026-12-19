@@ -168,6 +168,12 @@ public class SmartReadChannel implements VectoredSeekableByteChannel {
     delegate.prefetchVectored(ranges, allocate);
   }
 
+  /** Forwards prefetch promotion straight to the delegate. */
+  @Override
+  public void promotePrefetch(GcsObjectRange range) {
+    delegate.promotePrefetch(range);
+  }
+
   @Override
   public int write(ByteBuffer src) throws IOException {
     return delegate.write(src);
