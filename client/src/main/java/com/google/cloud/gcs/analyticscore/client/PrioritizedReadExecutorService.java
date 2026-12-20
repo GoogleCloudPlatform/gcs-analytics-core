@@ -216,7 +216,7 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
       shutdown = true;
       droppedPrefetches = new ArrayList<>(lowPriorityQueue.values());
       lowPriorityQueue.clear();
-      maybeShutdownDelegateLocked();
+      finishShutdownIfIdleLocked();
     } finally {
       lock.unlock();
     }
@@ -233,9 +233,7 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
       remainingTasks = drainAllQueuesLocked();
       List<Runnable> droppedWorkers = delegate.shutdownNow();
       dispatchedWorkers -= droppedWorkers.size();
-      if (dispatchedWorkers == 0) {
-        terminationReady.signalAll();
-      }
+      finishShutdownIfIdleLocked();
     } finally {
       lock.unlock();
     }
@@ -244,12 +242,7 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
 
   @Override
   public boolean isShutdown() {
-    lock.lock();
-    try {
-      return shutdown;
-    } finally {
-      lock.unlock();
-    }
+    return shutdown;
   }
 
   @Override
@@ -313,7 +306,8 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
       try {
         delegate.execute(this::runWorkerLoop);
       } catch (RuntimeException | Error failure) {
-        if (!handleWorkerDispatchFailure(count - i, failure)) {
+        boolean suppressed = handleWorkerDispatchFailure(count - i, failure);
+        if (!suppressed) {
           throw failure;
         }
         return;
@@ -323,103 +317,87 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
 
   private boolean handleWorkerDispatchFailure(int failedCount, Throwable failure) {
     List<Runnable> strandedTasks = Collections.emptyList();
-    boolean suppressFailure;
-    boolean logSuppressedFailure = false;
+    boolean wasShutdownNow;
     int remainingWorkers;
     lock.lock();
     try {
       dispatchedWorkers -= failedCount;
       remainingWorkers = dispatchedWorkers;
-      if (remainingWorkers == 0) {
-        terminationReady.signalAll();
-      }
-      if (shutdownNow) {
-        suppressFailure = failure instanceof RejectedExecutionException;
-      } else if (remainingWorkers > 0) {
-        // Active workers drain the queues; if every concurrent worker dispatch fails, the last
-        // failing caller sees zero remaining workers and drains and aborts all queued tasks.
-        suppressFailure = true;
-        logSuppressedFailure = true;
-      } else {
-        suppressFailure = false;
+      wasShutdownNow = shutdownNow;
+      if (!wasShutdownNow && remainingWorkers == 0) {
         strandedTasks = drainAllQueuesLocked();
-        maybeShutdownDelegateLocked();
       }
+      finishShutdownIfIdleLocked();
     } finally {
       lock.unlock();
     }
-    if (logSuppressedFailure) {
+    if (wasShutdownNow) {
+      return failure instanceof RejectedExecutionException;
+    }
+    if (remainingWorkers > 0) {
+      // Active workers drain the queues; if every concurrent worker dispatch fails, the last
+      // failing caller sees zero remaining workers and drains and aborts all queued tasks.
       LOG.warn(
           "Failed to dispatch {} worker(s); {} active worker(s) remain to drain queued reads",
           failedCount,
           remainingWorkers,
           failure);
+      return true;
     }
-    abortTasks(strandedTasks, failure);
-    return suppressFailure;
+    abortStrandedTasks(strandedTasks, failure);
+    return false;
   }
 
   private void runWorkerLoop() {
-    boolean exitedNormally = false;
-    PulledTask completedTask = null;
-    Throwable uncaught = null;
+    PulledTask currentTask = null;
     try {
       while (true) {
-        PulledTask nextTask;
         lock.lock();
         try {
-          if (completedTask != null) {
-            decrementRunningLocked(completedTask.lowPriority);
-            completedTask = null;
+          if (currentTask != null) {
+            decrementRunningLocked(currentTask.lowPriority);
+            // Clear before polling so a poll failure cannot decrement this task twice.
+            currentTask = null;
           }
-          nextTask = pullNextTaskLocked();
-          if (nextTask == null) {
+          currentTask = pollNextTaskLocked();
+          if (currentTask == null) {
             dispatchedWorkers--;
-            maybeShutdownDelegateLocked();
-            if (dispatchedWorkers == 0) {
-              terminationReady.signalAll();
-            }
-            exitedNormally = true;
-            break;
+            finishShutdownIfIdleLocked();
+            return;
           }
-          completedTask = nextTask;
         } finally {
           lock.unlock();
         }
-        try {
-          nextTask.task.run();
-        } finally {
-          // Clear any interrupt flag left by the finished task before re-acquiring the lock so
-          // stale interrupts do not bleed into the next task while preserving shutdownNow checks.
-          Thread.interrupted();
-        }
+        runClearingInterrupt(currentTask.task);
       }
     } catch (Throwable failure) {
-      uncaught = failure;
+      handleAbnormalWorkerExit(currentTask, failure);
       throw failure;
-    } finally {
-      if (!exitedNormally) {
-        handleAbnormalWorkerExit(completedTask, uncaught);
-      }
     }
   }
 
-  private void handleAbnormalWorkerExit(
-      @Nullable PulledTask completedTask, @Nullable Throwable uncaught) {
+  private static void runClearingInterrupt(Runnable task) {
+    try {
+      task.run();
+    } finally {
+      // Clear any interrupt flag left by the finished task before re-acquiring the lock so
+      // stale interrupts do not bleed into the next task while preserving shutdownNow checks.
+      Thread.interrupted();
+    }
+  }
+
+  private void handleAbnormalWorkerExit(@Nullable PulledTask completedTask, Throwable failure) {
     try {
       onWorkerAbnormalExit(completedTask);
     } catch (Throwable exitFailure) {
-      if (uncaught == null) {
-        throw exitFailure;
-      }
-      if (exitFailure != uncaught) {
-        uncaught.addSuppressed(exitFailure);
+      if (exitFailure != failure) {
+        failure.addSuppressed(exitFailure);
       }
     }
   }
 
   @Nullable
-  private PulledTask pullNextTaskLocked() {
+  private PulledTask pollNextTaskLocked() {
     if (shutdownNow) {
       return null;
     }
@@ -471,10 +449,7 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
       }
       dispatchedWorkers--;
       replacements = reserveWorkersLocked();
-      maybeShutdownDelegateLocked();
-      if (dispatchedWorkers == 0) {
-        terminationReady.signalAll();
-      }
+      finishShutdownIfIdleLocked();
     } finally {
       lock.unlock();
     }
@@ -483,11 +458,14 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
     }
   }
 
-  private void maybeShutdownDelegateLocked() {
-    if (shutdown && !delegate.isShutdown() && dispatchedWorkers == 0) {
-      delegate.shutdown();
-      terminationReady.signalAll();
+  private void finishShutdownIfIdleLocked() {
+    if (!shutdown || dispatchedWorkers != 0) {
+      return;
     }
+    if (!delegate.isShutdown()) {
+      delegate.shutdown();
+    }
+    terminationReady.signalAll();
   }
 
   private List<Runnable> drainAllQueuesLocked() {
@@ -521,7 +499,7 @@ final class PrioritizedReadExecutorService extends AbstractExecutorService {
     }
   }
 
-  private static void abortTasks(List<Runnable> tasks, Throwable cause) {
+  private static void abortStrandedTasks(List<Runnable> tasks, Throwable cause) {
     for (Runnable task : tasks) {
       try {
         if (task instanceof AbortableTask) {
