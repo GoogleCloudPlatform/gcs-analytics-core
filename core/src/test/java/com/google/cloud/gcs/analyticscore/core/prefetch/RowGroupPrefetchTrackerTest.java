@@ -27,7 +27,10 @@ import com.google.cloud.gcs.analyticscore.client.GcsObjectRange;
 import com.google.cloud.gcs.analyticscore.client.SchemaAccessHistory;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Range;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -36,35 +39,59 @@ class RowGroupPrefetchTrackerTest {
   private static final long SCHEMA_FINGERPRINT = 7L;
 
   private SchemaAccessHistory accessHistory;
+  private ParquetFileLayout twoRowGroupLayout;
+  private List<Range<Long>> scheduled;
   private RowGroupPrefetchTracker tracker;
 
   @BeforeEach
   void createTrackerForTwoRowGroups() {
     accessHistory = new SchemaAccessHistory();
-    ParquetFileLayout fileLayout =
+    twoRowGroupLayout =
         layout(
             rowGroup(
                 0,
                 columnChunk("id", 100, 50),
-                dictionaryEncodedColumnChunk("category", 150, 50, 170)),
+                dictionaryEncodedColumnChunk("category", 150, 50, 170),
+                dictionaryEncodedColumnChunk("value", 200, 50, 220)),
             rowGroup(
                 1,
                 columnChunk("id", 300, 50),
-                dictionaryEncodedColumnChunk("category", 350, 50, 370)));
-    tracker = new RowGroupPrefetchTracker(fileLayout, accessHistory);
+                dictionaryEncodedColumnChunk("category", 350, 50, 370),
+                dictionaryEncodedColumnChunk("value", 400, 50, 420)));
+    scheduled = new ArrayList<>();
+    tracker = newTracker(twoRowGroupLayout, collectInto(scheduled));
   }
 
   @Test
-  void constructor_nullLayout_throwsNullPointerException() {
-    assertThrows(
-        NullPointerException.class, () -> new RowGroupPrefetchTracker(null, accessHistory));
-  }
-
-  @Test
-  void constructor_nullAccessHistory_throwsNullPointerException() {
+  void constructor_nullArguments_throwNullPointerException() {
     ParquetFileLayout fileLayout = layout(rowGroup(0, columnChunk("id", 100, 50)));
 
-    assertThrows(NullPointerException.class, () -> new RowGroupPrefetchTracker(fileLayout, null));
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            new RowGroupPrefetchTracker(
+                null,
+                accessHistory,
+                RowGroupPrefetchTrackerTest::alwaysCovered,
+                RowGroupPrefetchTrackerTest::acceptAll));
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            new RowGroupPrefetchTracker(
+                fileLayout,
+                null,
+                RowGroupPrefetchTrackerTest::alwaysCovered,
+                RowGroupPrefetchTrackerTest::acceptAll));
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            new RowGroupPrefetchTracker(
+                fileLayout, accessHistory, null, RowGroupPrefetchTrackerTest::acceptAll));
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            new RowGroupPrefetchTracker(
+                fileLayout, accessHistory, RowGroupPrefetchTrackerTest::alwaysCovered, null));
   }
 
   @Test
@@ -120,86 +147,371 @@ class RowGroupPrefetchTrackerTest {
   }
 
   @Test
-  void onSingleRead_footerReadWithoutLearnedColumns_returnsNoRanges() {
+  void onSingleRead_footerReadWithoutLearnedColumns_schedulesNothing() {
     RowGroupPrefetchTracker singleRowGroupTracker =
-        new RowGroupPrefetchTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), accessHistory);
+        newTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), collectInto(scheduled));
 
-    ImmutableList<Range<Long>> prefetchRanges = singleRowGroupTracker.onSingleRead(900, 16);
-
-    assertThat(prefetchRanges).isEmpty();
-  }
-
-  @Test
-  void onSingleRead_multiRowGroupFooterReadWithLearnedColumn_returnsNoRanges() {
-    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
-
-    ImmutableList<Range<Long>> prefetchRanges = tracker.onSingleRead(900, 16);
-
-    assertThat(prefetchRanges).isEmpty();
-  }
-
-  @Test
-  void onSingleRead_singleRowGroupWithLearnedDataColumn_returnsRowGroupDataRanges() {
-    RowGroupPrefetchTracker singleRowGroupTracker =
-        new RowGroupPrefetchTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), accessHistory);
-    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
-
-    ImmutableList<Range<Long>> prefetchRanges = singleRowGroupTracker.onSingleRead(900, 16);
-
-    assertThat(prefetchRanges).containsExactly(Range.closedOpen(100L, 150L));
-  }
-
-  @Test
-  void onSingleRead_singleRowGroupSecondFooterRead_returnsRangesOnlyOnce() {
-    RowGroupPrefetchTracker singleRowGroupTracker =
-        new RowGroupPrefetchTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), accessHistory);
-    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
     singleRowGroupTracker.onSingleRead(900, 16);
 
-    ImmutableList<Range<Long>> secondFooterRead = singleRowGroupTracker.onSingleRead(916, 16);
-
-    assertThat(secondFooterRead).isEmpty();
+    assertThat(scheduled).isEmpty();
   }
 
   @Test
-  void onSingleRead_singleRowGroupWithLearnedDictionaryColumn_returnsNoRanges() {
+  void onSingleRead_multiRowGroupFooterReadWithoutDictionaryColumns_schedulesNothing() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+
+    tracker.onSingleRead(900, 16);
+
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onSingleRead_singleRowGroupWithLearnedDataColumn_schedulesRowGroupDataRanges() {
     RowGroupPrefetchTracker singleRowGroupTracker =
-        new RowGroupPrefetchTracker(
+        newTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), collectInto(scheduled));
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+
+    singleRowGroupTracker.onSingleRead(900, 16);
+
+    assertThat(scheduled).containsExactly(Range.closedOpen(100L, 150L));
+  }
+
+  @Test
+  void onSingleRead_singleRowGroupSecondFooterRead_schedulesOnlyOnce() {
+    RowGroupPrefetchTracker singleRowGroupTracker =
+        newTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), collectInto(scheduled));
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    singleRowGroupTracker.onSingleRead(900, 16);
+    scheduled.clear();
+
+    singleRowGroupTracker.onSingleRead(916, 16);
+
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onSingleRead_filteredSingleRowGroupAtFooter_schedulesDictionaryPagesOnly() {
+    RowGroupPrefetchTracker singleRowGroupTracker =
+        newTracker(
             layout(
                 rowGroup(
                     0,
                     columnChunk("id", 100, 50),
                     dictionaryEncodedColumnChunk("category", 150, 50, 170))),
-            accessHistory);
+            collectInto(scheduled));
     accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
     accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
 
-    ImmutableList<Range<Long>> prefetchRanges = singleRowGroupTracker.onSingleRead(900, 16);
+    singleRowGroupTracker.onSingleRead(900, 16);
 
-    assertThat(prefetchRanges).isEmpty();
+    assertThat(scheduled).containsExactly(Range.closedOpen(150L, 170L));
   }
 
   @Test
-  void onSingleRead_singleRowGroupWithUnknownLearnedColumn_returnsNoRanges() {
+  void onSingleRead_filteredMultiRowGroupAtFooter_schedulesAllRowGroupsDictionaryPages() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+
+    tracker.onSingleRead(900, 16);
+
+    assertThat(scheduled)
+        .containsExactly(Range.closedOpen(150L, 170L), Range.closedOpen(350L, 370L))
+        .inOrder();
+  }
+
+  @Test
+  void onSingleRead_footerGateClosed_skipsFooterPrefetch() {
     RowGroupPrefetchTracker singleRowGroupTracker =
-        new RowGroupPrefetchTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), accessHistory);
+        newTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), collectInto(scheduled));
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    closeFooterGate();
+
+    singleRowGroupTracker.onSingleRead(900, 16);
+
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onBeforeSingleRead_footerGateClosed_prefetchesRemainingDictionariesAndRowGroupData() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "value");
+    closeFooterGate();
+    tracker.onSingleRead(900, 16);
+    assertThat(scheduled).isEmpty();
+
+    tracker.onBeforeSingleRead(150, 20);
+
+    assertThat(scheduled)
+        .containsExactly(
+            Range.closedOpen(200L, 220L),
+            Range.closedOpen(350L, 370L),
+            Range.closedOpen(400L, 420L),
+            Range.closedOpen(100L, 150L))
+        .inOrder();
+  }
+
+  @Test
+  void onBeforeSingleRead_uncoveredKnownDictionaryPage_defersToOnSingleRead() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    RowGroupPrefetchTracker uncoveredTracker =
+        newTracker(
+            twoRowGroupLayout, RowGroupPrefetchTrackerTest::neverCovered, collectInto(scheduled));
+
+    uncoveredTracker.onBeforeSingleRead(150, 20);
+
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onBeforeSingleRead_nonDictionaryOrInvalidReads_neverCheckCacheCoverage() {
+    AtomicInteger coverageChecks = new AtomicInteger();
+    RowGroupPrefetchTracker.RangeCoverageChecker countingCoverage =
+        (offset, length) -> {
+          coverageChecks.incrementAndGet();
+          return true;
+        };
+    RowGroupPrefetchTracker countingTracker =
+        newTracker(twoRowGroupLayout, countingCoverage, collectInto(scheduled));
+
+    // Empty dictionary history.
+    countingTracker.onBeforeSingleRead(150, 20);
+
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    // Non-positive length, outside all row groups, unknown dictionary column, data read, and
+    // slice inside last data page range.
+    countingTracker.onBeforeSingleRead(150, 0);
+    countingTracker.onBeforeSingleRead(900, 16);
+    countingTracker.onBeforeSingleRead(200, 20);
+    countingTracker.onBeforeSingleRead(150, 50);
+    countingTracker.onSingleRead(100, 16);
+    countingTracker.onBeforeSingleRead(116, 16);
+    // Already data-read row group.
+    countingTracker.onBeforeSingleRead(150, 20);
+
+    assertThat(coverageChecks.get()).isEqualTo(0);
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onBeforeSingleRead_severalKnownDictionaryColumns_prefetchesDataOnFirstKnownDictionaryRead() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "value");
+    tracker.onSingleRead(900, 16);
+    scheduled.clear();
+
+    tracker.onBeforeSingleRead(150, 20);
+
+    assertThat(scheduled).containsExactly(Range.closedOpen(100L, 150L));
+  }
+
+  @Test
+  void onBeforeSingleRead_parquetMrUpfrontSweepOrder_prefetchesOnlyFirstRowGroup() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    tracker.onSingleRead(900, 16);
+    scheduled.clear();
+
+    tracker.onBeforeSingleRead(150, 20);
+    tracker.onSingleRead(150, 20);
+    tracker.onBeforeSingleRead(350, 20);
+    tracker.onSingleRead(350, 20);
+
+    assertThat(scheduled).containsExactly(Range.closedOpen(100L, 150L));
+  }
+
+  @Test
+  void onBeforeSingleRead_afterFirstRowGroupDataRead_unblocksNextRowGroupDataPrefetch() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    tracker.onSingleRead(900, 16);
+    scheduled.clear();
+
+    tracker.onBeforeSingleRead(150, 20);
+    assertThat(scheduled).containsExactly(Range.closedOpen(100L, 150L));
+    scheduled.clear();
+
+    tracker.onSingleRead(100, 50);
+    tracker.onBeforeSingleRead(350, 20);
+
+    assertThat(scheduled).containsExactly(Range.closedOpen(300L, 350L));
+  }
+
+  @Test
+  void onBeforeSingleRead_outOfOrderRowGroupAfterLaterScheduled_stillPrefetchesEarlierRowGroup() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    tracker.onSingleRead(900, 16);
+    scheduled.clear();
+
+    tracker.onBeforeSingleRead(350, 20);
+    assertThat(scheduled).containsExactly(Range.closedOpen(300L, 350L));
+    scheduled.clear();
+
+    tracker.onBeforeSingleRead(150, 20);
+
+    assertThat(scheduled).containsExactly(Range.closedOpen(100L, 150L));
+  }
+
+  @Test
+  void onBeforeSingleRead_earlierRowGroupRefusedByCache_allowsLaterRowGroupPrefetch() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    List<Range<Long>> accepted = new ArrayList<>();
+    AtomicInteger calls = new AtomicInteger();
+    RowGroupPrefetchTracker.RangeScheduler rejectSecondCallOnly =
+        ranges -> {
+          if (calls.incrementAndGet() == 2) {
+            return false;
+          }
+          accepted.addAll(ranges);
+          return true;
+        };
+    RowGroupPrefetchTracker rejectingTracker = newTracker(twoRowGroupLayout, rejectSecondCallOnly);
+    rejectingTracker.onSingleRead(900, 16);
+    accepted.clear();
+
+    // RG 0 data prefetch is refused by cache; RG 1 data prefetch is still allowed.
+    rejectingTracker.onBeforeSingleRead(150, 20);
+    rejectingTracker.onBeforeSingleRead(350, 20);
+
+    assertThat(accepted).containsExactly(Range.closedOpen(300L, 350L));
+  }
+
+  @Test
+  void onBeforeSingleRead_refusedByCache_attemptsOnlyOncePerRowGroupAndDictionarySet() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    AtomicInteger scheduleCalls = new AtomicInteger();
+    RowGroupPrefetchTracker rejectingTracker =
+        newTracker(
+            twoRowGroupLayout,
+            ranges -> {
+              scheduleCalls.incrementAndGet();
+              return false;
+            });
+    rejectingTracker.onSingleRead(900, 16);
+    int callsAfterFooter = scheduleCalls.get();
+
+    // Multiple reads in the same row group's dictionary page trigger only one data attempt.
+    rejectingTracker.onBeforeSingleRead(150, 10);
+    rejectingTracker.onSingleRead(150, 10);
+    rejectingTracker.onBeforeSingleRead(160, 10);
+    rejectingTracker.onSingleRead(160, 10);
+
+    assertThat(scheduleCalls.get() - callsAfterFooter).isEqualTo(1);
+  }
+
+  @Test
+  void onBeforeSingleRead_newlyLearnedDictionaryColumn_schedulesOnlyNewColumnAndAttemptsOnce() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    List<ImmutableList<Range<Long>>> batches = new ArrayList<>();
+    RowGroupPrefetchTracker batchTracker =
+        newTracker(
+            twoRowGroupLayout,
+            ranges -> {
+              batches.add(ranges);
+              return false;
+            });
+    batchTracker.onSingleRead(900, 16);
+    batches.clear();
+
+    // Another stream teaches "value" after the footer already attempted "category".
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "value");
+
+    batchTracker.onBeforeSingleRead(150, 20);
+    batchTracker.onBeforeSingleRead(150, 20);
+
+    // Only "value" dictionary ranges are submitted (not "category"), followed by one RG 0 data
+    // attempt; the second read does not retry either refused batch.
+    assertThat(batches)
+        .containsExactly(
+            ImmutableList.of(Range.closedOpen(200L, 220L), Range.closedOpen(400L, 420L)),
+            ImmutableList.of(Range.closedOpen(100L, 150L)))
+        .inOrder();
+  }
+
+  @Test
+  void onSingleRead_partialUncachedDictionaryRead_triggersOnlyWhenReadReachesPageEnd() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    closeFooterGate();
+    tracker.onSingleRead(900, 16);
+    assertThat(scheduled).isEmpty();
+
+    tracker.onSingleRead(150, 10);
+    assertThat(scheduled).isEmpty();
+
+    tracker.onSingleRead(160, 10);
+    assertThat(scheduled)
+        .containsExactly(Range.closedOpen(350L, 370L), Range.closedOpen(100L, 150L))
+        .inOrder();
+  }
+
+  @Test
+  void onBeforeSingleRead_dictionaryGateClosed_skipsDataPrefetchButStillPrefetchesDicts() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    closeDictionaryGate();
+
+    tracker.onBeforeSingleRead(150, 20);
+
+    assertThat(scheduled).containsExactly(Range.closedOpen(350L, 370L));
+  }
+
+  @Test
+  void onBeforeSingleRead_unknownDictionaryColumn_doesNotMutateHistoryOrPrefetch() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+
+    tracker.onBeforeSingleRead(150, 20);
+
+    assertThat(scheduled).isEmpty();
+    assertThat(accessHistory.getDictionaryColumns(SCHEMA_FINGERPRINT)).isEmpty();
+  }
+
+  @Test
+  void onSingleRead_coldMultiRowGroupDictionarySweep_prefetchesRemainingRowGroupDictionaries() {
+    ParquetFileLayout threeRowGroups =
+        layout(
+            rowGroup(0, dictionaryEncodedColumnChunk("category", 100, 50, 120)),
+            rowGroup(1, dictionaryEncodedColumnChunk("category", 200, 50, 220)),
+            rowGroup(2, dictionaryEncodedColumnChunk("category", 300, 50, 320)));
+    RowGroupPrefetchTracker coldTracker = newTracker(threeRowGroups, collectInto(scheduled));
+
+    coldTracker.onSingleRead(100, 20);
+    assertThat(scheduled).isEmpty();
+
+    coldTracker.onSingleRead(200, 20);
+
+    assertThat(scheduled).containsExactly(Range.closedOpen(300L, 320L));
+  }
+
+  @Test
+  void onSingleRead_singleRowGroupWithUnknownLearnedColumn_schedulesNothing() {
+    RowGroupPrefetchTracker singleRowGroupTracker =
+        newTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), collectInto(scheduled));
     accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "missing");
 
-    ImmutableList<Range<Long>> prefetchRanges = singleRowGroupTracker.onSingleRead(900, 16);
+    singleRowGroupTracker.onSingleRead(900, 16);
 
-    assertThat(prefetchRanges).isEmpty();
+    assertThat(scheduled).isEmpty();
   }
 
   @Test
-  void onSingleRead_footerReadAfterDataRead_returnsNoRanges() {
+  void onSingleRead_footerReadAfterDataRead_schedulesNothing() {
     RowGroupPrefetchTracker singleRowGroupTracker =
-        new RowGroupPrefetchTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), accessHistory);
+        newTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), collectInto(scheduled));
     accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
     singleRowGroupTracker.onSingleRead(100, 16);
+    scheduled.clear();
 
-    ImmutableList<Range<Long>> prefetchRanges = singleRowGroupTracker.onSingleRead(900, 16);
+    singleRowGroupTracker.onSingleRead(900, 16);
 
-    assertThat(prefetchRanges).isEmpty();
+    assertThat(scheduled).isEmpty();
   }
 
   @Test
@@ -209,6 +521,85 @@ class RowGroupPrefetchTrackerTest {
     tracker.onVectoredRead(ImmutableList.of(range));
 
     assertThat(accessHistory.getDataColumns(SCHEMA_FINGERPRINT)).containsExactly("id");
+  }
+
+  @Test
+  void onVectoredRead_knownDictionaryPageOnly_triggersRowGroupDataPrefetch() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    tracker.onSingleRead(900, 16);
+    scheduled.clear();
+
+    tracker.onVectoredRead(ImmutableList.of(range(150, 20), range(350, 20)));
+
+    assertThat(scheduled).containsExactly(Range.closedOpen(100L, 150L));
+  }
+
+  @Test
+  void onVectoredRead_coldMultiRowGroupDictionarySweep_learnsMidLoopAndPrefetchesRemainingDicts() {
+    ParquetFileLayout threeRowGroups =
+        layout(
+            rowGroup(0, dictionaryEncodedColumnChunk("category", 100, 50, 120)),
+            rowGroup(1, dictionaryEncodedColumnChunk("category", 200, 50, 220)),
+            rowGroup(2, dictionaryEncodedColumnChunk("category", 300, 50, 320)));
+    RowGroupPrefetchTracker coldTracker = newTracker(threeRowGroups, collectInto(scheduled));
+
+    coldTracker.onVectoredRead(ImmutableList.of(range(100, 20), range(200, 20)));
+
+    assertThat(accessHistory.getDictionaryColumns(SCHEMA_FINGERPRINT)).containsExactly("category");
+    assertThat(scheduled).containsExactly(Range.closedOpen(300L, 320L));
+  }
+
+  @Test
+  void onVectoredRead_dictionaryColumnLearnedInTheCall_prefetchesDataOfFirstRowGroup() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+
+    tracker.onVectoredRead(ImmutableList.of(range(150, 20), range(350, 20)));
+
+    assertThat(scheduled).containsExactly(Range.closedOpen(100L, 150L));
+  }
+
+  @Test
+  void onVectoredRead_footerGateClosedMultiRowGroupDictSweep_skipsDictionariesReadInSameCall() {
+    ParquetFileLayout threeRowGroups =
+        layout(
+            rowGroup(
+                0,
+                columnChunk("id", 100, 50),
+                dictionaryEncodedColumnChunk("category", 150, 50, 170)),
+            rowGroup(
+                1,
+                columnChunk("id", 300, 50),
+                dictionaryEncodedColumnChunk("category", 350, 50, 370)),
+            rowGroup(
+                2,
+                columnChunk("id", 500, 50),
+                dictionaryEncodedColumnChunk("category", 550, 50, 570)));
+    RowGroupPrefetchTracker threeRowGroupTracker =
+        newTracker(threeRowGroups, collectInto(scheduled));
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    closeFooterGate();
+    threeRowGroupTracker.onSingleRead(900, 16);
+    assertThat(scheduled).isEmpty();
+
+    threeRowGroupTracker.onVectoredRead(ImmutableList.of(range(150, 20), range(350, 20)));
+
+    assertThat(scheduled)
+        .containsExactly(Range.closedOpen(550L, 570L), Range.closedOpen(100L, 150L))
+        .inOrder();
+  }
+
+  @Test
+  void onVectoredRead_knownDictionaryPageAndDataPagesInSameCall_doesNotPrefetchSameRowGroup() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    tracker.onSingleRead(900, 16);
+    scheduled.clear();
+
+    tracker.onVectoredRead(ImmutableList.of(range(150, 20), range(170, 30)));
+
+    assertThat(scheduled).isEmpty();
   }
 
   @Test
@@ -232,12 +623,13 @@ class RowGroupPrefetchTrackerTest {
   @Test
   void onVectoredRead_beforeFooterRead_preventsLaterFooterPrefetch() {
     RowGroupPrefetchTracker singleRowGroupTracker =
-        new RowGroupPrefetchTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), accessHistory);
+        newTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), collectInto(scheduled));
     singleRowGroupTracker.onVectoredRead(ImmutableList.of(range(100, 50)));
+    scheduled.clear();
 
-    ImmutableList<Range<Long>> prefetchRanges = singleRowGroupTracker.onSingleRead(900, 16);
+    singleRowGroupTracker.onSingleRead(900, 16);
 
-    assertThat(prefetchRanges).isEmpty();
+    assertThat(scheduled).isEmpty();
   }
 
   @Test
@@ -251,82 +643,95 @@ class RowGroupPrefetchTrackerTest {
   void onSingleRead_readSpanningTwoRowGroups_recordsColumnsOfBoth() {
     tracker.onSingleRead(180, 130);
 
-    assertThat(accessHistory.getDataColumns(SCHEMA_FINGERPRINT)).containsExactly("category", "id");
+    assertThat(accessHistory.getDataColumns(SCHEMA_FINGERPRINT))
+        .containsExactly("category", "value", "id");
   }
 
   @Test
-  void onSingleRead_readStartingBeforeRowGroup_returnsNoRanges() {
+  void onSingleRead_readStartingBeforeRowGroup_schedulesNothing() {
     RowGroupPrefetchTracker singleRowGroupTracker =
-        new RowGroupPrefetchTracker(
+        newTracker(
             layout(rowGroup(0, columnChunk("id", 100, 50), columnChunk("price", 150, 50))),
-            accessHistory);
+            collectInto(scheduled));
     accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "price");
 
-    ImmutableList<Range<Long>> prefetchRanges = singleRowGroupTracker.onSingleRead(0, 120);
+    singleRowGroupTracker.onSingleRead(0, 120);
 
-    assertThat(prefetchRanges).isEmpty();
+    assertThat(scheduled).isEmpty();
   }
 
   @Test
-  void onSingleRead_footerReadAfterReadBeforeFirstRowGroup_returnsRowGroupDataRanges() {
+  void onSingleRead_footerReadAfterReadBeforeFirstRowGroup_schedulesRowGroupDataRanges() {
     RowGroupPrefetchTracker singleRowGroupTracker =
-        new RowGroupPrefetchTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), accessHistory);
+        newTracker(layout(rowGroup(0, columnChunk("id", 100, 50))), collectInto(scheduled));
     accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
     singleRowGroupTracker.onSingleRead(0, 4);
 
-    ImmutableList<Range<Long>> prefetchRanges = singleRowGroupTracker.onSingleRead(900, 16);
+    singleRowGroupTracker.onSingleRead(900, 16);
 
-    assertThat(prefetchRanges).containsExactly(Range.closedOpen(100L, 150L));
+    assertThat(scheduled).containsExactly(Range.closedOpen(100L, 150L));
   }
 
   @Test
-  void onSingleRead_readBetweenLastRowGroupAndFooter_returnsNoRanges() {
+  void onSingleRead_readBetweenLastRowGroupAndFooter_schedulesNothing() {
     RowGroupPrefetchTracker trackerWithIndexRegion = singleRowGroupTrackerWithFooterAt(800);
     accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
 
-    ImmutableList<Range<Long>> prefetchRanges = trackerWithIndexRegion.onSingleRead(200, 16);
+    trackerWithIndexRegion.onSingleRead(200, 16);
 
-    assertThat(prefetchRanges).isEmpty();
+    assertThat(scheduled).isEmpty();
   }
 
   @Test
-  void onSingleRead_footerReadAfterReadBetweenLastRowGroupAndFooter_returnsRowGroupDataRanges() {
+  void onSingleRead_footerReadAfterReadBetweenLastRowGroupAndFooter_schedulesRowGroupDataRanges() {
     RowGroupPrefetchTracker trackerWithIndexRegion = singleRowGroupTrackerWithFooterAt(800);
     accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
     trackerWithIndexRegion.onSingleRead(200, 16);
 
-    ImmutableList<Range<Long>> prefetchRanges = trackerWithIndexRegion.onSingleRead(900, 16);
+    trackerWithIndexRegion.onSingleRead(900, 16);
 
-    assertThat(prefetchRanges).containsExactly(Range.closedOpen(100L, 150L));
+    assertThat(scheduled).containsExactly(Range.closedOpen(100L, 150L));
   }
 
   @Test
-  void onSingleRead_readRunningIntoTheFooter_returnsRowGroupDataRanges() {
+  void onSingleRead_readRunningIntoTheFooter_schedulesRowGroupDataRanges() {
     RowGroupPrefetchTracker trackerWithIndexRegion = singleRowGroupTrackerWithFooterAt(800);
     accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
 
-    ImmutableList<Range<Long>> prefetchRanges = trackerWithIndexRegion.onSingleRead(790, 20);
+    trackerWithIndexRegion.onSingleRead(790, 20);
 
-    assertThat(prefetchRanges).containsExactly(Range.closedOpen(100L, 150L));
+    assertThat(scheduled).containsExactly(Range.closedOpen(100L, 150L));
   }
 
   @Test
-  void onSingleRead_readEndingWhereTheFooterStarts_returnsNoRanges() {
+  void onSingleRead_readEndingWhereTheFooterStarts_schedulesNothing() {
     RowGroupPrefetchTracker trackerWithIndexRegion = singleRowGroupTrackerWithFooterAt(800);
     accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
 
-    ImmutableList<Range<Long>> prefetchRanges = trackerWithIndexRegion.onSingleRead(790, 10);
+    trackerWithIndexRegion.onSingleRead(790, 10);
 
-    assertThat(prefetchRanges).isEmpty();
+    assertThat(scheduled).isEmpty();
   }
 
   @Test
-  void onSingleRead_footerReadOfFileWithoutRowGroups_returnsNoRanges() {
-    RowGroupPrefetchTracker emptyFileTracker = new RowGroupPrefetchTracker(layout(), accessHistory);
+  void onSingleRead_footerReadOfFileWithoutRowGroups_schedulesNothing() {
+    RowGroupPrefetchTracker emptyFileTracker = newTracker(layout(), collectInto(scheduled));
 
-    ImmutableList<Range<Long>> prefetchRanges = emptyFileTracker.onSingleRead(900, 16);
+    emptyFileTracker.onSingleRead(900, 16);
 
-    assertThat(prefetchRanges).isEmpty();
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onClose_emptyFileWithNoRowGroups_doesNotRecordFooterRejected() {
+    for (int i = 0; i < 2; i++) {
+      RowGroupPrefetchTracker emptyFileTracker =
+          newTracker(layout(), RowGroupPrefetchTrackerTest::acceptAll);
+      emptyFileTracker.onSingleRead(900, 16);
+      emptyFileTracker.onClose();
+    }
+
+    assertThat(accessHistory.shouldSpeculateAtFooter(SCHEMA_FINGERPRINT)).isTrue();
   }
 
   @Test
@@ -344,12 +749,48 @@ class RowGroupPrefetchTrackerTest {
   }
 
   @Test
-  void onClose_afterDictionaryPageRead_recordsDictionaryColumn() {
+  void onClose_afterDictionaryPageRead_recordsDictionaryColumnAndDictRejectedOutcome() {
+    accessHistory.recordFileOutcome(
+        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
     tracker.onSingleRead(150, 20);
 
     tracker.onClose();
 
     assertThat(accessHistory.getDictionaryColumns(SCHEMA_FINGERPRINT)).containsExactly("category");
+    assertThat(accessHistory.shouldSpeculateOnDictionary(SCHEMA_FINGERPRINT)).isFalse();
+    assertThat(accessHistory.shouldSpeculateAtFooter(SCHEMA_FINGERPRINT)).isTrue();
+  }
+
+  @Test
+  void onClose_withoutAnyRowGroupRead_recordsFooterRejectedOutcome() {
+    accessHistory.recordFileOutcome(
+        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    tracker.onSingleRead(900, 16);
+
+    tracker.onClose();
+
+    assertThat(accessHistory.shouldSpeculateAtFooter(SCHEMA_FINGERPRINT)).isFalse();
+    assertThat(accessHistory.shouldSpeculateOnDictionary(SCHEMA_FINGERPRINT)).isTrue();
+  }
+
+  @Test
+  void onClose_calledTwice_recordsOutcomeOnlyOnce() {
+    tracker.onSingleRead(900, 16);
+
+    tracker.onClose();
+    tracker.onClose();
+
+    assertThat(accessHistory.shouldSpeculateAtFooter(SCHEMA_FINGERPRINT)).isTrue();
+  }
+
+  @Test
+  void onSingleRead_dataPageRead_recordsSurvivedImmediatelyBeforeClose() {
+    accessHistory.recordFileOutcome(
+        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+
+    tracker.onSingleRead(100, 16);
+
+    assertThat(accessHistory.shouldSpeculateOnDictionary(SCHEMA_FINGERPRINT)).isTrue();
   }
 
   @Test
@@ -486,13 +927,58 @@ class RowGroupPrefetchTrackerTest {
     assertThat(accessHistory.getDictionaryColumns(SCHEMA_FINGERPRINT)).isEmpty();
   }
 
+  private RowGroupPrefetchTracker newTracker(
+      ParquetFileLayout fileLayout, RowGroupPrefetchTracker.RangeScheduler scheduler) {
+    return newTracker(fileLayout, RowGroupPrefetchTrackerTest::alwaysCovered, scheduler);
+  }
+
+  private RowGroupPrefetchTracker newTracker(
+      ParquetFileLayout fileLayout,
+      RowGroupPrefetchTracker.RangeCoverageChecker coverageChecker,
+      RowGroupPrefetchTracker.RangeScheduler scheduler) {
+    return new RowGroupPrefetchTracker(fileLayout, accessHistory, coverageChecker, scheduler);
+  }
+
+  private void closeFooterGate() {
+    accessHistory.recordFileOutcome(
+        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    accessHistory.recordFileOutcome(
+        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+  }
+
+  private void closeDictionaryGate() {
+    accessHistory.recordFileOutcome(
+        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+    accessHistory.recordFileOutcome(
+        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+  }
+
+  private static boolean alwaysCovered(long offset, int length) {
+    return true;
+  }
+
+  private static boolean neverCovered(long offset, int length) {
+    return false;
+  }
+
+  private static boolean acceptAll(ImmutableList<Range<Long>> ranges) {
+    return true;
+  }
+
+  private static RowGroupPrefetchTracker.RangeScheduler collectInto(List<Range<Long>> sink) {
+    return ranges -> {
+      sink.addAll(ranges);
+      return true;
+    };
+  }
+
   private RowGroupPrefetchTracker singleRowGroupTrackerWithFooterAt(long footerStartOffset) {
     ParquetFileLayout fileLayout =
         ParquetFileLayout.create(
             SCHEMA_FINGERPRINT,
             ImmutableList.of(rowGroup(0, columnChunk("id", 100, 50))),
             footerStartOffset);
-    return new RowGroupPrefetchTracker(fileLayout, accessHistory);
+    return newTracker(fileLayout, collectInto(scheduled));
   }
 
   private static GcsObjectRange range(long offset, int length) {

@@ -191,7 +191,198 @@ class SchemaAccessHistoryTest {
 
   @Test
   void signatures_doNotExposeGuavaTypes() {
-    ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(SchemaAccessHistory.class);
+    ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(
+        SchemaAccessHistory.class, SchemaAccessHistory.FileFilterOutcome.class);
+  }
+
+  @Test
+  void shouldSpeculateAtFooter_unknownSchema_returnsTrue() {
+    assertThat(history.shouldSpeculateAtFooter(SCHEMA)).isTrue();
+  }
+
+  @Test
+  void shouldSpeculateOnDictionary_unknownSchema_returnsTrue() {
+    assertThat(history.shouldSpeculateOnDictionary(SCHEMA)).isTrue();
+  }
+
+  @Test
+  void recordFileOutcome_nullOutcome_throwsNullPointerException() {
+    NullPointerException exception =
+        assertThrows(NullPointerException.class, () -> history.recordFileOutcome(SCHEMA, null));
+
+    assertThat(exception).hasMessageThat().isEqualTo("outcome cannot be null");
+  }
+
+  @Test
+  void recordFileOutcome_nullOutcome_doesNotConsumeSchemaSlot() {
+    for (long schema = 0; schema < SchemaAccessHistory.MAX_TRACKED_SCHEMAS - 1; schema++) {
+      history.recordDataAccess(schema, "customer_id");
+    }
+
+    assertThrows(NullPointerException.class, () -> history.recordFileOutcome(SCHEMA, null));
+    history.recordDataAccess(OTHER_SCHEMA, "customer_id");
+
+    assertThat(history.getDataColumns(OTHER_SCHEMA)).containsExactly("customer_id");
+  }
+
+  @Test
+  void shouldSpeculateAtFooter_singleRejection_staysOpen() {
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+
+    assertThat(history.shouldSpeculateAtFooter(SCHEMA)).isTrue();
+  }
+
+  @Test
+  void shouldSpeculateAtFooter_halfPassedFooter_staysOpen() {
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+
+    assertThat(history.shouldSpeculateAtFooter(SCHEMA)).isTrue();
+  }
+
+  @Test
+  void shouldSpeculateAtFooter_mostlyFooterRejected_closesAndRecoversInSlidingWindow() {
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    assertThat(history.shouldSpeculateAtFooter(SCHEMA)).isFalse();
+
+    for (int i = 0; i < SchemaAccessHistory.OUTCOME_WINDOW_SIZE; i++) {
+      history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    }
+    for (int i = 0; i < 3; i++) {
+      history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.SURVIVED);
+    }
+    assertThat(history.shouldSpeculateAtFooter(SCHEMA)).isFalse();
+
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.SURVIVED);
+
+    assertThat(history.shouldSpeculateAtFooter(SCHEMA)).isTrue();
+  }
+
+  @Test
+  void shouldSpeculateOnDictionary_footerRejectionsDoNotAffectDictionaryGate() {
+    for (int i = 0; i < SchemaAccessHistory.OUTCOME_WINDOW_SIZE; i++) {
+      history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    }
+
+    assertThat(history.shouldSpeculateAtFooter(SCHEMA)).isFalse();
+    assertThat(history.shouldSpeculateOnDictionary(SCHEMA)).isTrue();
+  }
+
+  @Test
+  void shouldSpeculateOnDictionary_singleDictRejection_staysOpen() {
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+
+    assertThat(history.shouldSpeculateOnDictionary(SCHEMA)).isTrue();
+  }
+
+  @Test
+  void shouldSpeculateOnDictionary_halfSurvived_staysOpen() {
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.SURVIVED);
+
+    assertThat(history.shouldSpeculateOnDictionary(SCHEMA)).isTrue();
+  }
+
+  @Test
+  void shouldSpeculateOnDictionary_mostlyDictRejected_closesAndRecoversInSlidingWindow() {
+    for (int i = 0; i < SchemaAccessHistory.OUTCOME_WINDOW_SIZE; i++) {
+      history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+    }
+    assertThat(history.shouldSpeculateAtFooter(SCHEMA)).isTrue();
+    assertThat(history.shouldSpeculateOnDictionary(SCHEMA)).isFalse();
+
+    for (int i = 0; i < 3; i++) {
+      history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.SURVIVED);
+    }
+    assertThat(history.shouldSpeculateOnDictionary(SCHEMA)).isFalse();
+
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.SURVIVED);
+
+    assertThat(history.shouldSpeculateOnDictionary(SCHEMA)).isTrue();
+  }
+
+  @Test
+  void recordFileOutcome_otherSchema_doesNotAffectThisSchema() {
+    history.recordFileOutcome(OTHER_SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    history.recordFileOutcome(OTHER_SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+
+    assertThat(history.shouldSpeculateAtFooter(OTHER_SCHEMA)).isFalse();
+    assertThat(history.shouldSpeculateAtFooter(SCHEMA)).isTrue();
+  }
+
+  @Test
+  void recordFileOutcome_afterSchemaLimitReached_ignoresUntrackedSchema() {
+    for (long schema = 0; schema < SchemaAccessHistory.MAX_TRACKED_SCHEMAS; schema++) {
+      history.recordDataAccess(schema, "customer_id");
+    }
+
+    history.recordFileOutcome(OTHER_SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    history.recordFileOutcome(OTHER_SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+
+    assertThat(history.shouldSpeculateAtFooter(OTHER_SCHEMA)).isTrue();
+  }
+
+  @Test
+  void invalidateAll_resetsClosedGates() {
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    history.recordFileOutcome(OTHER_SCHEMA, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+    history.recordFileOutcome(OTHER_SCHEMA, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+
+    history.invalidateAll();
+
+    assertThat(history.shouldSpeculateAtFooter(SCHEMA)).isTrue();
+    assertThat(history.shouldSpeculateOnDictionary(OTHER_SCHEMA)).isTrue();
+  }
+
+  @Test
+  void recordFileOutcome_concurrentReadsAndWrites_remainsConsistent() throws Exception {
+    runConcurrently(
+        8,
+        worker -> {
+          for (int i = 0; i < 200; i++) {
+            SchemaAccessHistory.FileFilterOutcome outcome =
+                worker % 2 == 0
+                    ? SchemaAccessHistory.FileFilterOutcome.SURVIVED
+                    : SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED;
+            history.recordFileOutcome(SCHEMA, outcome);
+            history.shouldSpeculateAtFooter(SCHEMA);
+            history.shouldSpeculateOnDictionary(SCHEMA);
+          }
+        });
+
+    assertThat(history.shouldSpeculateOnDictionary(SCHEMA)).isTrue();
+  }
+
+  @Test
+  void shouldSpeculateAtFooter_survivedOutcomesAgeOutOfSlidingWindow_closesGate() {
+    for (int i = 0; i < SchemaAccessHistory.OUTCOME_WINDOW_SIZE; i++) {
+      history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.SURVIVED);
+    }
+    for (int i = 0; i < 4; i++) {
+      history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    }
+    assertThat(history.shouldSpeculateAtFooter(SCHEMA)).isTrue();
+
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+
+    assertThat(history.shouldSpeculateAtFooter(SCHEMA)).isFalse();
+  }
+
+  @Test
+  void shouldSpeculateOnDictionary_survivedOutcomesAgeOutOfSlidingWindow_closesGate() {
+    for (int i = 0; i < SchemaAccessHistory.OUTCOME_WINDOW_SIZE; i++) {
+      history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.SURVIVED);
+    }
+    for (int i = 0; i < 4; i++) {
+      history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+    }
+    assertThat(history.shouldSpeculateOnDictionary(SCHEMA)).isTrue();
+
+    history.recordFileOutcome(SCHEMA, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+
+    assertThat(history.shouldSpeculateOnDictionary(SCHEMA)).isFalse();
   }
 
   @Test
