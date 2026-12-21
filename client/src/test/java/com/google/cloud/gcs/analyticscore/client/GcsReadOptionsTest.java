@@ -19,6 +19,7 @@ package com.google.cloud.gcs.analyticscore.client;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.google.cloud.gcs.analyticscore.common.RedactedString;
 import com.google.common.collect.ImmutableMap;
 import java.util.HashMap;
 import java.util.Locale;
@@ -61,7 +62,7 @@ class GcsReadOptionsTest {
     GcsVectoredReadOptions vectoredReadOptions = readOptions.getGcsVectoredReadOptions();
 
     assertThat(readOptions.getChunkSize()).isEqualTo(Optional.of(8192));
-    assertThat(readOptions.getDecryptionKey()).isEqualTo(Optional.of("test-key"));
+    assertThat(readOptions.getDecryptionKey()).hasValue(RedactedString.create("test-key"));
     assertThat(readOptions.getUserProjectId()).isEqualTo(Optional.of("test-project"));
     assertThat(readOptions.isFooterPrefetchEnabled()).isEqualTo(false);
     assertThat(readOptions.getFooterPrefetchSizeSmallFile()).isEqualTo(41943);
@@ -211,7 +212,7 @@ class GcsReadOptionsTest {
     GcsReadOptions readOptions = GcsReadOptions.createFromOptions(properties, "gcs.");
 
     assertThat(readOptions.getChunkSize()).hasValue(8192);
-    assertThat(readOptions.getDecryptionKey()).hasValue(TEST_DECRYPTION_KEY);
+    assertThat(readOptions.getDecryptionKey()).hasValue(RedactedString.create(TEST_DECRYPTION_KEY));
     assertThat(readOptions.getUserProjectId()).hasValue("project-123");
     assertThat(readOptions.isFooterPrefetchEnabled()).isTrue();
     assertThat(readOptions.getFooterPrefetchSizeSmallFile()).isEqualTo(41943);
@@ -270,6 +271,15 @@ class GcsReadOptionsTest {
     GcsReadOptions readOptions = GcsReadOptions.createFromOptions(properties, "gcs.");
 
     assertDefaultOptions(readOptions);
+  }
+
+  @Test
+  void toString_withDecryptionKey_doesNotContainKey() {
+    GcsReadOptions readOptions =
+        GcsReadOptions.createFromOptions(
+            ImmutableMap.of("gcs.decryption-key", TEST_DECRYPTION_KEY), "gcs.");
+
+    assertThat(readOptions.toString()).doesNotContain(TEST_DECRYPTION_KEY);
   }
 
   private static void assertDefaultOptions(GcsReadOptions readOptions) {

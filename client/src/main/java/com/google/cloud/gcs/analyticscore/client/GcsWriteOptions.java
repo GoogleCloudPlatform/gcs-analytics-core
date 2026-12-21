@@ -19,6 +19,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
 import com.google.cloud.gcs.analyticscore.common.ConfigurationUtil;
+import com.google.cloud.gcs.analyticscore.common.RedactedString;
 import com.google.cloud.storage.Storage.BlobTargetOption;
 import com.google.cloud.storage.Storage.BlobWriteOption;
 import com.google.common.collect.ImmutableMap;
@@ -77,7 +78,7 @@ public abstract class GcsWriteOptions {
 
   public abstract Optional<String> getUserProject();
 
-  public abstract Optional<String> getEncryptionKey();
+  public abstract Optional<RedactedString> getEncryptionKey();
 
   public abstract Optional<String> getContentType();
 
@@ -109,6 +110,7 @@ public abstract class GcsWriteOptions {
     ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + USER_PROJECT_KEY)
         .ifPresent(optionsBuilder::setUserProject);
     ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + ENCRYPTION_KEY_KEY)
+        .map(RedactedString::create)
         .ifPresent(optionsBuilder::setEncryptionKey);
     ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + BIDI_WRITE_ENABLED_KEY)
         .map(Boolean::parseBoolean)
@@ -144,7 +146,7 @@ public abstract class GcsWriteOptions {
 
     public abstract Builder setUserProject(String project);
 
-    public abstract Builder setEncryptionKey(String key);
+    public abstract Builder setEncryptionKey(RedactedString key);
 
     public abstract Builder setBidiWriteEnabled(boolean enabled);
 
@@ -200,7 +202,9 @@ public abstract class GcsWriteOptions {
       sdkWriteOptions.add(BlobWriteOption.crc32cMatch());
     }
     this.getKmsKeyName().map(BlobWriteOption::kmsKeyName).ifPresent(sdkWriteOptions::add);
-    this.getEncryptionKey().map(BlobWriteOption::encryptionKey).ifPresent(sdkWriteOptions::add);
+    this.getEncryptionKey()
+        .map(key -> BlobWriteOption.encryptionKey(key.value()))
+        .ifPresent(sdkWriteOptions::add);
     this.getUserProject().map(BlobWriteOption::userProject).ifPresent(sdkWriteOptions::add);
 
     return sdkWriteOptions.toArray(new BlobWriteOption[0]);
@@ -222,7 +226,9 @@ public abstract class GcsWriteOptions {
     preconditionOption.ifPresent(sdkTargetOptions::add);
 
     this.getKmsKeyName().map(BlobTargetOption::kmsKeyName).ifPresent(sdkTargetOptions::add);
-    this.getEncryptionKey().map(BlobTargetOption::encryptionKey).ifPresent(sdkTargetOptions::add);
+    this.getEncryptionKey()
+        .map(key -> BlobTargetOption.encryptionKey(key.value()))
+        .ifPresent(sdkTargetOptions::add);
     this.getUserProject().map(BlobTargetOption::userProject).ifPresent(sdkTargetOptions::add);
 
     return sdkTargetOptions.toArray(new BlobTargetOption[0]);

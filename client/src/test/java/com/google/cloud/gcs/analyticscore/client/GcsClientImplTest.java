@@ -56,6 +56,7 @@ import com.google.cloud.NoCredentials;
 import com.google.cloud.ReadChannel;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsAuthOptions;
 import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants;
+import com.google.cloud.gcs.analyticscore.common.RedactedString;
 import com.google.cloud.gcs.analyticscore.common.cache.AnalyticsCache;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.cloud.http.HttpTransportOptions;
@@ -1521,7 +1522,7 @@ class GcsClientImplTest {
             .setDisableGzipContent(true)
             .setOverwriteExisting(false)
             .setKmsKeyName("kms-key")
-            .setEncryptionKey("MDEyMzQ1Njc4OUFCQ0RFRkdISUpLTE1OT1BRUlNUVVU=")
+            .setEncryptionKey(RedactedString.create("MDEyMzQ1Njc4OUFCQ0RFRkdISUpLTE1OT1BRUlNUVVU="))
             .setUserProject("user-project")
             .build();
 
@@ -4464,10 +4465,13 @@ class GcsClientImplTest {
         TEST_GCS_CLIENT_OPTIONS.toBuilder()
             .setGcsReadOptions(
                 GcsReadOptions.builder()
-                    .setDecryptionKey("MDEyMzQ1Njc4OUFCQ0RFRkdISUpLTE1OT1BRUlNUVVU=")
+                    .setDecryptionKey(
+                        RedactedString.create("MDEyMzQ1Njc4OUFCQ0RFRkdISUpLTE1OT1BRUlNUVVU="))
                     .build())
             .setGcsWriteOptions(
-                GcsWriteOptions.builder().setEncryptionKey(TEST_ENCRYPTION_KEY).build())
+                GcsWriteOptions.builder()
+                    .setEncryptionKey(RedactedString.create(TEST_ENCRYPTION_KEY))
+                    .build())
             .build();
     GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage, clientOptions);
 
@@ -4742,7 +4746,7 @@ class GcsClientImplTest {
     GcsWriteOptions configuredWriteOptions =
         GcsWriteOptions.builder()
             .setKmsKeyName("client-kms-key")
-            .setEncryptionKey(TEST_ENCRYPTION_KEY)
+            .setEncryptionKey(RedactedString.create(TEST_ENCRYPTION_KEY))
             .setUserProject("client-user-project")
             .setOverwriteExisting(false)
             .setChecksumValidationEnabled(true)
@@ -4942,7 +4946,7 @@ class GcsClientImplTest {
             .setContentEncoding(TEST_CONTENT_ENCODING)
             .setMetadata(ImmutableMap.of("key", "val".getBytes(StandardCharsets.UTF_8)))
             .setKmsKeyName("test-kms-key")
-            .setEncryptionKey(TEST_ENCRYPTION_KEY)
+            .setEncryptionKey(RedactedString.create(TEST_ENCRYPTION_KEY))
             .setUserProject("test-user-project")
             .build();
 
@@ -4978,7 +4982,7 @@ class GcsClientImplTest {
             .setContentEncoding(TEST_CONTENT_ENCODING)
             .setMetadata(ImmutableMap.of("key", "val".getBytes(StandardCharsets.UTF_8)))
             .setKmsKeyName("test-kms-key")
-            .setEncryptionKey(TEST_ENCRYPTION_KEY)
+            .setEncryptionKey(RedactedString.create(TEST_ENCRYPTION_KEY))
             .setUserProject("test-user-project")
             .build();
 

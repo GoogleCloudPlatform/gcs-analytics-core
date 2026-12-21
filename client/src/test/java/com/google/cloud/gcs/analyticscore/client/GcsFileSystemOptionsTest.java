@@ -38,6 +38,7 @@ class GcsFileSystemOptionsTest {
 
   private static final long KB = 1024L;
   private static final long MB = 1024L * KB;
+  private static final String TEST_CSEK = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=";
 
   @Test
   void createFromOptions_withValidProperties_shouldCreateCorrectOptions() {
@@ -636,5 +637,14 @@ class GcsFileSystemOptionsTest {
 
     // Assert
     assertThat(options.getReadThreadCount()).isEqualTo(1);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"fs.gs.decryption-key", "fs.gs.encryption-key"})
+  void toString_withCustomerSuppliedKey_doesNotContainKey(String keyProperty) {
+    GcsFileSystemOptions options =
+        GcsFileSystemOptions.createFromOptions(ImmutableMap.of(keyProperty, TEST_CSEK), "fs.gs.");
+
+    assertThat(options.toString()).doesNotContain(TEST_CSEK);
   }
 }

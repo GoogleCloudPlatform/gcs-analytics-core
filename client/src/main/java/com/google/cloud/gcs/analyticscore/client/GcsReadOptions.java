@@ -17,6 +17,7 @@ package com.google.cloud.gcs.analyticscore.client;
 
 import com.google.auto.value.AutoValue;
 import com.google.cloud.gcs.analyticscore.common.ConfigurationUtil;
+import com.google.cloud.gcs.analyticscore.common.RedactedString;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -64,7 +65,7 @@ public abstract class GcsReadOptions {
 
   public abstract Optional<Integer> getChunkSize();
 
-  public abstract Optional<String> getDecryptionKey();
+  public abstract Optional<RedactedString> getDecryptionKey();
 
   public abstract Optional<String> getUserProjectId();
 
@@ -126,7 +127,7 @@ public abstract class GcsReadOptions {
     Optional<String> decryptionKey =
         ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + DECRYPTION_KEY_KEY);
     if (decryptionKey.isPresent()) {
-      optionsBuilder.setDecryptionKey(decryptionKey.get());
+      optionsBuilder.setDecryptionKey(RedactedString.create(decryptionKey.get()));
     }
     Optional<String> userProject =
         ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + USER_PROJECT_KEY);
@@ -217,7 +218,7 @@ public abstract class GcsReadOptions {
 
     public abstract Builder setChunkSize(Integer chunkSize);
 
-    public abstract Builder setDecryptionKey(String decryptionKey);
+    public abstract Builder setDecryptionKey(RedactedString decryptionKey);
 
     public abstract Builder setUserProjectId(String userProjectId);
 

@@ -109,7 +109,7 @@ abstract class AbstractReadStrategy implements ReadStrategy {
     options.getUserProjectId().ifPresent(id -> sourceOptions.add(BlobSourceOption.userProject(id)));
     options
         .getDecryptionKey()
-        .ifPresent(key -> sourceOptions.add(BlobSourceOption.decryptionKey(key)));
+        .ifPresent(key -> sourceOptions.add(BlobSourceOption.decryptionKey(key.value())));
     ReadChannel sdkReadChannel =
         storage.reader(blobId, sourceOptions.toArray(new BlobSourceOption[0]));
     options.getChunkSize().ifPresent(sdkReadChannel::setChunkSize);

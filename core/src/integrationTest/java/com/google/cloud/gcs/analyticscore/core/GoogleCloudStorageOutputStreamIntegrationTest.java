@@ -28,6 +28,7 @@ import com.google.cloud.gcs.analyticscore.client.GcsItemId;
 import com.google.cloud.gcs.analyticscore.client.GcsReadOptions;
 import com.google.cloud.gcs.analyticscore.client.GcsWriteOptions;
 import com.google.cloud.gcs.analyticscore.client.VectoredSeekableByteChannel;
+import com.google.cloud.gcs.analyticscore.common.RedactedString;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.BlobInfo;
 import com.google.cloud.storage.HttpStorageOptions;
@@ -431,11 +432,11 @@ class GoogleCloudStorageOutputStreamIntegrationTest {
   void write_withCustomerSuppliedEncryptionKey_createsFileSuccessfully() throws IOException {
     TestFileContext ctx = createTestFileContext(FILE_PREFIX_TXT, SUFFIX_TXT);
     GcsWriteOptions writeOptions = GcsWriteOptions.builder()
-        .setEncryptionKey(CSEK_KEY)
+        .setEncryptionKey(RedactedString.create(CSEK_KEY))
         .build();
     GcsReadOptions readOptionsNoKey = GcsReadOptions.builder().build();
     GcsReadOptions readOptionsWithKey = GcsReadOptions.builder()
-        .setDecryptionKey(CSEK_KEY)
+        .setDecryptionKey(RedactedString.create(CSEK_KEY))
         .build();
     int bytesRead;
 

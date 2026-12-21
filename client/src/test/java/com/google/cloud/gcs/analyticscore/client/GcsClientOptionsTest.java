@@ -33,6 +33,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 class GcsClientOptionsTest {
 
   private static final int MB = 1024 * 1024;
+  private static final String TEST_CSEK = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=";
 
   @Test
   void builder_withDefaultValues_returnsExpectedDefaults() {
@@ -527,6 +528,15 @@ class GcsClientOptionsTest {
     GcsClientOptions options = GcsClientOptions.createFromOptions(rawOptions, "gcs.");
 
     assertThat(options).isEqualTo(GcsClientOptions.builder().build());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"gcs.decryption-key", "gcs.encryption-key"})
+  void toString_withCustomerSuppliedKey_doesNotContainKey(String keyProperty) {
+    GcsClientOptions options =
+        GcsClientOptions.createFromOptions(ImmutableMap.of(keyProperty, TEST_CSEK), "gcs.");
+
+    assertThat(options.toString()).doesNotContain(TEST_CSEK);
   }
 
   private static GcsClientOptions.Protocol protocolFor(String value) {

@@ -22,6 +22,7 @@ import com.google.api.services.storage.model.StorageObject;
 import com.google.cloud.ReadChannel;
 import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants;
 import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants.Metric;
+import com.google.cloud.gcs.analyticscore.common.RedactedString;
 import com.google.cloud.gcs.analyticscore.common.telemetry.MetricKey;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Operation;
 import com.google.cloud.gcs.analyticscore.common.telemetry.OperationListener;
@@ -2784,7 +2785,7 @@ class GcsReadChannelTest {
     GcsReadOptions readOptions =
         GcsReadOptions.builder()
             .setUserProjectId(TEST_PROJECT_ID)
-            .setDecryptionKey(TEST_DECRYPTION_KEY)
+            .setDecryptionKey(RedactedString.create(TEST_DECRYPTION_KEY))
             .build();
     Storage mockStorage = Mockito.mock(Storage.class);
     ReadChannel mockReadChannel = Mockito.mock(ReadChannel.class);
@@ -2818,7 +2819,7 @@ class GcsReadChannelTest {
         GcsReadOptions.builder()
             .setUserProjectId(TEST_PROJECT_ID)
             .setFileAccessPattern(FileAccessPattern.RANDOM)
-            .setDecryptionKey(TEST_DECRYPTION_KEY)
+            .setDecryptionKey(RedactedString.create(TEST_DECRYPTION_KEY))
             .build();
     Storage mockStorage = Mockito.mock(Storage.class);
     ReadChannel mockReadChannel = Mockito.mock(ReadChannel.class);
@@ -2859,7 +2860,7 @@ class GcsReadChannelTest {
     GcsReadOptions readOptions =
         GcsReadOptions.builder()
             .setUserProjectId(TEST_PROJECT_ID)
-            .setDecryptionKey(TEST_DECRYPTION_KEY)
+            .setDecryptionKey(RedactedString.create(TEST_DECRYPTION_KEY))
             .build();
     Storage mockStorage = Mockito.mock(Storage.class);
     Mockito.when(

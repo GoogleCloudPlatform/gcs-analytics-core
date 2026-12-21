@@ -19,6 +19,7 @@ package com.google.cloud.gcs.analyticscore.client;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.google.cloud.gcs.analyticscore.common.RedactedString;
 import com.google.cloud.storage.Storage.BlobTargetOption;
 import com.google.cloud.storage.Storage.BlobWriteOption;
 import com.google.common.collect.ImmutableMap;
@@ -64,7 +65,7 @@ class GcsWriteOptionsTest {
             .setOverwriteExisting(false)
             .setKmsKeyName("kms-key")
             .setUserProject("project-123")
-            .setEncryptionKey("enc-key")
+            .setEncryptionKey(RedactedString.create("enc-key"))
             .setContentType("text/plain")
             .setContentEncoding("gzip")
             .setMetadata(ImmutableMap.of("custom-key", new byte[] {1, 2, 3}))
@@ -77,7 +78,7 @@ class GcsWriteOptionsTest {
     assertThat(options.isOverwriteExisting()).isFalse();
     assertThat(options.getKmsKeyName()).hasValue("kms-key");
     assertThat(options.getUserProject()).hasValue("project-123");
-    assertThat(options.getEncryptionKey()).hasValue("enc-key");
+    assertThat(options.getEncryptionKey()).hasValue(RedactedString.create("enc-key"));
     assertThat(options.getContentType()).hasValue("text/plain");
     assertThat(options.getContentEncoding()).hasValue("gzip");
     assertThat(options.getMetadata()).containsKey("custom-key");
@@ -107,7 +108,7 @@ class GcsWriteOptionsTest {
     assertThat(options.isOverwriteExisting()).isFalse();
     assertThat(options.getKmsKeyName()).hasValue("kms-key");
     assertThat(options.getUserProject()).hasValue("project-123");
-    assertThat(options.getEncryptionKey()).hasValue("enc-key");
+    assertThat(options.getEncryptionKey()).hasValue(RedactedString.create("enc-key"));
     assertThat(options.isBidiWriteEnabled()).isTrue();
     assertThat(options.isBidiFinalizeOnClose()).isTrue();
   }
@@ -135,7 +136,7 @@ class GcsWriteOptionsTest {
     assertThat(options.isBidiFinalizeOnClose()).isTrue();
     assertThat(options.getKmsKeyName()).hasValue("kms-key");
     assertThat(options.getUserProject()).hasValue("project-123");
-    assertThat(options.getEncryptionKey()).hasValue(TEST_ENCRYPTION_KEY);
+    assertThat(options.getEncryptionKey()).hasValue(RedactedString.create(TEST_ENCRYPTION_KEY));
   }
 
   @Test
@@ -237,6 +238,20 @@ class GcsWriteOptionsTest {
   }
 
   @Test
+  void generateWriteOptions_withEncryptionKey_passesKeyToStorageOption() {
+    GcsWriteOptions options =
+        GcsWriteOptions.builder()
+            .setEncryptionKey(RedactedString.create(TEST_ENCRYPTION_KEY))
+            .build();
+    GcsItemId itemId = GcsItemId.builder().setBucketName("bucket").setObjectName("object").build();
+
+    BlobWriteOption[] sdkOptions = options.generateWriteOptions(itemId);
+
+    assertThat(Arrays.asList(sdkOptions))
+        .contains(BlobWriteOption.encryptionKey(TEST_ENCRYPTION_KEY));
+  }
+
+  @Test
   void generateTargetOptions_whenOverwriteExistingIsFalse_addsDoesNotExistOption() {
     GcsWriteOptions options = GcsWriteOptions.builder().setOverwriteExisting(false).build();
     GcsItemId itemId = GcsItemId.builder().setBucketName("bucket").setObjectName("object").build();
@@ -273,7 +288,7 @@ class GcsWriteOptionsTest {
             .setOverwriteExisting(true)
             .setDisableGzipContent(true)
             .setKmsKeyName("kms-key")
-            .setEncryptionKey(base64Key)
+            .setEncryptionKey(RedactedString.create(base64Key))
             .setUserProject("user-proj")
             .build();
     GcsItemId itemId =
@@ -293,6 +308,15 @@ class GcsWriteOptionsTest {
             BlobTargetOption.encryptionKey(base64Key),
             BlobTargetOption.userProject("user-proj"))
         .inOrder();
+  }
+
+  @Test
+  void toString_withEncryptionKey_doesNotContainKey() {
+    GcsWriteOptions options =
+        GcsWriteOptions.createFromOptions(
+            ImmutableMap.of("gcs.encryption-key", TEST_ENCRYPTION_KEY), "gcs.");
+
+    assertThat(options.toString()).doesNotContain(TEST_ENCRYPTION_KEY);
   }
 
   @Test
