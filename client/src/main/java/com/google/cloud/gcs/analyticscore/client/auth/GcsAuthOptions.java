@@ -202,13 +202,15 @@ public abstract class GcsAuthOptions {
     try {
       uri = new URI(value);
     } catch (URISyntaxException e) {
-      throw new IllegalArgumentException(String.format("%s=%s is not a valid URI", key, value), e);
+      // The cause is left out because its message repeats the value, which can hold a login.
+      throw new IllegalArgumentException(
+          String.format("%s is not a valid URI: %s at index %s", key, e.getReason(), e.getIndex()));
     }
     checkArgument(
         uri.isAbsolute() && uri.getHost() != null,
         "%s=%s must be an absolute URI, for example https://oauth2.googleapis.com/token",
         key,
-        value);
+        withoutUserInfoAndQuery(uri));
     return uri;
   }
 
@@ -236,13 +238,18 @@ public abstract class GcsAuthOptions {
    * @param proxyAddress The proxy address string to validate, or {@code null}.
    * @return The parsed {@link URI}, or {@code null} if {@code proxyAddress} is null or empty.
    * @throws IllegalArgumentException If the proxy address does not match {@code
-   *     [http://]hostname:port} with a port between 1 and 65535.
+   *     [http://]hostname:port} with a port between 1 and 65535. The message does not repeat an
+   *     address that contains user info.
    */
   @Nullable
   static URI parseProxyAddress(@Nullable String proxyAddress) {
     if (isNullOrEmpty(proxyAddress)) {
       return null;
     }
+    checkArgument(
+        !proxyAddress.contains("@"),
+        "Proxy address must not contain user info. Set the proxy username and password options"
+            + " instead.");
     String uriString = (proxyAddress.contains("//") ? "" : "//") + proxyAddress;
     try {
       URI uri = new URI(uriString);
@@ -273,6 +280,28 @@ public abstract class GcsAuthOptions {
       throw new IllegalArgumentException(
           String.format("Invalid proxy address '%s'.", proxyAddress), e);
     }
+  }
+
+  /**
+   * Returns the scheme, host, port and path of {@code uri} as text that is safe to log or to put in
+   * an error message. The user info, query and fragment are left out because they can hold a login
+   * or a key.
+   */
+  static String withoutUserInfoAndQuery(URI uri) {
+    StringBuilder text = new StringBuilder();
+    if (uri.getScheme() != null) {
+      text.append(uri.getScheme()).append(':');
+    }
+    if (uri.getHost() != null) {
+      text.append("//").append(uri.getHost());
+      if (uri.getPort() != -1) {
+        text.append(':').append(uri.getPort());
+      }
+    }
+    if (uri.getRawPath() != null) {
+      text.append(uri.getRawPath());
+    }
+    return text.toString();
   }
 
   /** Builder for {@link GcsAuthOptions}. */

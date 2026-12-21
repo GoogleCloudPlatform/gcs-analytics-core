@@ -20,6 +20,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.cloud.gcs.analyticscore.common.RedactedString;
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import java.net.URI;
@@ -383,6 +384,74 @@ class GcsAuthOptionsTest {
     assertThrows(IllegalArgumentException.class, () -> GcsAuthOptions.createFromOptions(map, ""));
   }
 
+  @ParameterizedTest
+  @CsvSource({
+    "//fake-user:fake-pass@token.example.com/token?key=fake-key, //token.example.com/token",
+    "http://fake-user:fake-pass@token_host/token?key=fake-key, http:/token",
+    "fake-user:fake-pass@token.example.com/token?key=fake-key, fake-user:",
+    "token.example.com/token?key=fake-key, token.example.com/token"
+  })
+  void createFromOptions_tokenServerUriIsNotAbsolute_reportsUriWithoutUserInfoAndQuery(
+      String uri, String reportedUri) {
+    Map<String, String> map = ImmutableMap.of("analytics-core.auth.token-server-uri", uri);
+
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class, () -> GcsAuthOptions.createFromOptions(map, ""));
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo(
+            "analytics-core.auth.token-server-uri="
+                + reportedUri
+                + " must be an absolute URI, for example https://oauth2.googleapis.com/token");
+  }
+
+  @Test
+  void createFromOptions_tokenServerUriHasInvalidSyntax_reportsKeyWithoutUri() {
+    Map<String, String> map =
+        ImmutableMap.of(
+            "analytics-core.auth.token-server-uri",
+            "http://fake-user:fake-pass@token.example.com/to ken?key=fake-key");
+
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class, () -> GcsAuthOptions.createFromOptions(map, ""));
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo(
+            "analytics-core.auth.token-server-uri is not a valid URI: Illegal character in path at"
+                + " index 47");
+  }
+
+  @Test
+  void createFromOptions_tokenServerUriHasInvalidSyntax_doesNotReportUriInCause() {
+    Map<String, String> map =
+        ImmutableMap.of(
+            "analytics-core.auth.token-server-uri",
+            "http://fake-user:fake-pass@token.example.com/to ken?key=fake-key");
+
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class, () -> GcsAuthOptions.createFromOptions(map, ""));
+
+    assertThat(Throwables.getStackTraceAsString(exception)).doesNotContain("fake-");
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "https://fake-user:fake-pass@token.example.com:8443/token?key=fake-key#fragment,"
+        + " https://token.example.com:8443/token",
+    "https://token.example.com/token, https://token.example.com/token",
+    "https://[::1]:8443/token?key=fake-key, https://[::1]:8443/token"
+  })
+  void withoutUserInfoAndQuery_returnsSchemeHostPortAndPath(String uri, String expected) {
+    String reportedUri = GcsAuthOptions.withoutUserInfoAndQuery(URI.create(uri));
+
+    assertThat(reportedUri).isEqualTo(expected);
+  }
+
   @Test
   void createFromOptions_nullOptions_throwsNullPointerException() {
     assertThrows(NullPointerException.class, () -> GcsAuthOptions.createFromOptions(null, "gcs."));
@@ -678,6 +747,42 @@ class GcsAuthOptionsTest {
             IllegalArgumentException.class, () -> GcsAuthOptions.parseProxyAddress(invalidInput));
 
     assertThat(exception).hasMessageThat().contains(expectedMessageSubstring);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "http://fake-user:fake-pass@proxy.example.com:3128",
+        "fake-user:fake-pass@proxy.example.com:3128",
+        "https://fake-user:fake-pass@proxy.example.com:3128",
+        "http://fake-user:fake-pass@proxy_host:3128",
+        "http://fake-user:fake pass@proxy.example.com:3128",
+        "http://fake-user:fake-pass@proxy.example.com"
+      })
+  void parseProxyAddress_addressWithUserInfo_throwsWithoutEchoingAddress(String proxyAddress) {
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class, () -> GcsAuthOptions.parseProxyAddress(proxyAddress));
+
+    assertThat(Throwables.getStackTraceAsString(exception)).doesNotContain("fake-");
+  }
+
+  @Test
+  void createFromOptions_proxyAddressWithUserInfo_namesProxyCredentialOptions() {
+    Map<String, String> map =
+        ImmutableMap.of(
+            "analytics-core.auth.proxy.address",
+            "http://fake-user:fake-pass@proxy.example.com:3128");
+
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class, () -> GcsAuthOptions.createFromOptions(map, ""));
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo(
+            "Proxy address must not contain user info. Set the proxy username and password"
+                + " options instead.");
   }
 
   @ParameterizedTest

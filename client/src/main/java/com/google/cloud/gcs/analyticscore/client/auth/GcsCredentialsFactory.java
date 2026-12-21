@@ -240,7 +240,7 @@ public final class GcsCredentialsFactory {
     }
     LOG.warn(
         "Ignoring configured token server URI {}; credential type {} does not support it.",
-        tokenServerUri,
+        GcsAuthOptions.withoutUserInfoAndQuery(tokenServerUri),
         credentials.getClass().getSimpleName());
     return credentials;
   }
