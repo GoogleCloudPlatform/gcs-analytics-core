@@ -157,6 +157,8 @@ gcloud auth application-default login
 
 Replace `$BUCKET`, `$PROJECT_ID`, and `$FOLDER_NAME` with your specific GCS bucket details.
 
+The Requester Pays tests run only when you also pass `-Dgcs.integration.test.requester-pays.bucket=$REQUESTER_PAYS_BUCKET` and `-Dgcs.integration.test.user-project=$USER_PROJECT`.
+
 ### Pre-commit Hooks
 
 This project uses `pre-commit` to ensure code quality and style consistency (e.g., license headers, trailing whitespace). To set up the hooks locally:

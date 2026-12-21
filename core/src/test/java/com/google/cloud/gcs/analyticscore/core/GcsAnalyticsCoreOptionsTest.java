@@ -61,9 +61,8 @@ class GcsAnalyticsCoreOptionsTest {
     assertThat(clientOptions.getServiceHost().get()).isEqualTo("test-host");
     assertThat(clientOptions.getUserAgent().get()).isEqualTo("test-agent");
     assertThat(clientOptions.getUserProject()).hasValue("user-project");
-    assertThat(clientOptions.getGcsReadOptions().getUserProjectId().get())
-        .isEqualTo("user-project");
-    assertThat(clientOptions.getGcsWriteOptions().getUserProject()).hasValue("user-project");
+    assertThat(clientOptions.getGcsReadOptions().getUserProjectId()).isEmpty();
+    assertThat(clientOptions.getGcsWriteOptions().getUserProject()).isEmpty();
   }
 
   @Test

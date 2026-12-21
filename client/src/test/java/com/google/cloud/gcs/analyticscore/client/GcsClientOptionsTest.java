@@ -543,17 +543,12 @@ class GcsClientOptionsTest {
   }
 
   @Test
-  void builder_withUserProject_readOptionsInheritUserProject() {
-    GcsClientOptions options = GcsClientOptions.builder().setUserProject("billing-proj").build();
+  void builder_withUserProject_leavesReadAndWriteUserProjectsEmpty() {
+    GcsClientOptions options = GcsClientOptions.builder().setUserProject("client-proj").build();
 
-    assertThat(options.getGcsReadOptions().getUserProjectId()).hasValue("billing-proj");
-  }
-
-  @Test
-  void builder_withUserProject_writeOptionsInheritUserProject() {
-    GcsClientOptions options = GcsClientOptions.builder().setUserProject("billing-proj").build();
-
-    assertThat(options.getGcsWriteOptions().getUserProject()).hasValue("billing-proj");
+    assertThat(options.getUserProject()).hasValue("client-proj");
+    assertThat(options.getGcsReadOptions().getUserProjectId()).isEmpty();
+    assertThat(options.getGcsWriteOptions().getUserProject()).isEmpty();
   }
 
   @Test
@@ -646,45 +641,26 @@ class GcsClientOptionsTest {
   }
 
   @Test
-  void builder_withChannelUserProjectsEqualToClient_equalsClientOnlyOptions() {
-    GcsClientOptions withChannelCopies =
-        GcsClientOptions.builder()
-            .setUserProject("billing-proj")
-            .setGcsReadOptions(GcsReadOptions.builder().setUserProjectId("billing-proj").build())
-            .setGcsWriteOptions(GcsWriteOptions.builder().setUserProject("billing-proj").build())
-            .build();
-
-    GcsClientOptions clientOnly = GcsClientOptions.builder().setUserProject("billing-proj").build();
-
-    assertThat(withChannelCopies).isEqualTo(clientOnly);
-  }
-
-  @Test
-  void toBuilder_withNewUserProject_updatesInheritedReadUserProject() {
+  void toBuilder_withNewUserProject_replacesClientUserProjectOnly() {
     GcsClientOptions original = GcsClientOptions.builder().setUserProject("proj-a").build();
 
     GcsClientOptions updated = original.toBuilder().setUserProject("proj-b").build();
 
-    assertThat(updated.getGcsReadOptions().getUserProjectId()).hasValue("proj-b");
+    assertThat(updated.getUserProject()).hasValue("proj-b");
+    assertThat(updated.getGcsReadOptions().getUserProjectId()).isEmpty();
+    assertThat(updated.getGcsWriteOptions().getUserProject()).isEmpty();
   }
 
   @Test
-  void toBuilder_withNewUserProject_updatesInheritedWriteUserProject() {
-    GcsClientOptions original = GcsClientOptions.builder().setUserProject("proj-a").build();
-
-    GcsClientOptions updated = original.toBuilder().setUserProject("proj-b").build();
-
-    assertThat(updated.getGcsWriteOptions().getUserProject()).hasValue("proj-b");
-  }
-
-  @Test
-  void toBuilder_withNewUserProjectOnMapOptions_updatesInheritedReadUserProject() {
+  void toBuilder_withNewUserProjectOnMapOptions_leavesNoStaleChannelUserProject() {
     GcsClientOptions original =
         GcsClientOptions.createFromOptions(ImmutableMap.of("gcs.user-project", "proj-a"), "gcs.");
 
     GcsClientOptions updated = original.toBuilder().setUserProject("proj-b").build();
 
-    assertThat(updated.getGcsReadOptions().getUserProjectId()).hasValue("proj-b");
+    assertThat(updated.getUserProject()).hasValue("proj-b");
+    assertThat(updated.getGcsReadOptions().getUserProjectId()).isEmpty();
+    assertThat(updated.getGcsWriteOptions().getUserProject()).isEmpty();
   }
 
   @Test
@@ -714,20 +690,20 @@ class GcsClientOptionsTest {
   }
 
   @Test
-  void toBuilder_withReadUserProjectEqualToPreviousClientProject_treatsItAsInherited() {
-    GcsClientOptions original = GcsClientOptions.builder().setUserProject("proj-a").build();
-
-    GcsClientOptions updated =
-        original.toBuilder()
-            .setUserProject("proj-b")
+  void toBuilder_withNewUserProject_keepsReadUserProjectEqualToPreviousClientProject() {
+    GcsClientOptions original =
+        GcsClientOptions.builder()
+            .setUserProject("proj-a")
             .setGcsReadOptions(GcsReadOptions.builder().setUserProjectId("proj-a").build())
             .build();
 
-    assertThat(updated.getGcsReadOptions().getUserProjectId()).hasValue("proj-b");
+    GcsClientOptions updated = original.toBuilder().setUserProject("proj-b").build();
+
+    assertThat(updated.getGcsReadOptions().getUserProjectId()).hasValue("proj-a");
   }
 
   @Test
-  void builder_withReadOptionsCopiedFromOtherOptions_keepsCopiedProjectAsOverride() {
+  void builder_withReadOptionsCopiedFromOtherOptions_doesNotCopyClientUserProject() {
     GcsClientOptions other = GcsClientOptions.builder().setUserProject("proj-a").build();
 
     GcsClientOptions options =
@@ -736,16 +712,16 @@ class GcsClientOptionsTest {
             .setGcsReadOptions(other.getGcsReadOptions())
             .build();
 
-    assertThat(options.getGcsReadOptions().getUserProjectId()).hasValue("proj-a");
+    assertThat(options.getGcsReadOptions().getUserProjectId()).isEmpty();
   }
 
   @Test
-  void toBuilder_withBlankUserProject_clearsInheritedReadUserProject() {
+  void toBuilder_withBlankUserProject_clearsClientUserProject() {
     GcsClientOptions original = GcsClientOptions.builder().setUserProject("proj-a").build();
 
     GcsClientOptions updated = original.toBuilder().setUserProject("   ").build();
 
-    assertThat(updated.getGcsReadOptions().getUserProjectId()).isEmpty();
+    assertThat(updated.getUserProject()).isEmpty();
   }
 
   @Test
@@ -764,25 +740,13 @@ class GcsClientOptionsTest {
   }
 
   @Test
-  void toBuilder_withReadOptionsCopiedFromViewAndNewUserProject_inheritsNewUserProject() {
-    GcsClientOptions original = GcsClientOptions.builder().setUserProject("proj-a").build();
-    GcsReadOptions copiedReadOptions =
-        original.getGcsReadOptions().toBuilder().setFooterPrefetchEnabled(false).build();
-
-    GcsClientOptions updated =
-        original.toBuilder().setGcsReadOptions(copiedReadOptions).setUserProject("proj-b").build();
-
-    assertThat(updated.getGcsReadOptions().getUserProjectId()).hasValue("proj-b");
-  }
-
-  @Test
-  void build_calledTwiceOnSameBuilder_appliesLatestUserProjectToReadOptions() {
+  void build_calledTwiceOnSameBuilder_appliesLatestUserProject() {
     GcsClientOptions.Builder builder = GcsClientOptions.builder().setUserProject("proj-a");
     GcsClientOptions unused = builder.build();
 
     GcsClientOptions rebuilt = builder.setUserProject("proj-b").build();
 
-    assertThat(rebuilt.getGcsReadOptions().getUserProjectId()).hasValue("proj-b");
+    assertThat(rebuilt.getUserProject()).hasValue("proj-b");
   }
 
   @ParameterizedTest
@@ -808,14 +772,14 @@ class GcsClientOptionsTest {
   }
 
   @Test
-  void createFromOptions_withPaddedUserProject_trimsConsistentlyAcrossAllOptions() {
+  void createFromOptions_withPaddedUserProject_setsTrimmedClientUserProjectOnly() {
     GcsClientOptions options =
         GcsClientOptions.createFromOptions(
             ImmutableMap.of("gcs.user-project", "  billing-proj  "), "gcs.");
 
     assertThat(options.getUserProject()).hasValue("billing-proj");
-    assertThat(options.getGcsReadOptions().getUserProjectId()).hasValue("billing-proj");
-    assertThat(options.getGcsWriteOptions().getUserProject()).hasValue("billing-proj");
+    assertThat(options.getGcsReadOptions().getUserProjectId()).isEmpty();
+    assertThat(options.getGcsWriteOptions().getUserProject()).isEmpty();
   }
 
   @Test

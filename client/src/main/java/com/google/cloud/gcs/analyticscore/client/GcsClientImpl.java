@@ -283,10 +283,7 @@ class GcsClientImpl implements GcsClient {
     checkNotNull(readOptions, "readOptions should not be null");
     GcsReadOptions resolvedReadOptions = resolveReadOptions(readOptions);
     Optional<String> readUserProject = resolvedReadOptions.getUserProjectId();
-    ItemInfoProvider itemInfoProvider =
-        readUserProject.equals(getUserProject())
-            ? this::getGcsItemInfo
-            : id -> getGcsItemInfo(id, readUserProject);
+    ItemInfoProvider itemInfoProvider = id -> getGcsItemInfo(id, readUserProject);
     if (clientOptions.isBidiEnabled()) {
       return new GcsBidiReadChannel(
           storage,
@@ -342,12 +339,7 @@ class GcsClientImpl implements GcsClient {
         .getContentGeneration()
         .map(Storage.BlobSourceOption::generationMatch)
         .ifPresent(sourceOptions::add);
-    clientOptions
-        .getGcsWriteOptions()
-        .getUserProject()
-        .or(() -> clientOptions.getGcsReadOptions().getUserProjectId())
-        .map(Storage.BlobSourceOption::userProject)
-        .ifPresent(sourceOptions::add);
+    resolveUserProject().map(Storage.BlobSourceOption::userProject).ifPresent(sourceOptions::add);
     List<Storage.BlobTargetOption> targetOptions = new ArrayList<>();
     dstId
         .getContentGeneration()
@@ -966,12 +958,12 @@ class GcsClientImpl implements GcsClient {
           == GcsExceptionUtil.ErrorType.ACCESS_DENIED) {
         if (userProject.isPresent()) {
           LOG.warn(
-              "Access to bucket {} with user project {} is denied ({}), HNS and RAPID features"
-                  + " will be disabled. Check that user-project is correct and that the caller has"
-                  + " serviceusage.services.use on it.",
+              "Access to bucket {} is denied ({}), HNS and RAPID features will be disabled. Check"
+                  + " that the caller has storage.buckets.get on the bucket and"
+                  + " serviceusage.services.use on user project {}.",
               bucketName,
-              userProject.get(),
-              storageException.getCode());
+              storageException.getCode(),
+              userProject.get());
         } else {
           LOG.warn(
               "Access to bucket {} is denied ({}), HNS and RAPID features will be disabled",
@@ -1737,12 +1729,13 @@ class GcsClientImpl implements GcsClient {
     }
   }
 
-  // TODO: Use the client-level user project (GcsClientOptions#getUserProject) once it is
-  // available, so deletes are billed like every other request.
+  /**
+   * Returns the user project for move and delete requests: the client-level project, else the
+   * project of the write options, else the project of the read options.
+   */
   private Optional<String> resolveUserProject() {
-    return clientOptions
-        .getGcsWriteOptions()
-        .getUserProject()
+    return getUserProject()
+        .or(() -> clientOptions.getGcsWriteOptions().getUserProject())
         .or(() -> clientOptions.getGcsReadOptions().getUserProjectId());
   }
 

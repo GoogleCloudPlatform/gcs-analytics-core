@@ -112,7 +112,19 @@ import com.google.storage.control.v2.RenameFolderMetadata;
 import com.google.storage.control.v2.RenameFolderRequest;
 import com.google.storage.control.v2.StorageControlClient;
 import com.google.storage.control.v2.StorageControlSettings;
+import com.google.storage.v2.GetObjectRequest;
+import com.google.storage.v2.StorageGrpc;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.grpc.Metadata;
+import io.grpc.Server;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
+import io.grpc.ServerInterceptors;
+import io.grpc.Status;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.stub.StreamObserver;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -120,6 +132,7 @@ import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.WritableByteChannel;
@@ -150,6 +163,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
@@ -1823,11 +1837,18 @@ class GcsClientImplTest {
 
   /** Starts a local HTTP server that records each request line and answers 404 Not Found. */
   private static HttpServer startNotFoundServer(List<String> requests) throws IOException {
+    return startNotFoundServer(
+        exchange -> requests.add(exchange.getRequestMethod() + " " + exchange.getRequestURI()));
+  }
+
+  /** Starts a local HTTP server that passes each request to {@code recorder} and answers 404. */
+  private static HttpServer startNotFoundServer(Consumer<HttpExchange> recorder)
+      throws IOException {
     HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
     server.createContext(
         "/",
         exchange -> {
-          requests.add(exchange.getRequestMethod() + " " + exchange.getRequestURI());
+          recorder.accept(exchange);
           byte[] body = "{\"error\":{\"code\":404,\"message\":\"Not Found\"}}".getBytes(UTF_8);
           exchange.getResponseHeaders().add("Content-Type", "application/json");
           exchange.sendResponseHeaders(404, body.length);
@@ -4526,6 +4547,27 @@ class GcsClientImplTest {
                 .build());
   }
 
+  @Test
+  void moveObject_clientAndWriteUserProject_sendsClientUserProject() throws IOException {
+    Storage mockStorage = moveObjectMockStorage();
+    GcsClientOptions clientOptions =
+        TEST_GCS_CLIENT_OPTIONS.toBuilder()
+            .setUserProject("client-project")
+            .setGcsWriteOptions(GcsWriteOptions.builder().setUserProject("write-project").build())
+            .build();
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage, clientOptions);
+
+    clientWithMock.moveObject(moveObjectId("src"), moveObjectId("dst"));
+
+    assertThat(moveObjectCapturedRequest(mockStorage))
+        .isEqualTo(
+            Storage.MoveBlobRequest.newBuilder()
+                .setSource(BlobId.of(TEST_BUCKET, "src"))
+                .setTarget(BlobId.of(TEST_BUCKET, "dst"))
+                .setSourceOptions(Storage.BlobSourceOption.userProject("client-project"))
+                .build());
+  }
+
   private static Stream<Arguments> moveObjectInvalidArgumentCases() {
     GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
     GcsItemId otherBucketDstId =
@@ -6949,6 +6991,25 @@ class GcsClientImplTest {
   }
 
   @Test
+  void deleteObject_clientAndWriteUserProject_prefersClientUserProject() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(true);
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setUserProject("client-proj")
+            .setGcsWriteOptions(GcsWriteOptions.builder().setUserProject("write-proj").build())
+            .build();
+
+    createClientWithMockStorage(mockStorage, options).deleteObject(TEST_ITEM_ID);
+
+    verify(mockStorage)
+        .delete(
+            BlobId.of(TEST_BUCKET, TEST_OBJECT),
+            Storage.BlobSourceOption.userProject("client-proj"));
+  }
+
+  @Test
   void deleteObject_noGenerationOrUserProject_passesNoOptions() throws IOException {
     Storage mockStorage = mock(Storage.class);
     when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
@@ -7843,6 +7904,24 @@ class GcsClientImplTest {
   }
 
   @Test
+  void deleteBucket_clientAndReadUserProject_forwardsClientUserProject() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.delete(eq(TEST_BUCKET_NAME), any(Storage.BucketSourceOption[].class)))
+        .thenReturn(true);
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setUserProject("client-proj")
+            .setGcsReadOptions(GcsReadOptions.builder().setUserProjectId("read-proj").build())
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    client.deleteBucket(GcsItemId.builder().setBucketName(TEST_BUCKET_NAME).build());
+
+    verify(mockStorage)
+        .delete(TEST_BUCKET_NAME, Storage.BucketSourceOption.userProject("client-proj"));
+  }
+
+  @Test
   void deleteBucket_noUserProject_passesNoOptions() throws IOException {
     Storage mockStorage = mock(Storage.class);
     when(mockStorage.delete(eq(TEST_BUCKET_NAME), any(Storage.BucketSourceOption[].class)))
@@ -8198,6 +8277,144 @@ class GcsClientImplTest {
     } finally {
       client.close();
     }
+  }
+
+  @Test
+  void createStorage_httpCredentialsWithQuotaProject_sendsOnlyClientUserProject()
+      throws IOException {
+    List<List<String>> userProjectHeaders = new CopyOnWriteArrayList<>();
+    HttpServer server =
+        startNotFoundServer(
+            exchange -> {
+              List<String> values = exchange.getRequestHeaders().get("x-goog-user-project");
+              userProjectHeaders.add(
+                  values == null ? ImmutableList.of() : ImmutableList.copyOf(values));
+            });
+    try {
+      GcsClientOptions options =
+          GcsClientOptions.builder()
+              .setProjectId(TEST_PROJECT)
+              .setUserProject("client-project")
+              .setServiceHost("http://localhost:" + server.getAddress().getPort())
+              .build();
+      GcsClientImpl client =
+          new GcsClientImpl(
+              credentialsWithQuotaProject("credential-project"),
+              options,
+              executorServiceSupplier,
+              telemetry,
+              newBucketPropertiesCache());
+      try {
+        client.storage.get(BlobId.of(TEST_BUCKET, TEST_OBJECT));
+      } finally {
+        client.close();
+      }
+
+      assertThat(userProjectHeaders).containsExactly(ImmutableList.of("client-project"));
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  @Test
+  void createStorage_grpcCredentialsWithQuotaProject_sendsOnlyClientUserProject()
+      throws IOException {
+    List<List<String>> userProjectHeaders = new CopyOnWriteArrayList<>();
+    Server server = startNotFoundGrpcServer(userProjectHeaders);
+    try {
+      GcsClientOptions options =
+          GcsClientOptions.builder()
+              .setProjectId(TEST_PROJECT)
+              .setUserProject("client-project")
+              .setProtocol(GcsClientOptions.Protocol.GRPC)
+              .setServiceHost("http://localhost:" + server.getPort())
+              .build();
+      GcsClientImpl client =
+          new GcsClientImpl(
+              credentialsWithQuotaProject("credential-project"),
+              options,
+              executorServiceSupplier,
+              telemetry,
+              newBucketPropertiesCache());
+      try {
+        client.storage.get(BlobId.of(TEST_BUCKET, TEST_OBJECT));
+      } finally {
+        client.close();
+      }
+
+      assertThat(userProjectHeaders).containsExactly(ImmutableList.of("client-project"));
+    } finally {
+      server.shutdownNow();
+    }
+  }
+
+  /**
+   * Returns credentials that send a quota project in their request metadata, as user credentials
+   * with a {@code quota_project_id} and impersonated credentials do.
+   */
+  private static Credentials credentialsWithQuotaProject(String quotaProject) {
+    Map<String, List<String>> requestMetadata =
+        ImmutableMap.of(
+            "Authorization", ImmutableList.of("Bearer test-token"),
+            "x-goog-user-project", ImmutableList.of(quotaProject));
+    return new Credentials() {
+      @Override
+      public String getAuthenticationType() {
+        return "OAuth2";
+      }
+
+      @Override
+      public Map<String, List<String>> getRequestMetadata(URI uri) {
+        return requestMetadata;
+      }
+
+      @Override
+      public boolean hasRequestMetadata() {
+        return true;
+      }
+
+      @Override
+      public boolean hasRequestMetadataOnly() {
+        return true;
+      }
+
+      @Override
+      public void refresh() {}
+    };
+  }
+
+  /**
+   * Starts a local gRPC server that records the {@code x-goog-user-project} values of each request
+   * and answers object lookups with NOT_FOUND.
+   */
+  private static Server startNotFoundGrpcServer(List<List<String>> userProjectHeaders)
+      throws IOException {
+    Metadata.Key<String> userProjectKey =
+        Metadata.Key.of("x-goog-user-project", Metadata.ASCII_STRING_MARSHALLER);
+    ServerInterceptor recorder =
+        new ServerInterceptor() {
+          @Override
+          public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+              ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+            Iterable<String> values = headers.getAll(userProjectKey);
+            userProjectHeaders.add(
+                values == null ? ImmutableList.of() : ImmutableList.copyOf(values));
+            return next.startCall(call, headers);
+          }
+        };
+    StorageGrpc.StorageImplBase service =
+        new StorageGrpc.StorageImplBase() {
+          @Override
+          public void getObject(
+              GetObjectRequest request,
+              StreamObserver<com.google.storage.v2.Object> responseObserver) {
+            responseObserver.onError(Status.NOT_FOUND.asRuntimeException());
+          }
+        };
+    return NettyServerBuilder.forAddress(new InetSocketAddress("localhost", 0))
+        .addService(ServerInterceptors.intercept(service, recorder))
+        .build()
+        .start();
   }
 
   @Test
@@ -9014,6 +9231,26 @@ class GcsClientImplTest {
     return Stream.of(
         Arguments.of("read-proj", "write-proj", "read-proj"),
         Arguments.of(null, "write-proj", "write-proj"));
+  }
+
+  @Test
+  void listObjectsPage_clientAndReadUserProject_forwardsClientUserProject() throws IOException {
+    Storage mockStorage = createMockStorageWithBlobs(TEST_BUCKET_NAME);
+    GcsClientOptions clientOpts =
+        TEST_GCS_CLIENT_OPTIONS.toBuilder()
+            .setUserProject("client-proj")
+            .setGcsReadOptions(GcsReadOptions.builder().setUserProjectId("read-proj").build())
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, clientOpts);
+    ArgumentCaptor<BlobListOption[]> captor = ArgumentCaptor.forClass(BlobListOption[].class);
+
+    client.listObjectsPage(TEST_DIR_ITEM_ID, GcsListOptions.EMPTINESS_CHECK_FLAT);
+
+    verify(mockStorage).list(eq(TEST_BUCKET_NAME), captor.capture());
+    assertThat(Arrays.asList(captor.getValue()))
+        .contains(BlobListOption.userProject("client-proj"));
+    assertThat(Arrays.asList(captor.getValue()))
+        .doesNotContain(BlobListOption.userProject("read-proj"));
   }
 
   @Test
