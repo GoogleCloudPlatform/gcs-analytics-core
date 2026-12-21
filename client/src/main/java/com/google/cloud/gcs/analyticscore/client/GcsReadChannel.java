@@ -30,6 +30,7 @@ import com.google.cloud.storage.Storage;
 import com.google.common.base.Supplier;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import java.io.EOFException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -310,6 +311,15 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     submitVectoredRanges(ranges, allocate, /* prefetch= */ true);
   }
 
+  @Override
+  public void promotePrefetch(GcsObjectRange range) {
+    checkNotNull(range, "range cannot be null");
+    ExecutorService executorService = executorServiceSupplier.get();
+    if (executorService instanceof PrioritizedReadExecutorService) {
+      ((PrioritizedReadExecutorService) executorService).promote(range.getByteBufferFuture());
+    }
+  }
+
   private void submitVectoredRanges(
       List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate, boolean prefetch) {
     GcsAnalyticsCoreTelemetryConstants.Operation operationType =
@@ -336,10 +346,24 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     for (GcsObjectCombinedRange combinedRange : combinedRanges) {
       CombinedRangeReadTask task = new CombinedRangeReadTask(combinedRange, allocate, operation);
       try {
-        executorService.execute(task);
+        submitCombinedRangeTask(executorService, task, combinedRange, prefetch);
       } catch (RejectedExecutionException e) {
         task.abort(e);
       }
+    }
+  }
+
+  private static void submitCombinedRangeTask(
+      ExecutorService executorService,
+      CombinedRangeReadTask task,
+      GcsObjectCombinedRange combinedRange,
+      boolean prefetch) {
+    if (prefetch && executorService instanceof PrioritizedReadExecutorService) {
+      GcsObjectRange range = Iterables.getOnlyElement(combinedRange.getUnderlyingRanges());
+      ((PrioritizedReadExecutorService) executorService)
+          .submitLowPriority(task, range.getByteBufferFuture());
+    } else {
+      executorService.execute(task);
     }
   }
 

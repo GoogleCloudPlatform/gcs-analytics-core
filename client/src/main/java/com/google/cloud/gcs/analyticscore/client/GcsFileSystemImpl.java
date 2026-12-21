@@ -1372,18 +1372,31 @@ public class GcsFileSystemImpl implements GcsFileSystem {
 
   @VisibleForTesting
   Supplier<ExecutorService> initializeReadExecutionServiceSupplier() {
+    boolean usePrioritizedExecutor =
+        fileSystemOptions.getGcsPrefetchOptions().isEnabled()
+            && !fileSystemOptions.getGcsClientOptions().isBidiEnabled();
+    int readThreadCount = fileSystemOptions.getReadThreadCount();
     return Suppliers.memoize(
-        () ->
-            new ThreadPoolExecutor(
-                fileSystemOptions.getReadThreadCount(),
-                fileSystemOptions.getReadThreadCount(),
-                0L,
-                TimeUnit.MILLISECONDS,
-                new LinkedBlockingQueue<Runnable>(),
-                new ThreadFactoryBuilder()
-                    .setNameFormat("gcs-filesystem-range-pool-%d")
-                    .setDaemon(true)
-                    .build()));
+        () -> {
+          ThreadPoolExecutor readThreadPool = createReadThreadPool(readThreadCount);
+          return usePrioritizedExecutor
+              ? new PrioritizedReadExecutorService(readThreadPool)
+              : readThreadPool;
+        });
+  }
+
+  static ThreadPoolExecutor createReadThreadPool(int threadCount) {
+    checkArgument(threadCount > 0, "threadCount must be positive: %s", threadCount);
+    return new ThreadPoolExecutor(
+        threadCount,
+        threadCount,
+        0L,
+        TimeUnit.MILLISECONDS,
+        new LinkedBlockingQueue<>(),
+        new ThreadFactoryBuilder()
+            .setNameFormat("gcs-filesystem-range-pool-%d")
+            .setDaemon(true)
+            .build());
   }
 
   @VisibleForTesting

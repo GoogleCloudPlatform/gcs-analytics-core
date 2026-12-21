@@ -194,6 +194,27 @@ class GcsBidiReadChannelTest {
   }
 
   @Test
+  void promotePrefetch_validRange_isNoOpWithoutAccessingExecutor() throws Exception {
+    @SuppressWarnings("unchecked")
+    Supplier<ExecutorService> unusedExecutorSupplier = mock(Supplier.class);
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
+    GcsObjectRange range = newRange(/* offset= */ 0, /* length= */ 10);
+
+    try (GcsBidiReadChannel bidiChannel =
+        new GcsBidiReadChannel(storage, itemId, readOptions, unusedExecutorSupplier, telemetry)) {
+      bidiChannel.promotePrefetch(range);
+    }
+
+    verifyNoInteractions(unusedExecutorSupplier);
+    assertThat(range.getByteBufferFuture().isDone()).isFalse();
+  }
+
+  @Test
+  void promotePrefetch_nullRange_throwsNullPointerException() {
+    assertThrows(NullPointerException.class, () -> reader.promotePrefetch(null));
+  }
+
+  @Test
   void readVectored_failure_completesExceptionally() throws Exception {
     GcsObjectRange range =
         GcsObjectRange.builder()
