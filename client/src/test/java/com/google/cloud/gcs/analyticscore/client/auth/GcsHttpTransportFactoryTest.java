@@ -32,6 +32,7 @@ import com.google.api.client.http.HttpResponse;
 import com.google.api.client.http.HttpTransport;
 import com.google.api.client.http.javanet.ConnectionFactory;
 import com.google.api.client.http.javanet.NetHttpTransport;
+import com.google.auth.oauth2.ComputeEngineCredentials;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsHttpTransportFactory.KeepAliveSslSocketFactory;
 import com.google.cloud.gcs.analyticscore.common.RedactedString;
 import java.io.BufferedReader;
@@ -810,6 +811,33 @@ class GcsHttpTransportFactoryTest {
     assertThat(thrown).hasCauseThat().isInstanceOf(UnsupportedOperationException.class);
     verify(unsupportedConnection).disconnect();
     assertThat(Authenticator.getDefault()).isSameInstanceAs(sentinelAuthenticator);
+  }
+
+  @Test
+  void createMetadataServerBypassConnectionFactory_metadataServerUrl_skipsProxyConnectionFactory()
+      throws IOException {
+    HttpURLConnection proxyConnection = mock(HttpURLConnection.class);
+    ConnectionFactory connectionFactory =
+        GcsHttpTransportFactory.createMetadataServerBypassConnectionFactory(url -> proxyConnection);
+
+    HttpURLConnection connection =
+        connectionFactory.openConnection(
+            new URL(ComputeEngineCredentials.getMetadataServerUrl() + "/computeMetadata/v1/"));
+
+    assertThat(connection).isNotSameInstanceAs(proxyConnection);
+  }
+
+  @Test
+  void createMetadataServerBypassConnectionFactory_otherUrl_usesProxyConnectionFactory()
+      throws IOException {
+    HttpURLConnection proxyConnection = mock(HttpURLConnection.class);
+    ConnectionFactory connectionFactory =
+        GcsHttpTransportFactory.createMetadataServerBypassConnectionFactory(url -> proxyConnection);
+
+    HttpURLConnection connection =
+        connectionFactory.openConnection(new URL("https://oauth2.googleapis.com/token"));
+
+    assertThat(connection).isSameInstanceAs(proxyConnection);
   }
 
   @Test

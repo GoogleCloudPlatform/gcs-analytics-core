@@ -24,6 +24,7 @@ import com.google.api.client.http.HttpTransport;
 import com.google.api.client.http.javanet.ConnectionFactory;
 import com.google.api.client.http.javanet.DefaultConnectionFactory;
 import com.google.api.client.http.javanet.NetHttpTransport;
+import com.google.auth.oauth2.ComputeEngineCredentials;
 import com.google.auto.value.AutoValue;
 import com.google.cloud.gcs.analyticscore.common.RedactedString;
 import com.google.common.annotations.VisibleForTesting;
@@ -72,7 +73,8 @@ final class GcsHttpTransportFactory {
    * Creates an {@link HttpTransport} configured according to the provided {@link GcsAuthOptions}.
    *
    * <p>The proxy is always reached over plain HTTP. Only plain HTTP ({@code http://}) or schemeless
-   * ({@code hostname:port}) proxy addresses are accepted.
+   * ({@code hostname:port}) proxy addresses are accepted. Requests to the Compute Engine metadata
+   * server never use the proxy.
    *
    * <p>When proxy credentials are configured in {@code options}, they are attached per transport
    * instance via {@link HttpURLConnection#setAuthenticator(Authenticator)} rather than modifying
@@ -174,15 +176,38 @@ final class GcsHttpTransportFactory {
               + " and any per-transport proxy credentials.",
           SHOULD_USE_PROXY_PROPERTY);
     }
-    if (proxyAuthenticator != null) {
+    if (proxy != null) {
+      ConnectionFactory proxyConnectionFactory = new DefaultConnectionFactory(proxy);
+      if (proxyAuthenticator != null) {
+        proxyConnectionFactory =
+            createProxyConnectionFactory(proxyConnectionFactory, proxyAuthenticator);
+      }
       // Do not also call builder.setProxy(proxy): NetHttpTransport.Builder.build() ignores
       // connectionFactory whenever builder.proxy is non-null.
       builder.setConnectionFactory(
-          createProxyConnectionFactory(new DefaultConnectionFactory(proxy), proxyAuthenticator));
-    } else {
-      builder.setProxy(proxy);
+          createMetadataServerBypassConnectionFactory(proxyConnectionFactory));
     }
     return builder;
+  }
+
+  /**
+   * Returns a factory that connects to the Compute Engine metadata server directly and uses {@code
+   * proxyConnectionFactory} for every other server.
+   *
+   * <p>The metadata server is reached over plain HTTP, so the access token it returns must not
+   * cross the proxy. The server is the one the auth library uses, which the {@code
+   * GCE_METADATA_HOST} environment variable can change.
+   */
+  @VisibleForTesting
+  static ConnectionFactory createMetadataServerBypassConnectionFactory(
+      ConnectionFactory proxyConnectionFactory) {
+    checkNotNull(proxyConnectionFactory, "proxyConnectionFactory cannot be null");
+    String metadataServerUrl = ComputeEngineCredentials.getMetadataServerUrl();
+    ConnectionFactory directConnectionFactory = new DefaultConnectionFactory(Proxy.NO_PROXY);
+    return url ->
+        metadataServerUrl.equalsIgnoreCase(url.getProtocol() + "://" + url.getAuthority())
+            ? directConnectionFactory.openConnection(url)
+            : proxyConnectionFactory.openConnection(url);
   }
 
   @VisibleForTesting
