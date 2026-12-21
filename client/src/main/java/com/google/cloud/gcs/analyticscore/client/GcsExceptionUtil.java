@@ -117,12 +117,16 @@ class GcsExceptionUtil {
   /**
    * Translates a generic Exception, deciding between overwrite and no-overwrite scenarios based on
    * the provided GcsWriteOptions.
+   *
+   * <p>The returned exception holds no resumable upload id: see {@link
+   * UploadIdRedactor#redact(Exception)}.
    */
   static IOException translateWriteException(
       Exception e, String context, BlobId blobId, long position, GcsWriteOptions writeOptions) {
+    Exception redacted = UploadIdRedactor.redact(e);
     boolean overwrite =
         Optional.ofNullable(writeOptions).map(GcsWriteOptions::isOverwriteExisting).orElse(true);
-    return getStorageException(e)
+    return getStorageException(redacted)
         .map(
             se -> {
               ErrorType errorType = getErrorType(se);
@@ -136,7 +140,7 @@ class GcsExceptionUtil {
               }
               return translateCommon(se, context, blobId, position, errorType);
             })
-        .orElseGet(() -> translateGenericException(e, context, blobId, position));
+        .orElseGet(() -> translateGenericException(redacted, context, blobId, position));
   }
 
   /** Core helper containing shared translation logic. */

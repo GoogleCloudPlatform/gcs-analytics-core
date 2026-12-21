@@ -19,6 +19,8 @@ package com.google.cloud.gcs.analyticscore.client;
 import static com.google.cloud.gcs.analyticscore.client.GcsExceptionUtil.ErrorType;
 import static com.google.common.truth.Truth.assertThat;
 
+import com.google.api.client.http.HttpHeaders;
+import com.google.api.client.http.HttpResponseException;
 import com.google.api.gax.rpc.AlreadyExistsException;
 import com.google.api.gax.rpc.FailedPreconditionException;
 import com.google.api.gax.rpc.NotFoundException;
@@ -26,6 +28,7 @@ import com.google.api.gax.rpc.PermissionDeniedException;
 import com.google.api.gax.rpc.UnauthenticatedException;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.StorageException;
+import com.google.common.base.Throwables;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
@@ -47,6 +50,12 @@ class GcsExceptionUtilTest {
   private static final String BUCKET = "test-bucket";
   private static final String NAME = "test-object";
   private static final long POSITION = 100L;
+  private static final String UPLOAD_ID = "FAKE_Upload-Id_123";
+  private static final String UPLOAD_ID_DIGEST = "sha256:83ed9a486b7a5b29";
+  private static final String UPLOAD_SESSION_URL =
+      "https://storage.googleapis.com/upload/storage/v1/b/test-bucket/o?name=test-object"
+          + "&uploadType=resumable&upload_id="
+          + UPLOAD_ID;
 
   @Test
   void getErrorType_404_returnsNotFound() {
@@ -398,6 +407,137 @@ class GcsExceptionUtilTest {
             String.format(
                 "Error during %s to GCS for gs://%s/%s at position %d",
                 CONTEXT, BUCKET, NAME, POSITION));
+  }
+
+  @ParameterizedTest
+  @MethodSource("uploadFailuresWithUploadId")
+  void translateWriteException_uploadFailure_hasNoRawUploadIdInExceptionChain(
+      StorageException uploadFailure) {
+    IOException exception = translateWriteException(uploadFailure);
+
+    assertThat(Throwables.getStackTraceAsString(exception)).doesNotContain(UPLOAD_ID);
+  }
+
+  @ParameterizedTest
+  @MethodSource("uploadFailuresWithUploadId")
+  void translateWriteException_uploadFailure_reportsUploadIdDigest(StorageException uploadFailure) {
+    IOException exception = translateWriteException(uploadFailure);
+
+    assertThat(Throwables.getStackTraceAsString(exception)).contains(UPLOAD_ID_DIGEST);
+  }
+
+  @ParameterizedTest
+  @MethodSource("uploadFailuresWithUploadId")
+  void translateWriteException_uploadFailure_keepsStorageExceptionCauseWithSameCode(
+      StorageException uploadFailure) {
+    IOException exception = translateWriteException(uploadFailure);
+
+    assertThat(GcsExceptionUtil.getStorageException(exception).map(StorageException::getCode))
+        .hasValue(uploadFailure.getCode());
+  }
+
+  @ParameterizedTest
+  @MethodSource("uploadFailuresWithUploadId")
+  void translateWriteException_uploadFailure_keepsStorageExceptionReason(
+      StorageException uploadFailure) {
+    IOException exception = translateWriteException(uploadFailure);
+
+    assertThat(GcsExceptionUtil.getStorageException(exception).map(StorageException::getReason))
+        .isEqualTo(Optional.ofNullable(uploadFailure.getReason()));
+  }
+
+  @ParameterizedTest
+  @MethodSource("uploadFailuresWithUploadId")
+  void translateWriteException_uploadFailure_keepsStorageExceptionStackTrace(
+      StorageException uploadFailure) {
+    IOException exception = translateWriteException(uploadFailure);
+
+    assertThat(GcsExceptionUtil.getStorageException(exception).get().getStackTrace())
+        .isEqualTo(uploadFailure.getStackTrace());
+  }
+
+  @Test
+  void translateWriteException_accessDeniedUploadFailure_reportsUploadIdDigestInReason() {
+    IOException exception = translateWriteException(httpUploadFailure());
+
+    assertThat(((AccessDeniedException) exception).getReason())
+        .contains("upload_id=" + UPLOAD_ID_DIGEST);
+  }
+
+  @Test
+  void translateWriteException_uploadIdInSuppressedException_hasNoRawUploadIdInExceptionChain() {
+    StorageException uploadFailure = new StorageException(503, "Service Unavailable");
+    uploadFailure.addSuppressed(new IOException("PUT " + UPLOAD_SESSION_URL));
+
+    IOException exception = translateWriteException(uploadFailure);
+
+    assertThat(Throwables.getStackTraceAsString(exception)).doesNotContain(UPLOAD_ID);
+  }
+
+  @Test
+  void translateWriteException_ioExceptionWrappingUploadFailure_hasNoRawUploadIdInExceptionChain() {
+    IOException wrappedUploadFailure = new IOException("write failed", httpUploadFailure());
+
+    IOException exception = translateWriteException(wrappedUploadFailure);
+
+    assertThat(Throwables.getStackTraceAsString(exception)).doesNotContain(UPLOAD_ID);
+  }
+
+  @Test
+  void translateWriteException_ioExceptionWithUploadId_hasNoRawUploadIdInExceptionChain() {
+    IOException uploadFailure = new IOException("PUT " + UPLOAD_SESSION_URL);
+
+    IOException exception = translateWriteException(uploadFailure);
+
+    assertThat(Throwables.getStackTraceAsString(exception)).doesNotContain(UPLOAD_ID);
+  }
+
+  @Test
+  void translateWriteException_withoutUploadId_keepsOriginalStorageExceptionAsCause() {
+    StorageException se = new StorageException(503, "Service Unavailable");
+
+    IOException exception = translateWriteException(se);
+
+    assertThat(exception).hasCauseThat().isSameInstanceAs(se);
+  }
+
+  private static IOException translateWriteException(Exception e) {
+    return GcsExceptionUtil.translateWriteException(
+        e, CONTEXT, BlobId.of(BUCKET, NAME), POSITION, GcsWriteOptions.builder().build());
+  }
+
+  private static Stream<StorageException> uploadFailuresWithUploadId() {
+    return Stream.of(httpUploadFailure(), grpcUploadFailure());
+  }
+
+  /** Has the message layout that java-storage 2.69.0 builds for a failed HTTP resumable upload. */
+  private static StorageException httpUploadFailure() {
+    HttpResponseException cause =
+        new HttpResponseException.Builder(403, "Forbidden", new HttpHeaders())
+            .setMessage("403\nPUT " + UPLOAD_SESSION_URL + "\n{}")
+            .build();
+    return new StorageException(
+        403,
+        "403 \n\t|> PUT "
+            + UPLOAD_SESSION_URL
+            + "\n\t|> content-range: bytes 0-2/*\n\t|  \n\t|< HTTP/1.1 403"
+            + "\n\t|< x-guploader-uploadid: "
+            + UPLOAD_ID
+            + "\n\t|  ",
+        cause);
+  }
+
+  /** Has the message layout that java-storage 2.69.0 builds for a failed gRPC resumable upload. */
+  private static StorageException grpcUploadFailure() {
+    return new StorageException(
+        0,
+        "Client side data loss detected. Attempt to append to a upload session with an offset"
+            + " higher than the backend has\n\t|> [\n\t|> \tcom.google.storage.v2.WriteObjectRequest{"
+            + "\n\t|> \t\tupload_id: "
+            + UPLOAD_ID
+            + "\n\t|> \t\twrite_offset: 5\n\t|> \t}\n\t|> ]\n\t|  ",
+        "dataLoss",
+        null);
   }
 
   @Test
