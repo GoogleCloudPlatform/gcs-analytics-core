@@ -239,7 +239,7 @@ class GcsBidiReadChannel extends GcsReadChannel {
     BlobReadSession session;
     try {
       session = getBlobReadSession();
-    } catch (IOException | RuntimeException e) {
+    } catch (IOException | RuntimeException | Error e) {
       for (GcsObjectRange range : pendingRanges) {
         range.getByteBufferFuture().completeExceptionally(e);
       }
@@ -298,6 +298,9 @@ class GcsBidiReadChannel extends GcsReadChannel {
       throw new IOException("Thread interrupted while reading from stream", e);
     } catch (ExecutionException e) {
       Throwable cause = e.getCause();
+      if (cause instanceof Error) {
+        throw (Error) cause;
+      }
       if (cause instanceof StorageException && ((StorageException) cause).getCode() == 404) {
         throw new FileNotFoundException("Object not found during read: " + blobId);
       }
@@ -377,6 +380,9 @@ class GcsBidiReadChannel extends GcsReadChannel {
           throw new IOException("Failed to get BlobReadSession due to thread interruption", e);
         } catch (ExecutionException e) {
           Throwable cause = e.getCause();
+          if (cause instanceof Error) {
+            throw (Error) cause;
+          }
           if (cause instanceof StorageException && ((StorageException) cause).getCode() == 404) {
             throw new FileNotFoundException("Object not found: " + blobId);
           }
