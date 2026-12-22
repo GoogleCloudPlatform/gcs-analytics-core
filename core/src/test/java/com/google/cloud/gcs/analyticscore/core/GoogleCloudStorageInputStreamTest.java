@@ -65,7 +65,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -198,6 +200,22 @@ class GoogleCloudStorageInputStreamTest {
     stream.seek(0);
     readExactly(stream, PARQUET_MAGIC_BYTES);
     return readExactly(stream, fileSize - PARQUET_MAGIC_BYTES - PARQUET_TRAILER_BYTES);
+  }
+
+  private static OperationListener countDownOnPrefetchCacheHit(CountDownLatch cacheHit) {
+    return new OperationListener() {
+      @Override
+      public void onOperationStart(Operation operation) {}
+
+      @Override
+      public void onOperationEnd(Operation operation, Map<MetricKey, Long> metrics) {
+        for (MetricKey key : metrics.keySet()) {
+          if (key.getMetric() == GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_CACHE_HIT) {
+            cacheHit.countDown();
+          }
+        }
+      }
+    };
   }
 
   private static byte[] readFooterThenVectoredRange(
@@ -748,23 +766,26 @@ class GoogleCloudStorageInputStreamTest {
   }
 
   @Test
-  void readVectored_warmParquetFileWithPrefetchEnabled_servesFromPrefetchCache()
-      throws IOException {
+  void readVectored_warmParquetFileWithPrefetchEnabled_servesFromPrefetchCache() throws Exception {
     byte[] parquetBytes = readResource("/parquet/single_row_group.parquet");
     GcsItemId parquetItemId =
         GcsItemId.builder().setBucketName("test-bucket").setObjectName("data.parquet").build();
-    RecordingOperationListener listener = new RecordingOperationListener();
+    CountDownLatch cacheHit = new CountDownLatch(1);
+    boolean servedFromCache;
 
     try (GcsFileSystem prefetchFs =
         HermeticGcsFileSystem.create(
-            ImmutableMap.of(parquetItemId, parquetBytes), prefetchEnabledOptions(listener))) {
+            ImmutableMap.of(parquetItemId, parquetBytes),
+            prefetchEnabledOptions(countDownOnPrefetchCacheHit(cacheHit)))) {
       readFooterThenColumns(prefetchFs, parquetBytes.length);
       readFooterThenVectoredRange(
           prefetchFs, parquetBytes.length, PARQUET_MAGIC_BYTES, /* length= */ 16);
+      // A vectored hit is recorded just after the range's future completes, and closing the file
+      // system drops its listeners, so the test waits for the hit before closing.
+      servedFromCache = cacheHit.await(10, TimeUnit.SECONDS);
     }
 
-    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_CACHE_HIT))
-        .isGreaterThan(0L);
+    assertThat(servedFromCache).isTrue();
   }
 
   @Test
