@@ -48,8 +48,13 @@ import javax.annotation.Nullable;
  *
  * <p>During an upfront dictionary sweep across multiple row groups (as in parquet-mr and Iceberg),
  * data prefetching is capped to one pending row group ahead of the highest data-read row group so
- * unverified row groups do not flood the shared cache. A prefetched row group that the filter then
- * rejects still counts as pending, so it holds back later row groups until data is read.
+ * unverified row groups do not flood the shared cache. Only a dictionary read triggers it, and the
+ * sweep has none left once data is read, so such a reader gets the data of only the first row group
+ * it checks, even if the filter then rejects that row group.
+ *
+ * <p>The first single-buffer read that reaches the footer counts as a footer read, even if it also
+ * holds data pages. Some readers fetch a fixed-size tail of the file to get the footer, and that
+ * does not show which columns they need.
  *
  * <p>A reader may open one stream for the footer and another for the data of the same file. The
  * footer-only stream records a footer rejection, and the data stream replaces it on its first data
@@ -152,11 +157,12 @@ final class RowGroupPrefetchTracker {
       return;
     }
     long endOffset = LongMath.saturatedAdd(position, length);
+    if (!footerPrefetchEvaluated && endOffset > layout.getFooterStartOffset()) {
+      evaluateFooterTrigger();
+      return;
+    }
     ImmutableList<ParquetRowGroup> rowGroups = observeRange(position, endOffset);
     if (rowGroups.isEmpty()) {
-      if (endOffset > layout.getFooterStartOffset()) {
-        evaluateFooterTriggerOnce();
-      }
       return;
     }
     ParquetRowGroup firstRowGroup = rowGroups.get(0);
@@ -174,6 +180,9 @@ final class RowGroupPrefetchTracker {
     }
     Set<String> knownDictionaryColumns =
         accessHistory.getDictionaryColumns(layout.getSchemaFingerprint());
+    if (knownDictionaryColumns.isEmpty()) {
+      return;
+    }
     // Every dictionary read of the call is recorded before any prefetch is scheduled, so a page
     // that this call already reads is not prefetched.
     Set<Integer> triggeredRowGroups = new LinkedHashSet<>();
@@ -299,27 +308,19 @@ final class RowGroupPrefetchTracker {
     accessHistory.recordFileOutcome(layout.getSchemaFingerprint(), itemId, outcome);
   }
 
-  private void evaluateFooterTriggerOnce() {
-    if (footerPrefetchEvaluated) {
-      return;
-    }
+  private void evaluateFooterTrigger() {
     footerPrefetchEvaluated = true;
     if (!accessHistory.shouldSpeculateAtFooter(layout.getSchemaFingerprint())) {
       return;
     }
-    if (isUnfilteredSingleRowGroupFile()) {
-      prefetchRowGroup(0);
-    } else {
+    Set<String> knownDictionaryColumns =
+        accessHistory.getDictionaryColumns(layout.getSchemaFingerprint());
+    if (!knownDictionaryColumns.isEmpty()) {
       speculateDictionaryPagesFrom(
-          0,
-          accessHistory.getDictionaryColumns(layout.getSchemaFingerprint()),
-          /* columnsBeingRead= */ ImmutableSet.of());
+          0, knownDictionaryColumns, /* columnsBeingRead= */ ImmutableSet.of());
+    } else if (layout.getRowGroups().size() == 1) {
+      prefetchRowGroup(0);
     }
-  }
-
-  private boolean isUnfilteredSingleRowGroupFile() {
-    return layout.getRowGroups().size() == 1
-        && accessHistory.getDictionaryColumns(layout.getSchemaFingerprint()).isEmpty();
   }
 
   private Optional<ParquetColumnChunk> findKnownDictionaryChunk(

@@ -40,6 +40,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.IntFunction;
 import javax.annotation.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A {@link FormatOptimizer} that learns read columns per Parquet schema and prefetches dictionary
@@ -53,6 +55,7 @@ import javax.annotation.Nullable;
  */
 public final class PredictivePrefetchOptimizer implements FormatOptimizer {
 
+  private static final Logger LOG = LoggerFactory.getLogger(PredictivePrefetchOptimizer.class);
   private static final String PARQUET_EXTENSION = ".parquet";
   // The footer length and the closing magic, which end every Parquet file.
   private static final int PARQUET_TRAILER_BYTES = 8;
@@ -76,6 +79,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
   // read of its dictionary page still holds those bytes.
   private final List<Range<Long>> newlyScheduledRanges = new ArrayList<>();
   @Nullable private RowGroupPrefetchTracker tracker;
+  private boolean trackingFailureLogged;
 
   /**
    * Creates an optimizer backed by {@code bufferCache} and {@code accessHistory}, merging touching
@@ -123,13 +127,19 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
       return 0;
     }
     int requestedLength = dst.remaining();
-    if (tracker != null) {
-      tracker.onBeforeSingleRead(position, requestedLength);
-    }
+    runBestEffort(
+        () -> {
+          if (tracker != null) {
+            tracker.onBeforeSingleRead(position, requestedLength);
+          }
+        });
     int servedBytes = cacheStream.serveFromCache(position, dst);
     if (servedBytes > 0) {
-      ensureTrackerLoaded(source, readsFileTrailer(position, servedBytes));
-      observeSingleRead(position, servedBytes);
+      runBestEffort(
+          () -> {
+            ensureTrackerLoaded(source, readsFileTrailer(position, servedBytes));
+            observeSingleRead(position, servedBytes);
+          });
     } else if (requestedLength > 0 && expectsCachedByteAt(position)) {
       bufferCache.recordCacheMiss();
     }
@@ -155,7 +165,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     if (!registerWithCache(source)) {
       return ranges;
     }
-    ensureTrackerLoaded(source, /* readsFileTrailer= */ false);
+    runBestEffort(() -> ensureTrackerLoaded(source, /* readsFileTrailer= */ false));
     // A download that fails later runs the fallback on another thread, so it gets its own copy.
     ImmutableRangeSet<Long> expectedRanges = ImmutableRangeSet.copyOf(expectedCachedRanges);
     List<GcsObjectRange> unservedRanges =
@@ -167,9 +177,12 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
       recordCacheMisses(unservedRanges, expectedRanges);
       stopExpecting(ranges);
     }
-    if (tracker != null) {
-      tracker.onVectoredRead(ranges);
-    }
+    runBestEffort(
+        () -> {
+          if (tracker != null) {
+            tracker.onVectoredRead(ranges);
+          }
+        });
     expectNewlyScheduledRanges();
     return unservedRanges;
   }
@@ -182,6 +195,21 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     }
     if (tracker != null) {
       tracker.onClose();
+    }
+  }
+
+  /**
+   * Runs a step that only tracks the read or schedules prefetches, so its failure must not fail the
+   * read. Logs the first failure only, so a failure on every read does not flood the log.
+   */
+  private void runBestEffort(Runnable step) {
+    try {
+      step.run();
+    } catch (RuntimeException e) {
+      if (!trackingFailureLogged) {
+        trackingFailureLogged = true;
+        LOG.warn("Prefetch tracking failed; the read is not affected", e);
+      }
     }
   }
 

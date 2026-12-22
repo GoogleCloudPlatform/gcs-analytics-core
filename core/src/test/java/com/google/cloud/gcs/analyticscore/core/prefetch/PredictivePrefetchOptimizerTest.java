@@ -19,6 +19,9 @@ package com.google.cloud.gcs.analyticscore.core.prefetch;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -1415,6 +1418,37 @@ class PredictivePrefetchOptimizerTest {
   }
 
   @Test
+  void read_trackingFails_stillServesCachedBytes() throws IOException {
+    ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
+    accessHistory = spy(accessHistory);
+    optimizer = new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
+    prefetchIdChunkOnFooterRead();
+    failTracking();
+    ByteBuffer dst = ByteBuffer.allocate(16);
+
+    int served = optimizer.read(idChunk.getStartOffset(), dst, channel);
+
+    assertThat(served).isEqualTo(16);
+    assertThat(dst.array()).isEqualTo(slice(singleRowGroupBytes, idChunk.getStartOffset(), 16));
+  }
+
+  @Test
+  void readVectored_trackingFails_stillReturnsUnservedRanges() throws IOException {
+    accessHistory = spy(accessHistory);
+    optimizer = new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
+    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(ITEM_ID, cacheManager);
+    failTracking();
+    GcsObjectRange request =
+        rangeOf(columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN).getByteRange());
+
+    List<GcsObjectRange> unserved =
+        optimizer.readVectored(ImmutableList.of(request), ByteBuffer::allocate, channel);
+
+    assertThat(unserved).containsExactly(request);
+  }
+
+  @Test
   void onClose_footerOnlyStreamBeforeEachDataStream_keepsPrefetchingInDataStreams()
       throws IOException {
     ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
@@ -1467,6 +1501,12 @@ class PredictivePrefetchOptimizerTest {
     assertThat(channel.isHeld(chunkRange)).isTrue();
     channel.failHeldPrefetches(new IOException("prefetch failed"));
     return chunkRange;
+  }
+
+  private void failTracking() {
+    IllegalStateException failure = new IllegalStateException("tracking failed");
+    doThrow(failure).when(accessHistory).getDictionaryColumns(anyLong());
+    doThrow(failure).when(accessHistory).recordDataAccess(anyLong(), anyString());
   }
 
   private void waitForPrefetchOf(Range<Long> range) throws InterruptedException {

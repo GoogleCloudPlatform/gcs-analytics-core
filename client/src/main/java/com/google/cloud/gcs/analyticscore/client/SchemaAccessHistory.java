@@ -42,7 +42,10 @@ import org.slf4j.LoggerFactory;
  * FileFilterOutcome}: one measuring how often opened files move past the footer check, and one
  * measuring how often files that moved past the footer read data pages. Each gate stays open while
  * fewer than 2 files have been recorded or at least half passed. A file counts once in a window,
- * however many streams open it, and it counts as passed once any of those streams passed.
+ * however many streams open it, and it counts as passed once any of those streams passed. It keeps
+ * that result until 8 newer files push it out of the window. So if a schema has at most 8 files and
+ * each of them passed once, the gate stays open until {@link #invalidateAll()}, even if later
+ * queries on the same files filter out most of them.
  *
  * <p>The history currently keeps at most 1,024 schemas, and at most 256 data columns and 256
  * dictionary columns for each schema. Once a limit is reached, additional entries are ignored until

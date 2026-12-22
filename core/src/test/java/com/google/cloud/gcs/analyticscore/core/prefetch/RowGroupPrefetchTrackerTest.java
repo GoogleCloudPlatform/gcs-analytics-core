@@ -748,6 +748,33 @@ class RowGroupPrefetchTrackerTest {
   }
 
   @Test
+  void onSingleRead_tailReadHoldingDataPagesAndFooter_countsAsFooterRead() {
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    accessHistory.recordFileOutcome(
+        SCHEMA_FINGERPRINT,
+        itemId("other1.parquet"),
+        SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+
+    tracker.onSingleRead(380, 100);
+    tracker.onClose();
+
+    assertThat(scheduled)
+        .containsExactly(Range.closedOpen(150L, 170L), Range.closedOpen(350L, 370L))
+        .inOrder();
+    assertThat(accessHistory.getDataColumns(SCHEMA_FINGERPRINT)).isEmpty();
+    assertThat(accessHistory.shouldSpeculateAtFooter(SCHEMA_FINGERPRINT)).isFalse();
+  }
+
+  @Test
+  void onSingleRead_dataReadAfterTailRead_recordsDataColumn() {
+    tracker.onSingleRead(380, 100);
+
+    tracker.onSingleRead(420, 30);
+
+    assertThat(accessHistory.getDataColumns(SCHEMA_FINGERPRINT)).containsExactly("value");
+  }
+
+  @Test
   void onSingleRead_readEndingWhereTheFooterStarts_schedulesNothing() {
     RowGroupPrefetchTracker trackerWithIndexRegion = singleRowGroupTrackerWithFooterAt(800);
     accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
