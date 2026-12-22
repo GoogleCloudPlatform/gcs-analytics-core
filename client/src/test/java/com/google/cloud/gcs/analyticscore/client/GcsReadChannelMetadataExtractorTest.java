@@ -16,6 +16,7 @@
 package com.google.cloud.gcs.analyticscore.client;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.cloud.ReadChannel;
 import com.google.cloud.RestorableState;
@@ -408,6 +409,44 @@ class GcsReadChannelMetadataExtractorTest {
         GcsReadChannelMetadataExtractor.extract(channel);
 
     assertThat(metadata).isNull();
+  }
+
+  @Test
+  void extract_metadataAccessorThrowsError_propagatesError() {
+    LinkageError error = new LinkageError("missing class");
+    ReflectiveBlobInfoChannel channel = Mockito.mock(ReflectiveBlobInfoChannel.class);
+    Mockito.when(channel.getBlobInfo()).thenThrow(error);
+
+    LinkageError thrown =
+        assertThrows(LinkageError.class, () -> GcsReadChannelMetadataExtractor.extract(channel));
+
+    assertThat(thrown).isSameInstanceAs(error);
+  }
+
+  @Test
+  void extract_getterThrowsError_propagatesError() {
+    LinkageError error = new LinkageError("missing method");
+    BlobInfo blobInfo = Mockito.mock(BlobInfo.class);
+    Mockito.when(blobInfo.getSize()).thenThrow(error);
+    ReflectiveBlobInfoChannel channel = Mockito.mock(ReflectiveBlobInfoChannel.class);
+    Mockito.when(channel.getBlobInfo()).thenReturn(blobInfo);
+
+    LinkageError thrown =
+        assertThrows(LinkageError.class, () -> GcsReadChannelMetadataExtractor.extract(channel));
+
+    assertThat(thrown).isSameInstanceAs(error);
+  }
+
+  @Test
+  void extract_futureFailsWithError_propagatesError() {
+    LinkageError error = new LinkageError("future linkage error");
+    ReflectiveFutureChannel channel = Mockito.mock(ReflectiveFutureChannel.class);
+    Mockito.when(channel.getObject()).thenReturn(CompletableFuture.failedFuture(error));
+
+    LinkageError thrown =
+        assertThrows(LinkageError.class, () -> GcsReadChannelMetadataExtractor.extract(channel));
+
+    assertThat(thrown).isSameInstanceAs(error);
   }
 
   @Test

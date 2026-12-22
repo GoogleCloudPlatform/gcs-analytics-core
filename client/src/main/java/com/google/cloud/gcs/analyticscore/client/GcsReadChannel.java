@@ -493,7 +493,7 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
         continue;
       }
       Throwable failure =
-          e instanceof FileNotFoundException
+          e instanceof FileNotFoundException || e instanceof Error
               ? e
               : new IOException(
                   String.format(
