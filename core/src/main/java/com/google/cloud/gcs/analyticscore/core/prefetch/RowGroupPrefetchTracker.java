@@ -136,7 +136,11 @@ final class RowGroupPrefetchTracker {
     if (!knownChunk.isPresent() || !rangeCoverageChecker.isCovered(position, length)) {
       return;
     }
-    onKnownDictionaryRead(rowGroup, knownChunk.get(), knownDictionaryColumns);
+    // The read can still fail, so it is recorded only after its bytes were read.
+    prefetchAfterDictionaryRead(
+        rowGroup.getIndex(),
+        knownDictionaryColumns,
+        /* columnsBeingRead= */ ImmutableSet.of(knownChunk.get().getColumnPath()));
   }
 
   /**
@@ -184,11 +188,14 @@ final class RowGroupPrefetchTracker {
       if (knownChunk.isPresent()) {
         int rowGroupIndex = rowGroup.get().getIndex();
         readState.recordDictionaryRead(rowGroupIndex, knownChunk.get().getColumnPath());
-        triggeredRowGroups.add(rowGroupIndex);
+        if (readsToDictionaryPageEnd(endOffsetOf(range), knownChunk.get())) {
+          triggeredRowGroups.add(rowGroupIndex);
+        }
       }
     }
     for (int rowGroupIndex : triggeredRowGroups) {
-      prefetchAfterDictionaryRead(rowGroupIndex, knownDictionaryColumns);
+      prefetchAfterDictionaryRead(
+          rowGroupIndex, knownDictionaryColumns, /* columnsBeingRead= */ ImmutableSet.of());
     }
   }
 
@@ -304,7 +311,9 @@ final class RowGroupPrefetchTracker {
       prefetchRowGroup(0);
     } else {
       speculateDictionaryPagesFrom(
-          0, accessHistory.getDictionaryColumns(layout.getSchemaFingerprint()));
+          0,
+          accessHistory.getDictionaryColumns(layout.getSchemaFingerprint()),
+          /* columnsBeingRead= */ ImmutableSet.of());
     }
   }
 
@@ -341,24 +350,26 @@ final class RowGroupPrefetchTracker {
         accessHistory.getDictionaryColumns(layout.getSchemaFingerprint());
     Optional<ParquetColumnChunk> knownChunk =
         findKnownDictionaryChunk(rowGroup, startOffset, endOffset, knownDictionaryColumns);
-    if (!knownChunk.isPresent() || endOffset != knownChunk.get().getDataPageOffset()) {
+    if (!knownChunk.isPresent() || !readsToDictionaryPageEnd(endOffset, knownChunk.get())) {
       return;
     }
-    onKnownDictionaryRead(rowGroup, knownChunk.get(), knownDictionaryColumns);
+    readState.recordDictionaryRead(rowGroup.getIndex(), knownChunk.get().getColumnPath());
+    prefetchAfterDictionaryRead(
+        rowGroup.getIndex(), knownDictionaryColumns, /* columnsBeingRead= */ ImmutableSet.of());
   }
 
-  private void onKnownDictionaryRead(
-      ParquetRowGroup rowGroup, ParquetColumnChunk chunk, Set<String> knownDictionaryColumns) {
-    readState.recordDictionaryRead(rowGroup.getIndex(), chunk.getColumnPath());
-    prefetchAfterDictionaryRead(rowGroup.getIndex(), knownDictionaryColumns);
+  private static boolean readsToDictionaryPageEnd(long endOffset, ParquetColumnChunk chunk) {
+    return endOffset == chunk.getDataPageOffset();
   }
 
   /**
    * Prefetches the remaining dictionary pages before the row group's data, because the reader
-   * checks the dictionaries of all its row groups before it reads any data.
+   * checks the dictionaries of all its row groups before it reads any data. The pages of {@code
+   * columnsBeingRead} in this row group are not prefetched, because the reader is reading them now.
    */
-  private void prefetchAfterDictionaryRead(int rowGroupIndex, Set<String> dictionaryColumns) {
-    speculateDictionaryPagesFrom(rowGroupIndex, dictionaryColumns);
+  private void prefetchAfterDictionaryRead(
+      int rowGroupIndex, Set<String> dictionaryColumns, Set<String> columnsBeingRead) {
+    speculateDictionaryPagesFrom(rowGroupIndex, dictionaryColumns, columnsBeingRead);
     if (!attemptedRowGroups.contains(rowGroupIndex)
         && accessHistory.shouldSpeculateOnDictionary(layout.getSchemaFingerprint())
         && !hasPendingDataPrefetchBefore(rowGroupIndex)) {
@@ -376,7 +387,8 @@ final class RowGroupPrefetchTracker {
     return false;
   }
 
-  private void speculateDictionaryPagesFrom(int startRowGroupIndex, Set<String> dictionaryColumns) {
+  private void speculateDictionaryPagesFrom(
+      int startRowGroupIndex, Set<String> dictionaryColumns, Set<String> columnsBeingRead) {
     Set<String> newColumns = Sets.difference(dictionaryColumns, attemptedDictionaryColumns);
     if (newColumns.isEmpty()) {
       return;
@@ -389,6 +401,9 @@ final class RowGroupPrefetchTracker {
       }
       Set<String> unreadColumns =
           Sets.difference(newColumns, readState.getDictionaryColumnsRead(index));
+      if (index == startRowGroupIndex) {
+        unreadColumns = Sets.difference(unreadColumns, columnsBeingRead);
+      }
       dictionaryRanges.addAll(rowGroups.get(index).getDictionaryPageRanges(unreadColumns));
     }
     attemptedDictionaryColumns = ImmutableSet.copyOf(dictionaryColumns);

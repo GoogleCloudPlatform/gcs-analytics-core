@@ -1293,6 +1293,11 @@ class PredictivePrefetchOptimizerTest {
     accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
     accessHistory.recordFileOutcome(
         fingerprint, SECOND_ITEM_ID, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+    accessHistory.recordFileOutcome(
+        fingerprint, THIRD_ITEM_ID, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+    accessHistory.recordFileOutcome(
+        fingerprint, GENERATION_ITEM_ID, SchemaAccessHistory.FileFilterOutcome.SURVIVED);
+    assertThat(accessHistory.shouldSpeculateOnDictionary(fingerprint)).isFalse();
     cacheFooter(ITEM_ID, singleRowGroupBytes);
 
     // Stream stays open after reading data; SURVIVED must already be recorded.

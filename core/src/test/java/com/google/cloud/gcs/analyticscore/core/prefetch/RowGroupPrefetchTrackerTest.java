@@ -621,6 +621,20 @@ class RowGroupPrefetchTrackerTest {
   }
 
   @Test
+  void onVectoredRead_partialDictionaryPage_prefetchesOnlyOnceTheReadReachesThePageEnd() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "category");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+
+    tracker.onVectoredRead(ImmutableList.of(range(150, 10)));
+    assertThat(scheduled).isEmpty();
+
+    tracker.onVectoredRead(ImmutableList.of(range(160, 10)));
+    assertThat(scheduled)
+        .containsExactly(Range.closedOpen(350L, 370L), Range.closedOpen(150L, 200L))
+        .inOrder();
+  }
+
+  @Test
   void onVectoredRead_knownDictionaryPageAndDataPagesInSameCall_doesNotPrefetchSameRowGroup() {
     accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
     accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
@@ -808,6 +822,21 @@ class RowGroupPrefetchTrackerTest {
   }
 
   @Test
+  void onClose_afterCoveredDictionaryReadThatReturnedNoBytes_recordsFooterRejectedOutcome() {
+    accessHistory.recordFileOutcome(
+        SCHEMA_FINGERPRINT,
+        itemId("other1.parquet"),
+        SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    tracker.onSingleRead(900, 16);
+    tracker.onBeforeSingleRead(150, 20);
+
+    tracker.onClose();
+
+    assertThat(accessHistory.shouldSpeculateAtFooter(SCHEMA_FINGERPRINT)).isFalse();
+  }
+
+  @Test
   void onClose_calledTwice_recordsOutcomeOnlyOnce() {
     tracker.onSingleRead(900, 16);
 
@@ -819,10 +848,12 @@ class RowGroupPrefetchTrackerTest {
 
   @Test
   void onSingleRead_dataPageRead_recordsSurvivedImmediatelyBeforeClose() {
+    closeDictionaryGate();
     accessHistory.recordFileOutcome(
         SCHEMA_FINGERPRINT,
-        itemId("other1.parquet"),
-        SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+        itemId("other3.parquet"),
+        SchemaAccessHistory.FileFilterOutcome.SURVIVED);
+    assertThat(accessHistory.shouldSpeculateOnDictionary(SCHEMA_FINGERPRINT)).isFalse();
 
     tracker.onSingleRead(100, 16);
 
