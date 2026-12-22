@@ -35,14 +35,17 @@ import com.google.common.collect.TreeRangeSet;
 import com.google.common.math.LongMath;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.IntFunction;
 import javax.annotation.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
- * A {@link FormatOptimizer} that learns read columns per Parquet schema and prefetches them on the
- * footer read of subsequent unfiltered single-row-group files.
+ * A {@link FormatOptimizer} that learns read columns per Parquet schema and prefetches dictionary
+ * and data ranges on footer and dictionary reads.
  *
  * <p>Footer I/O is owned by {@code GcsFooterOptimizer}; this optimizer reads the cached footer from
  * {@link AnalyticsCacheManager}.
@@ -52,6 +55,7 @@ import javax.annotation.Nullable;
  */
 public final class PredictivePrefetchOptimizer implements FormatOptimizer {
 
+  private static final Logger LOG = LoggerFactory.getLogger(PredictivePrefetchOptimizer.class);
   private static final String PARQUET_EXTENSION = ".parquet";
   // The footer length and the closing magic, which end every Parquet file.
   private static final int PARQUET_TRAILER_BYTES = 8;
@@ -69,7 +73,13 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
   // The bytes this stream scheduled a prefetch for and has not read yet. A read of them that the
   // cache cannot serve is a miss.
   private final RangeSet<Long> expectedCachedRanges = TreeRangeSet.create();
+  // The ranges scheduled during the current call. They are expected only once the call ends,
+  // because
+  // the call removes the bytes it read from expectedCachedRanges, and a column chunk scheduled by a
+  // read of its dictionary page still holds those bytes.
+  private final List<Range<Long>> newlyScheduledRanges = new ArrayList<>();
   @Nullable private RowGroupPrefetchTracker tracker;
+  private boolean trackingFailureLogged;
 
   /**
    * Creates an optimizer backed by {@code bufferCache} and {@code accessHistory}, merging touching
@@ -116,13 +126,24 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     if (!registerWithCache(source)) {
       return 0;
     }
+    int requestedLength = dst.remaining();
+    runBestEffort(
+        () -> {
+          if (tracker != null) {
+            tracker.onBeforeSingleRead(position, requestedLength);
+          }
+        });
     int servedBytes = cacheStream.serveFromCache(position, dst);
     if (servedBytes > 0) {
-      ensureTrackerLoaded(source, readsFileTrailer(position, servedBytes));
-      observeSingleRead(position, servedBytes, source);
-    } else if (dst.hasRemaining() && expectsCachedByteAt(position)) {
+      runBestEffort(
+          () -> {
+            ensureTrackerLoaded(source, readsFileTrailer(position, servedBytes));
+            observeSingleRead(position, servedBytes);
+          });
+    } else if (requestedLength > 0 && expectsCachedByteAt(position)) {
       bufferCache.recordCacheMiss();
     }
+    expectNewlyScheduledRanges();
     return servedBytes;
   }
 
@@ -132,7 +153,8 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
       return;
     }
     ensureTrackerLoaded(source, readsFileTrailer(position, bytesRead));
-    observeSingleRead(position, bytesRead, source);
+    observeSingleRead(position, bytesRead);
+    expectNewlyScheduledRanges();
   }
 
   @Override
@@ -143,7 +165,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     if (!registerWithCache(source)) {
       return ranges;
     }
-    ensureTrackerLoaded(source, /* readsFileTrailer= */ false);
+    runBestEffort(() -> ensureTrackerLoaded(source, /* readsFileTrailer= */ false));
     // A download that fails later runs the fallback on another thread, so it gets its own copy.
     ImmutableRangeSet<Long> expectedRanges = ImmutableRangeSet.copyOf(expectedCachedRanges);
     List<GcsObjectRange> unservedRanges =
@@ -155,9 +177,13 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
       recordCacheMisses(unservedRanges, expectedRanges);
       stopExpecting(ranges);
     }
-    if (tracker != null) {
-      tracker.onVectoredRead(ranges);
-    }
+    runBestEffort(
+        () -> {
+          if (tracker != null) {
+            tracker.onVectoredRead(ranges);
+          }
+        });
+    expectNewlyScheduledRanges();
     return unservedRanges;
   }
 
@@ -173,6 +199,21 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
   }
 
   /**
+   * Runs a step that only tracks the read or schedules prefetches, so its failure must not fail the
+   * read. Logs the first failure only, so a failure on every read does not flood the log.
+   */
+  private void runBestEffort(Runnable step) {
+    try {
+      step.run();
+    } catch (RuntimeException e) {
+      if (!trackingFailureLogged) {
+        trackingFailureLogged = true;
+        LOG.warn("Prefetch tracking failed; the read is not affected", e);
+      }
+    }
+  }
+
+  /**
    * Loads the layout from the cached footer, if one is cached by now. The lookup runs after each
    * single-buffer read and on each vectored read. It stops when the footer is found, or after the
    * first single-buffer read of the file trailer, whether or not a footer was cached by then: every
@@ -184,7 +225,8 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     if (footerLookupDone) {
       return;
     }
-    Optional<ByteBuffer> footer = cacheManager.getFooter(resolveItemId(source));
+    GcsItemId resolvedItemId = resolveItemId(source);
+    Optional<ByteBuffer> footer = cacheManager.getFooter(resolvedItemId);
     if (!footer.isPresent()) {
       footerLookupDone = readsFileTrailer;
       return;
@@ -196,7 +238,13 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     }
     Optional<ParquetFileLayout> layout = ParquetFooterParser.parse(cachedFooter, fileSize);
     if (layout.isPresent()) {
-      tracker = new RowGroupPrefetchTracker(layout.get(), accessHistory);
+      tracker =
+          new RowGroupPrefetchTracker(
+              layout.get(),
+              resolvedItemId,
+              accessHistory,
+              cacheStream::isCovered,
+              ranges -> scheduleRanges(source, ranges));
     }
   }
 
@@ -246,7 +294,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     return LongMath.saturatedAdd(position, length) > fileSize - PARQUET_TRAILER_BYTES;
   }
 
-  private void observeSingleRead(long position, int length, VectoredSeekableByteChannel source) {
+  private void observeSingleRead(long position, int length) {
     if (!expectedCachedRanges.isEmpty()) {
       expectedCachedRanges.remove(
           Range.closedOpen(position, LongMath.saturatedAdd(position, length)));
@@ -254,10 +302,19 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     if (tracker == null) {
       return;
     }
-    ImmutableList<Range<Long>> prefetchRanges = tracker.onSingleRead(position, length);
-    if (!prefetchRanges.isEmpty()) {
-      expectedCachedRanges.addAll(scheduler.schedule(source, prefetchRanges, fileSize));
-    }
+    tracker.onSingleRead(position, length);
+  }
+
+  private boolean scheduleRanges(
+      VectoredSeekableByteChannel source, ImmutableList<Range<Long>> ranges) {
+    ImmutableList<Range<Long>> scheduled = scheduler.schedule(source, ranges, fileSize);
+    newlyScheduledRanges.addAll(scheduled);
+    return !scheduled.isEmpty();
+  }
+
+  private void expectNewlyScheduledRanges() {
+    expectedCachedRanges.addAll(newlyScheduledRanges);
+    newlyScheduledRanges.clear();
   }
 
   private boolean expectsCachedByteAt(long position) {
