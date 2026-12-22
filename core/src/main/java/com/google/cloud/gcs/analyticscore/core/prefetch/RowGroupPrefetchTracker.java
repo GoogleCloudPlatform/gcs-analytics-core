@@ -18,6 +18,7 @@ package com.google.cloud.gcs.analyticscore.core.prefetch;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.cloud.gcs.analyticscore.client.GcsItemId;
 import com.google.cloud.gcs.analyticscore.client.GcsObjectRange;
 import com.google.cloud.gcs.analyticscore.client.SchemaAccessHistory;
 import com.google.common.collect.ImmutableList;
@@ -35,8 +36,8 @@ import java.util.Set;
 import javax.annotation.Nullable;
 
 /**
- * Tracks reads on a single Parquet stream, records touched columns and per-stream filter outcomes
- * in {@link SchemaAccessHistory}, and schedules speculative ranges on footer and dictionary reads.
+ * Tracks reads on a single Parquet stream, records touched columns and the file's filter outcome in
+ * {@link SchemaAccessHistory}, and schedules speculative ranges on footer and dictionary reads.
  *
  * <p>A column is recorded as a dictionary column when a read takes bytes of its dictionary page
  * only, and the next read does not go on into the rest of that column chunk. A reader that filters
@@ -50,9 +51,10 @@ import javax.annotation.Nullable;
  * unverified row groups do not flood the shared cache. A prefetched row group that the filter then
  * rejects still counts as pending, so it holds back later row groups until data is read.
  *
- * <p>Filter outcomes are recorded per stream assuming one stream per file (the standard
- * single-stream {@code ParquetFileReader} lifecycle); callers that open separate footer-only
- * streams through the main channel will record a footer rejection for those streams.
+ * <p>A reader may open one stream for the footer and another for the data of the same file. The
+ * footer-only stream records a footer rejection, and the data stream replaces it on its first data
+ * read. Until then the file counts as rejected, so many footer-only streams at the same time can
+ * still close the footer gate for a while.
  */
 final class RowGroupPrefetchTracker {
 
@@ -75,6 +77,7 @@ final class RowGroupPrefetchTracker {
       Comparator.comparingLong(GcsObjectRange::getOffset);
 
   private final ParquetFileLayout layout;
+  private final GcsItemId itemId;
   private final SchemaAccessHistory accessHistory;
   private final RangeCoverageChecker rangeCoverageChecker;
   private final RangeScheduler rangeScheduler;
@@ -93,10 +96,12 @@ final class RowGroupPrefetchTracker {
 
   RowGroupPrefetchTracker(
       ParquetFileLayout layout,
+      GcsItemId itemId,
       SchemaAccessHistory accessHistory,
       RangeCoverageChecker rangeCoverageChecker,
       RangeScheduler rangeScheduler) {
     this.layout = checkNotNull(layout, "layout cannot be null");
+    this.itemId = checkNotNull(itemId, "itemId cannot be null");
     this.accessHistory = checkNotNull(accessHistory, "accessHistory cannot be null");
     this.rangeCoverageChecker =
         checkNotNull(rangeCoverageChecker, "rangeCoverageChecker cannot be null");
@@ -284,7 +289,7 @@ final class RowGroupPrefetchTracker {
       return;
     }
     outcomeRecorded = true;
-    accessHistory.recordFileOutcome(layout.getSchemaFingerprint(), outcome);
+    accessHistory.recordFileOutcome(layout.getSchemaFingerprint(), itemId, outcome);
   }
 
   private void evaluateFooterTriggerOnce() {
@@ -379,6 +384,9 @@ final class RowGroupPrefetchTracker {
     ImmutableList.Builder<Range<Long>> dictionaryRanges = ImmutableList.builder();
     ImmutableList<ParquetRowGroup> rowGroups = layout.getRowGroups();
     for (int index = startRowGroupIndex; index < rowGroups.size(); index++) {
+      if (readState.hasDataRead(index)) {
+        continue;
+      }
       Set<String> unreadColumns =
           Sets.difference(newColumns, readState.getDictionaryColumnsRead(index));
       dictionaryRanges.addAll(rowGroups.get(index).getDictionaryPageRanges(unreadColumns));

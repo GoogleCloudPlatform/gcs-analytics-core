@@ -35,6 +35,7 @@ import com.google.common.collect.TreeRangeSet;
 import com.google.common.math.LongMath;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.IntFunction;
@@ -69,6 +70,11 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
   // The bytes this stream scheduled a prefetch for and has not read yet. A read of them that the
   // cache cannot serve is a miss.
   private final RangeSet<Long> expectedCachedRanges = TreeRangeSet.create();
+  // The ranges scheduled during the current call. They are expected only once the call ends,
+  // because
+  // the call removes the bytes it read from expectedCachedRanges, and a column chunk scheduled by a
+  // read of its dictionary page still holds those bytes.
+  private final List<Range<Long>> newlyScheduledRanges = new ArrayList<>();
   @Nullable private RowGroupPrefetchTracker tracker;
 
   /**
@@ -127,6 +133,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     } else if (requestedLength > 0 && expectsCachedByteAt(position)) {
       bufferCache.recordCacheMiss();
     }
+    expectNewlyScheduledRanges();
     return servedBytes;
   }
 
@@ -137,6 +144,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     }
     ensureTrackerLoaded(source, readsFileTrailer(position, bytesRead));
     observeSingleRead(position, bytesRead);
+    expectNewlyScheduledRanges();
   }
 
   @Override
@@ -162,6 +170,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     if (tracker != null) {
       tracker.onVectoredRead(ranges);
     }
+    expectNewlyScheduledRanges();
     return unservedRanges;
   }
 
@@ -188,7 +197,8 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     if (footerLookupDone) {
       return;
     }
-    Optional<ByteBuffer> footer = cacheManager.getFooter(resolveItemId(source));
+    GcsItemId resolvedItemId = resolveItemId(source);
+    Optional<ByteBuffer> footer = cacheManager.getFooter(resolvedItemId);
     if (!footer.isPresent()) {
       footerLookupDone = readsFileTrailer;
       return;
@@ -203,6 +213,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
       tracker =
           new RowGroupPrefetchTracker(
               layout.get(),
+              resolvedItemId,
               accessHistory,
               cacheStream::isCovered,
               ranges -> scheduleRanges(source, ranges));
@@ -269,8 +280,13 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
   private boolean scheduleRanges(
       VectoredSeekableByteChannel source, ImmutableList<Range<Long>> ranges) {
     ImmutableList<Range<Long>> scheduled = scheduler.schedule(source, ranges, fileSize);
-    expectedCachedRanges.addAll(scheduled);
+    newlyScheduledRanges.addAll(scheduled);
     return !scheduled.isEmpty();
+  }
+
+  private void expectNewlyScheduledRanges() {
+    expectedCachedRanges.addAll(newlyScheduledRanges);
+    newlyScheduledRanges.clear();
   }
 
   private boolean expectsCachedByteAt(long position) {

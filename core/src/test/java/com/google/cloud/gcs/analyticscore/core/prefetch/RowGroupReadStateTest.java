@@ -16,9 +16,6 @@
 
 package com.google.cloud.gcs.analyticscore.core.prefetch;
 
-import static com.google.cloud.gcs.analyticscore.core.prefetch.ParquetLayoutFixtures.columnChunk;
-import static com.google.cloud.gcs.analyticscore.core.prefetch.ParquetLayoutFixtures.dictionaryEncodedColumnChunk;
-import static com.google.cloud.gcs.analyticscore.core.prefetch.ParquetLayoutFixtures.rowGroup;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -28,24 +25,10 @@ import org.junit.jupiter.api.Test;
 
 class RowGroupReadStateTest {
 
-  private ParquetRowGroup rowGroupWithTwoDictionaries;
-  private ParquetRowGroup rowGroupWithOneDictionary;
   private RowGroupReadState tracker;
 
   @BeforeEach
   void setUp() {
-    rowGroupWithTwoDictionaries =
-        rowGroup(
-            0,
-            columnChunk("id", 100, 50),
-            dictionaryEncodedColumnChunk("category", 150, 50, 170),
-            dictionaryEncodedColumnChunk("value", 200, 50, 220));
-    rowGroupWithOneDictionary =
-        rowGroup(
-            1,
-            columnChunk("id", 300, 50),
-            columnChunk("category", 350, 50),
-            dictionaryEncodedColumnChunk("value", 400, 50, 420));
     tracker = new RowGroupReadState();
   }
 

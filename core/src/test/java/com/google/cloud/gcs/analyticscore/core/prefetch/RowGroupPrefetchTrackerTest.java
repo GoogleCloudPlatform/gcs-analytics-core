@@ -23,6 +23,7 @@ import static com.google.cloud.gcs.analyticscore.core.prefetch.ParquetLayoutFixt
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.google.cloud.gcs.analyticscore.client.GcsItemId;
 import com.google.cloud.gcs.analyticscore.client.GcsObjectRange;
 import com.google.cloud.gcs.analyticscore.client.SchemaAccessHistory;
 import com.google.common.collect.ImmutableList;
@@ -37,6 +38,7 @@ import org.junit.jupiter.api.Test;
 class RowGroupPrefetchTrackerTest {
 
   private static final long SCHEMA_FINGERPRINT = 7L;
+  private static final GcsItemId ITEM_ID = itemId("data.parquet");
 
   private SchemaAccessHistory accessHistory;
   private ParquetFileLayout twoRowGroupLayout;
@@ -71,6 +73,7 @@ class RowGroupPrefetchTrackerTest {
         () ->
             new RowGroupPrefetchTracker(
                 null,
+                ITEM_ID,
                 accessHistory,
                 RowGroupPrefetchTrackerTest::alwaysCovered,
                 RowGroupPrefetchTrackerTest::acceptAll));
@@ -80,18 +83,32 @@ class RowGroupPrefetchTrackerTest {
             new RowGroupPrefetchTracker(
                 fileLayout,
                 null,
+                accessHistory,
                 RowGroupPrefetchTrackerTest::alwaysCovered,
                 RowGroupPrefetchTrackerTest::acceptAll));
     assertThrows(
         NullPointerException.class,
         () ->
             new RowGroupPrefetchTracker(
-                fileLayout, accessHistory, null, RowGroupPrefetchTrackerTest::acceptAll));
+                fileLayout,
+                ITEM_ID,
+                null,
+                RowGroupPrefetchTrackerTest::alwaysCovered,
+                RowGroupPrefetchTrackerTest::acceptAll));
     assertThrows(
         NullPointerException.class,
         () ->
             new RowGroupPrefetchTracker(
-                fileLayout, accessHistory, RowGroupPrefetchTrackerTest::alwaysCovered, null));
+                fileLayout, ITEM_ID, accessHistory, null, RowGroupPrefetchTrackerTest::acceptAll));
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            new RowGroupPrefetchTracker(
+                fileLayout,
+                ITEM_ID,
+                accessHistory,
+                RowGroupPrefetchTrackerTest::alwaysCovered,
+                null));
   }
 
   @Test
@@ -436,6 +453,19 @@ class RowGroupPrefetchTrackerTest {
   }
 
   @Test
+  void onBeforeSingleRead_laterRowGroupDataAlreadyRead_skipsItsDictionaryPages() {
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "value");
+    tracker.onSingleRead(300, 16);
+
+    tracker.onBeforeSingleRead(150, 20);
+
+    assertThat(scheduled)
+        .containsExactly(Range.closedOpen(200L, 220L), Range.closedOpen(100L, 150L))
+        .inOrder();
+  }
+
+  @Test
   void onSingleRead_partialUncachedDictionaryRead_triggersOnlyWhenReadReachesPageEnd() {
     accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
     accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
@@ -751,7 +781,9 @@ class RowGroupPrefetchTrackerTest {
   @Test
   void onClose_afterDictionaryPageRead_recordsDictionaryColumnAndDictRejectedOutcome() {
     accessHistory.recordFileOutcome(
-        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+        SCHEMA_FINGERPRINT,
+        itemId("other1.parquet"),
+        SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
     tracker.onSingleRead(150, 20);
 
     tracker.onClose();
@@ -764,7 +796,9 @@ class RowGroupPrefetchTrackerTest {
   @Test
   void onClose_withoutAnyRowGroupRead_recordsFooterRejectedOutcome() {
     accessHistory.recordFileOutcome(
-        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+        SCHEMA_FINGERPRINT,
+        itemId("other2.parquet"),
+        SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
     tracker.onSingleRead(900, 16);
 
     tracker.onClose();
@@ -786,7 +820,9 @@ class RowGroupPrefetchTrackerTest {
   @Test
   void onSingleRead_dataPageRead_recordsSurvivedImmediatelyBeforeClose() {
     accessHistory.recordFileOutcome(
-        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+        SCHEMA_FINGERPRINT,
+        itemId("other1.parquet"),
+        SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
 
     tracker.onSingleRead(100, 16);
 
@@ -936,21 +972,34 @@ class RowGroupPrefetchTrackerTest {
       ParquetFileLayout fileLayout,
       RowGroupPrefetchTracker.RangeCoverageChecker coverageChecker,
       RowGroupPrefetchTracker.RangeScheduler scheduler) {
-    return new RowGroupPrefetchTracker(fileLayout, accessHistory, coverageChecker, scheduler);
+    return new RowGroupPrefetchTracker(
+        fileLayout, ITEM_ID, accessHistory, coverageChecker, scheduler);
   }
 
   private void closeFooterGate() {
     accessHistory.recordFileOutcome(
-        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+        SCHEMA_FINGERPRINT,
+        itemId("other1.parquet"),
+        SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
     accessHistory.recordFileOutcome(
-        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+        SCHEMA_FINGERPRINT,
+        itemId("other2.parquet"),
+        SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
   }
 
   private void closeDictionaryGate() {
     accessHistory.recordFileOutcome(
-        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+        SCHEMA_FINGERPRINT,
+        itemId("other1.parquet"),
+        SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
     accessHistory.recordFileOutcome(
-        SCHEMA_FINGERPRINT, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+        SCHEMA_FINGERPRINT,
+        itemId("other2.parquet"),
+        SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+  }
+
+  private static GcsItemId itemId(String objectName) {
+    return GcsItemId.builder().setBucketName("bucket").setObjectName(objectName).build();
   }
 
   private static boolean alwaysCovered(long offset, int length) {

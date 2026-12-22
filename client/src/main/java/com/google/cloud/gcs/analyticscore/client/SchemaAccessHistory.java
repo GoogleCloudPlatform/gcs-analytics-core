@@ -20,6 +20,9 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
@@ -38,7 +41,8 @@ import org.slf4j.LoggerFactory;
  * <p>For each schema, the history also tracks two 8-file sliding windows of {@link
  * FileFilterOutcome}: one measuring how often opened files move past the footer check, and one
  * measuring how often files that moved past the footer read data pages. Each gate stays open while
- * fewer than 2 files have been recorded or at least half passed.
+ * fewer than 2 files have been recorded or at least half passed. A file counts once in a window,
+ * however many streams open it, and it counts as passed once any of those streams passed.
  *
  * <p>The history currently keeps at most 1,024 schemas, and at most 256 data columns and 256
  * dictionary columns for each schema. Once a limit is reached, additional entries are ignored until
@@ -111,14 +115,18 @@ public final class SchemaAccessHistory {
   }
 
   /**
-   * Records the filter survival outcome of an opened Parquet stream for the given schema. Recording
-   * an outcome for an untracked schema consumes a tracked schema slot up to the schema limit.
+   * Records how far a stream on the file {@code itemId} got past the filters. While the file is in
+   * the window, a later stream that gets further replaces the earlier outcome, and a later stream
+   * that stops sooner changes nothing. Recording an outcome for an untracked schema consumes a
+   * tracked schema slot up to the schema limit.
    */
-  public void recordFileOutcome(long schemaFingerprint, FileFilterOutcome outcome) {
+  public void recordFileOutcome(
+      long schemaFingerprint, GcsItemId itemId, FileFilterOutcome outcome) {
+    checkNotNull(itemId, "itemId cannot be null");
     checkNotNull(outcome, "outcome cannot be null");
     SchemaState state = stateOf(schemaFingerprint);
     if (state != null) {
-      state.recordOutcome(outcome);
+      state.recordOutcome(itemId, outcome);
     }
   }
 
@@ -198,11 +206,11 @@ public final class SchemaAccessHistory {
     private final OutcomeWindow footerWindow = new OutcomeWindow();
     private final OutcomeWindow dictionaryWindow = new OutcomeWindow();
 
-    synchronized void recordOutcome(FileFilterOutcome outcome) {
+    synchronized void recordOutcome(GcsItemId itemId, FileFilterOutcome outcome) {
       boolean passedFooter = outcome != FileFilterOutcome.FOOTER_REJECTED;
-      footerWindow.record(passedFooter);
+      footerWindow.record(itemId, passedFooter);
       if (passedFooter) {
-        dictionaryWindow.record(outcome == FileFilterOutcome.SURVIVED);
+        dictionaryWindow.record(itemId, outcome == FileFilterOutcome.SURVIVED);
       }
     }
 
@@ -215,27 +223,31 @@ public final class SchemaAccessHistory {
     }
   }
 
+  /** Whether each of the last files passed, in the order the files were first recorded. */
   private static final class OutcomeWindow {
-    private final boolean[] passed = new boolean[OUTCOME_WINDOW_SIZE];
-    private int nextIndex;
-    private int count;
-    private int passedCount;
+    private final Map<GcsItemId, Boolean> passedByFile = new LinkedHashMap<>();
 
-    void record(boolean didPass) {
-      if (count < OUTCOME_WINDOW_SIZE) {
-        count++;
-      } else if (passed[nextIndex]) {
-        passedCount--;
+    void record(GcsItemId itemId, boolean passed) {
+      passedByFile.merge(itemId, passed, Boolean::logicalOr);
+      if (passedByFile.size() > OUTCOME_WINDOW_SIZE) {
+        removeOldestFile();
       }
-      passed[nextIndex] = didPass;
-      if (didPass) {
-        passedCount++;
-      }
-      nextIndex = (nextIndex + 1) % OUTCOME_WINDOW_SIZE;
     }
 
     boolean isOpen() {
-      return count < MIN_OUTCOMES_FOR_GATE || passedCount * 2 >= count;
+      int passedCount = 0;
+      for (boolean passed : passedByFile.values()) {
+        if (passed) {
+          passedCount++;
+        }
+      }
+      return passedByFile.size() < MIN_OUTCOMES_FOR_GATE || passedCount * 2 >= passedByFile.size();
+    }
+
+    private void removeOldestFile() {
+      Iterator<GcsItemId> files = passedByFile.keySet().iterator();
+      files.next();
+      files.remove();
     }
   }
 }

@@ -73,6 +73,8 @@ class PredictivePrefetchOptimizerTest {
       GcsItemId.builder().setBucketName("bucket").setObjectName("data.parquet").build();
   private static final GcsItemId SECOND_ITEM_ID =
       GcsItemId.builder().setBucketName("bucket").setObjectName("data2.parquet").build();
+  private static final GcsItemId THIRD_ITEM_ID =
+      GcsItemId.builder().setBucketName("bucket").setObjectName("data3.parquet").build();
   private static final GcsItemId GENERATION_ITEM_ID =
       GcsItemId.builder()
           .setBucketName("bucket")
@@ -1119,10 +1121,7 @@ class PredictivePrefetchOptimizerTest {
     long fingerprint = singleRowGroupLayout.getSchemaFingerprint();
     accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
     accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
-    accessHistory.recordFileOutcome(
-        fingerprint, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
-    accessHistory.recordFileOutcome(
-        fingerprint, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
+    closeFooterGate(fingerprint);
     cacheFooter(ITEM_ID, singleRowGroupBytes);
     channel.holdPrefetches();
     optimizer.onOpen(ITEM_ID, cacheManager);
@@ -1200,11 +1199,12 @@ class PredictivePrefetchOptimizerTest {
     accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
     cacheFooter(ITEM_ID, multiBytes);
 
-    for (int i = 0; i < 2; i++) {
+    for (GcsItemId rejectedItemId : ImmutableList.of(SECOND_ITEM_ID, THIRD_ITEM_ID)) {
       PredictivePrefetchOptimizer rejected =
           new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
       FakeChannel rejectedChannel = new FakeChannel(multiBytes);
-      rejected.onOpen(ITEM_ID, cacheManager);
+      cacheFooter(rejectedItemId, multiBytes);
+      rejected.onOpen(rejectedItemId, cacheManager);
       rejected.afterRead(multiBytes.length - 8L, 8, rejectedChannel);
       rejected.onClose();
     }
@@ -1259,11 +1259,12 @@ class PredictivePrefetchOptimizerTest {
     accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
     cacheFooter(ITEM_ID, singleRowGroupBytes);
 
-    for (int i = 0; i < 2; i++) {
+    for (GcsItemId rejectedItemId : ImmutableList.of(SECOND_ITEM_ID, THIRD_ITEM_ID)) {
       PredictivePrefetchOptimizer rejected =
           new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
       FakeChannel rejectedChannel = new FakeChannel(singleRowGroupBytes);
-      rejected.onOpen(ITEM_ID, cacheManager);
+      cacheFooter(rejectedItemId, singleRowGroupBytes);
+      rejected.onOpen(rejectedItemId, cacheManager);
       rejected.afterRead(singleRowGroupBytes.length - 8L, 8, rejectedChannel);
       rejected.read(categoryDict.lowerEndpoint(), ByteBuffer.allocate(dictLen), rejectedChannel);
       rejected.onClose();
@@ -1291,7 +1292,7 @@ class PredictivePrefetchOptimizerTest {
     accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
     accessHistory.recordFileOutcome(
-        fingerprint, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+        fingerprint, SECOND_ITEM_ID, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
     cacheFooter(ITEM_ID, singleRowGroupBytes);
 
     // Stream stays open after reading data; SURVIVED must already be recorded.
@@ -1312,6 +1313,169 @@ class PredictivePrefetchOptimizerTest {
       assertThat(nextChannel.prefetchedRanges()).contains(idChunk.getByteRange());
     } finally {
       nextStream.onClose();
+    }
+  }
+
+  @Test
+  void read_inFlightDictionaryPageOfDataColumn_isServedWhileItsChunkIsStillInFlight()
+      throws Exception {
+    Range<Long> chunkRange = learnCategoryAsDictionaryAndDataColumn();
+    Range<Long> categoryDict = ParquetGoldenFiles.SINGLE_ROW_GROUP_CATEGORY_DICTIONARY_PAGE;
+    int dictLength = (int) (categoryDict.upperEndpoint() - categoryDict.lowerEndpoint());
+    channel.holdPrefetches();
+    readFooterOnMainStream();
+    ByteBuffer dst = ByteBuffer.allocate(dictLength);
+    ExecutorService readerThread = Executors.newSingleThreadExecutor();
+    try {
+      Future<Integer> dictionaryRead =
+          readerThread.submit(() -> optimizer.read(categoryDict.lowerEndpoint(), dst, channel));
+      waitForPrefetchOf(chunkRange);
+
+      channel.completeHeldPrefetch(categoryDict);
+
+      assertThat(dictionaryRead.get(5, TimeUnit.SECONDS)).isEqualTo(dictLength);
+      assertThat(dst.array())
+          .isEqualTo(slice(singleRowGroupBytes, categoryDict.lowerEndpoint(), dictLength));
+      assertThat(channel.isHeld(chunkRange)).isTrue();
+    } finally {
+      channel.completeHeldPrefetches();
+      readerThread.shutdownNow();
+    }
+  }
+
+  @Test
+  void read_chunkScheduledByItsDictionaryReadFails_recordsMiss() throws IOException {
+    Range<Long> chunkRange = readCachedDictionaryThenFailItsChunk();
+
+    int served = optimizer.read(chunkRange.lowerEndpoint(), ByteBuffer.allocate(16), channel);
+
+    assertThat(served).isEqualTo(0);
+    assertThat(metricListener.getTotal(Metric.PREFETCH_CACHE_MISS)).isEqualTo(1L);
+  }
+
+  @Test
+  void readVectored_chunkScheduledByItsDictionaryReadFails_recordsMiss() throws IOException {
+    Range<Long> chunkRange = readCachedDictionaryThenFailItsChunk();
+    GcsObjectRange request = rangeOf(chunkRange);
+
+    List<GcsObjectRange> unserved =
+        optimizer.readVectored(ImmutableList.of(request), ByteBuffer::allocate, channel);
+
+    assertThat(unserved).containsExactly(request);
+    assertThat(metricListener.getTotal(Metric.PREFETCH_CACHE_MISS)).isEqualTo(1L);
+  }
+
+  @Test
+  void readVectored_knownDictionaryPage_prefetchesLaterDictionariesAndRowGroupData()
+      throws Exception {
+    byte[] multiBytes = ParquetGoldenFiles.read(ParquetGoldenFiles.MULTI_ROW_GROUP);
+    ParquetFileLayout multiLayout = parseLayout(multiBytes);
+    long fingerprint = multiLayout.getSchemaFingerprint();
+    accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.ID_COLUMN);
+    accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
+    closeFooterGate(fingerprint);
+    FakeChannel multiChannel = new FakeChannel(multiBytes);
+    cacheFooter(ITEM_ID, multiBytes);
+    optimizer.onOpen(ITEM_ID, cacheManager);
+    List<Range<Long>> dictionaries = new ArrayList<>();
+    for (ParquetRowGroup rowGroup : multiLayout.getRowGroups()) {
+      dictionaries.add(
+          rowGroup
+              .getColumnChunk(ParquetGoldenFiles.CATEGORY_COLUMN)
+              .orElseThrow()
+              .getDictionaryPageRange()
+              .orElseThrow());
+    }
+    GcsObjectRange firstDictionary = rangeOf(dictionaries.get(0));
+
+    List<GcsObjectRange> unserved =
+        optimizer.readVectored(
+            ImmutableList.of(firstDictionary), ByteBuffer::allocate, multiChannel);
+
+    assertThat(unserved).containsExactly(firstDictionary);
+    List<Range<Long>> expectedPrefetches =
+        new ArrayList<>(dictionaries.subList(1, dictionaries.size()));
+    expectedPrefetches.add(columnChunk(multiLayout, ParquetGoldenFiles.ID_COLUMN).getByteRange());
+    assertThat(multiChannel.prefetchedRanges())
+        .containsExactlyElementsIn(expectedPrefetches)
+        .inOrder();
+
+    GcsObjectRange secondDictionary = rangeOf(dictionaries.get(1));
+    assertThat(
+            optimizer.readVectored(
+                ImmutableList.of(secondDictionary), ByteBuffer::allocate, multiChannel))
+        .isEmpty();
+    assertThat(toBytes(secondDictionary.getByteBufferFuture().get(5, TimeUnit.SECONDS)))
+        .isEqualTo(slice(multiBytes, secondDictionary.getOffset(), secondDictionary.getLength()));
+  }
+
+  @Test
+  void onClose_footerOnlyStreamBeforeEachDataStream_keepsPrefetchingInDataStreams()
+      throws IOException {
+    ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
+    accessHistory.recordDataAccess(
+        singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
+
+    for (GcsItemId fileId : ImmutableList.of(ITEM_ID, SECOND_ITEM_ID, THIRD_ITEM_ID)) {
+      cacheFooter(fileId, singleRowGroupBytes);
+      PredictivePrefetchOptimizer footerStream =
+          new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
+      footerStream.onOpen(fileId, cacheManager);
+      footerStream.afterRead(
+          singleRowGroupBytes.length - 8L, 8, new FakeChannel(singleRowGroupBytes));
+      footerStream.onClose();
+
+      PredictivePrefetchOptimizer dataStream =
+          new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
+      FakeChannel dataChannel = new FakeChannel(singleRowGroupBytes);
+      dataStream.onOpen(fileId, cacheManager);
+      dataStream.afterRead(singleRowGroupBytes.length - 8L, 8, dataChannel);
+      assertThat(dataChannel.prefetchedRanges()).containsExactly(idChunk.getByteRange());
+      dataStream.read(idChunk.getStartOffset(), ByteBuffer.allocate(16), dataChannel);
+      dataStream.onClose();
+    }
+  }
+
+  private Range<Long> learnCategoryAsDictionaryAndDataColumn() {
+    long fingerprint = singleRowGroupLayout.getSchemaFingerprint();
+    accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
+    accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
+    return columnChunk(singleRowGroupLayout, ParquetGoldenFiles.CATEGORY_COLUMN).getByteRange();
+  }
+
+  private void readFooterOnMainStream() throws IOException {
+    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
+  }
+
+  /** Returns the range of the chunk that the dictionary read scheduled and that then failed. */
+  private Range<Long> readCachedDictionaryThenFailItsChunk() throws IOException {
+    Range<Long> chunkRange = learnCategoryAsDictionaryAndDataColumn();
+    Range<Long> categoryDict = ParquetGoldenFiles.SINGLE_ROW_GROUP_CATEGORY_DICTIONARY_PAGE;
+    int dictLength = (int) (categoryDict.upperEndpoint() - categoryDict.lowerEndpoint());
+    readFooterOnMainStream();
+    channel.holdPrefetches();
+    int served =
+        optimizer.read(categoryDict.lowerEndpoint(), ByteBuffer.allocate(dictLength), channel);
+    assertThat(served).isEqualTo(dictLength);
+    assertThat(channel.isHeld(chunkRange)).isTrue();
+    channel.failHeldPrefetches(new IOException("prefetch failed"));
+    return chunkRange;
+  }
+
+  private void waitForPrefetchOf(Range<Long> range) throws InterruptedException {
+    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (!channel.isHeld(range) && System.nanoTime() < deadlineNanos) {
+      Thread.sleep(5);
+    }
+    assertThat(channel.isHeld(range)).isTrue();
+  }
+
+  private void closeFooterGate(long fingerprint) {
+    for (GcsItemId rejectedItemId : ImmutableList.of(SECOND_ITEM_ID, THIRD_ITEM_ID)) {
+      accessHistory.recordFileOutcome(
+          fingerprint, rejectedItemId, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
     }
   }
 
@@ -1366,6 +1530,11 @@ class PredictivePrefetchOptimizerTest {
         .setLength(length)
         .setByteBufferFuture(new CompletableFuture<>())
         .build();
+  }
+
+  private static GcsObjectRange rangeOf(Range<Long> byteRange) {
+    return range(
+        byteRange.lowerEndpoint(), (int) (byteRange.upperEndpoint() - byteRange.lowerEndpoint()));
   }
 
   private static byte[] slice(byte[] source, long offset, int length) {
@@ -1436,6 +1605,25 @@ class PredictivePrefetchOptimizerTest {
           completeRange(range, ByteBuffer::allocate);
         }
       }
+    }
+
+    void completeHeldPrefetch(Range<Long> byteRange) {
+      for (GcsObjectRange range : heldPrefetches()) {
+        if (range.getOffset() == byteRange.lowerEndpoint()
+            && range.getOffset() + range.getLength() == byteRange.upperEndpoint()) {
+          completeRange(range, ByteBuffer::allocate);
+        }
+      }
+    }
+
+    /** Returns whether a prefetch of exactly {@code byteRange} was scheduled and is not done. */
+    boolean isHeld(Range<Long> byteRange) {
+      return heldPrefetches().stream()
+          .anyMatch(
+              range ->
+                  range.getOffset() == byteRange.lowerEndpoint()
+                      && range.getOffset() + range.getLength() == byteRange.upperEndpoint()
+                      && !range.getByteBufferFuture().isDone());
     }
 
     void failHeldPrefetches(Throwable failure) {
