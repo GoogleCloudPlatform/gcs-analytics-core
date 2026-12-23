@@ -157,6 +157,8 @@ gcloud auth application-default login
 
 Replace `$BUCKET`, `$PROJECT_ID`, and `$FOLDER_NAME` with your specific GCS bucket details.
 
+The Requester Pays tests run only when you also pass `-Dgcs.integration.test.requester-pays.bucket=$REQUESTER_PAYS_BUCKET` and `-Dgcs.integration.test.user-project=$USER_PROJECT`. Each test checks that requests without a client user project fail with `userProjectMissing` (`400`) or `INVALID_ARGUMENT`, so use a bucket and caller setup where Cloud Storage rejects unbilled requests (for example, a caller without `resourcemanager.projects.createBillingAssignment` on the bucket's project).
+
 ### Pre-commit Hooks
 
 This project uses `pre-commit` to ensure code quality and style consistency (e.g., license headers, trailing whitespace). To set up the hooks locally:

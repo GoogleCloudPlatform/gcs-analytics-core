@@ -219,7 +219,15 @@ public abstract class GcsReadOptions {
 
     public abstract Builder setDecryptionKey(String decryptionKey);
 
+    /**
+     * Sets the project billed for Requester Pays reads on this channel.
+     *
+     * <p>Surrounding whitespace is trimmed and a blank value is treated as unset by {@link
+     * #build()}.
+     */
     public abstract Builder setUserProjectId(String userProjectId);
+
+    abstract Builder setUserProjectId(Optional<String> userProjectId);
 
     public abstract Builder setGcsVectoredReadOptions(GcsVectoredReadOptions vectoredReadOptions);
 
@@ -248,6 +256,16 @@ public abstract class GcsReadOptions {
 
     public abstract Builder setRandomReadMinRequestSize(int minRequestSize);
 
-    public abstract GcsReadOptions build();
+    abstract GcsReadOptions autoBuild();
+
+    public GcsReadOptions build() {
+      GcsReadOptions options = autoBuild();
+      Optional<String> userProjectId =
+          ConfigurationUtil.trimToOptional(options.getUserProjectId().orElse(null));
+      if (!userProjectId.equals(options.getUserProjectId())) {
+        options = options.toBuilder().setUserProjectId(userProjectId).autoBuild();
+      }
+      return options;
+    }
   }
 }

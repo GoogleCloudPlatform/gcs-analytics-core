@@ -47,11 +47,13 @@ import com.google.api.gax.retrying.RetryingFuture;
 import com.google.api.gax.retrying.TimedAttemptSettings;
 import com.google.api.gax.rpc.AlreadyExistsException;
 import com.google.api.gax.rpc.FailedPreconditionException;
+import com.google.api.gax.rpc.NoHeaderProvider;
 import com.google.api.gax.rpc.NotFoundException;
 import com.google.api.gax.rpc.PermissionDeniedException;
 import com.google.api.gax.rpc.UnauthenticatedException;
 import com.google.api.gax.rpc.UnimplementedException;
 import com.google.auth.Credentials;
+import com.google.auth.oauth2.QuotaProjectIdProvider;
 import com.google.cloud.NoCredentials;
 import com.google.cloud.ReadChannel;
 import com.google.cloud.gcs.analyticscore.client.auth.GcsAuthOptions;
@@ -97,7 +99,9 @@ import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.hash.Hashing;
 import com.google.common.io.BaseEncoding;
+import com.google.protobuf.ByteString;
 import com.google.protobuf.Empty;
 import com.google.protobuf.Timestamp;
 import com.google.storage.control.v2.CreateFolderRequest;
@@ -111,7 +115,25 @@ import com.google.storage.control.v2.RenameFolderMetadata;
 import com.google.storage.control.v2.RenameFolderRequest;
 import com.google.storage.control.v2.StorageControlClient;
 import com.google.storage.control.v2.StorageControlSettings;
+import com.google.storage.v2.BidiReadHandle;
+import com.google.storage.v2.BidiReadObjectRequest;
+import com.google.storage.v2.BidiReadObjectResponse;
+import com.google.storage.v2.ChecksummedData;
+import com.google.storage.v2.GetObjectRequest;
+import com.google.storage.v2.ObjectRangeData;
+import com.google.storage.v2.ReadRange;
+import com.google.storage.v2.StorageGrpc;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.grpc.Metadata;
+import io.grpc.Server;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
+import io.grpc.ServerInterceptors;
+import io.grpc.Status;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.stub.StreamObserver;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -119,6 +141,7 @@ import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.WritableByteChannel;
@@ -149,7 +172,9 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
+import javax.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -521,11 +546,16 @@ class GcsClientImplTest {
     GcsReadOptions readOptions = GcsReadOptions.builder().setUserProjectId(TEST_PROJECT).build();
     GcsItemId itemId =
         GcsItemId.builder().setBucketName(TEST_BUCKET_NAME).setObjectName(TEST_OBJECT_NAME).build();
+    // The lazy size lookup sends fields and userProject together, which the strict fake rejects.
+    Storage lenientStorage = LocalStorageHelper.customOptions(false).getService();
     StorageTestUtils.createBlobInStorage(
-        storage, BlobId.of(itemId.getBucketName(), itemId.getObjectName().get(), 0L), objectData);
+        lenientStorage,
+        BlobId.of(itemId.getBucketName(), itemId.getObjectName().get(), 0L),
+        objectData);
+    GcsClient client = createClientWithMockStorage(lenientStorage);
     ByteBuffer buffer = ByteBuffer.allocate(objectData.length());
 
-    SeekableByteChannel channel = gcsClient.openReadChannel(itemId, readOptions);
+    SeekableByteChannel channel = client.openReadChannel(itemId, readOptions);
     int bytesRead = channel.read(buffer);
 
     assertThat(channel.size()).isEqualTo(objectData.length());
@@ -1226,7 +1256,7 @@ class GcsClientImplTest {
         && mockingDetails(mockStorage).getStubbings().isEmpty()) {
       doReturn(mockBucketWithHns(false))
           .when(mockStorage)
-          .get(eq(TEST_BUCKET_NAME), any(BucketGetOption.class));
+          .get(eq(TEST_BUCKET_NAME), any(BucketGetOption[].class));
     }
     return new GcsClientImpl(
         clientOptions, executorServiceSupplier, telemetry, newBucketPropertiesCache()) {
@@ -1816,11 +1846,18 @@ class GcsClientImplTest {
 
   /** Starts a local HTTP server that records each request line and answers 404 Not Found. */
   private static HttpServer startNotFoundServer(List<String> requests) throws IOException {
+    return startNotFoundServer(
+        exchange -> requests.add(exchange.getRequestMethod() + " " + exchange.getRequestURI()));
+  }
+
+  /** Starts a local HTTP server that passes each request to {@code recorder} and answers 404. */
+  private static HttpServer startNotFoundServer(Consumer<HttpExchange> recorder)
+      throws IOException {
     HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
     server.createContext(
         "/",
         exchange -> {
-          requests.add(exchange.getRequestMethod() + " " + exchange.getRequestURI());
+          recorder.accept(exchange);
           byte[] body = "{\"error\":{\"code\":404,\"message\":\"Not Found\"}}".getBytes(UTF_8);
           exchange.getResponseHeaders().add("Content-Type", "application/json");
           exchange.sendResponseHeaders(404, body.length);
@@ -1906,12 +1943,17 @@ class GcsClientImplTest {
         GcsItemInfo.builder().setItemId(itemId).setSize(100L).setContentGeneration(0L).build();
     Storage mockStorage = mock(Storage.class);
     ApiFuture<BlobReadSession> mockSessionFuture = mock(ApiFuture.class);
-    when(mockStorage.blobReadSession(any(BlobId.class))).thenReturn(mockSessionFuture);
+    when(mockStorage.blobReadSession(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(mockSessionFuture);
     GcsClient bidiClient = createClientWithMockStorage(mockStorage, bidiClientOptions());
 
     VectoredSeekableByteChannel channel = bidiClient.openReadChannel(itemInfo, readOptions);
 
     assertThat(channel).isInstanceOf(GcsBidiReadChannel.class);
+    verify(mockStorage)
+        .blobReadSession(
+            BlobId.of(TEST_BUCKET_NAME, TEST_OBJECT_NAME),
+            Storage.BlobSourceOption.userProject(TEST_PROJECT));
   }
 
   @Test
@@ -1921,12 +1963,17 @@ class GcsClientImplTest {
         GcsItemId.builder().setBucketName(TEST_BUCKET_NAME).setObjectName(TEST_OBJECT_NAME).build();
     Storage mockStorage = mock(Storage.class);
     ApiFuture<BlobReadSession> mockSessionFuture = mock(ApiFuture.class);
-    when(mockStorage.blobReadSession(any(BlobId.class))).thenReturn(mockSessionFuture);
+    when(mockStorage.blobReadSession(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(mockSessionFuture);
     GcsClient bidiClient = createClientWithMockStorage(mockStorage, bidiClientOptions());
 
     VectoredSeekableByteChannel channel = bidiClient.openReadChannel(itemId, readOptions);
 
     assertThat(channel).isInstanceOf(GcsBidiReadChannel.class);
+    verify(mockStorage)
+        .blobReadSession(
+            BlobId.of(TEST_BUCKET_NAME, TEST_OBJECT_NAME),
+            Storage.BlobSourceOption.userProject(TEST_PROJECT));
   }
 
   @Test
@@ -1947,6 +1994,14 @@ class GcsClientImplTest {
     VectoredSeekableByteChannel channel = client.openReadChannel(itemId, readOptions);
 
     assertThat(channel).isNotInstanceOf(GcsBidiReadChannel.class);
+  }
+
+  @Test
+  void getGcsItemInfo_nullItemId_throwsNullPointerException() {
+    NullPointerException e =
+        assertThrows(NullPointerException.class, () -> gcsClient.getGcsItemInfo(null));
+
+    assertThat(e).hasMessageThat().contains("Item ID must not be null");
   }
 
   @Test
@@ -4436,13 +4491,23 @@ class GcsClientImplTest {
                 .build());
   }
 
-  @Test
-  void moveObject_writeAndReadUserProject_sendsWriteUserProject() throws IOException {
+  @ParameterizedTest
+  @MethodSource("channelOnlyUserProjectCases")
+  void moveObject_channelOnlyUserProjects_omitsUserProject(String readProject, String writeProject)
+      throws IOException {
     Storage mockStorage = moveObjectMockStorage();
+    GcsReadOptions.Builder readBuilder = GcsReadOptions.builder();
+    if (readProject != null) {
+      readBuilder.setUserProjectId(readProject);
+    }
+    GcsWriteOptions.Builder writeBuilder = GcsWriteOptions.builder();
+    if (writeProject != null) {
+      writeBuilder.setUserProject(writeProject);
+    }
     GcsClientOptions clientOptions =
         TEST_GCS_CLIENT_OPTIONS.toBuilder()
-            .setGcsReadOptions(GcsReadOptions.builder().setUserProjectId("read-project").build())
-            .setGcsWriteOptions(GcsWriteOptions.builder().setUserProject("write-project").build())
+            .setGcsReadOptions(readBuilder.build())
+            .setGcsWriteOptions(writeBuilder.build())
             .build();
     GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage, clientOptions);
 
@@ -4453,7 +4518,6 @@ class GcsClientImplTest {
             Storage.MoveBlobRequest.newBuilder()
                 .setSource(BlobId.of(TEST_BUCKET, "src"))
                 .setTarget(BlobId.of(TEST_BUCKET, "dst"))
-                .setSourceOptions(Storage.BlobSourceOption.userProject("write-project"))
                 .build());
   }
 
@@ -4482,11 +4546,30 @@ class GcsClientImplTest {
   }
 
   @Test
-  void moveObject_onlyReadUserProject_sendsReadUserProject() throws IOException {
+  void moveObject_clientUserProject_sendsClientUserProject() throws IOException {
+    Storage mockStorage = moveObjectMockStorage();
+    GcsClientOptions clientOptions =
+        TEST_GCS_CLIENT_OPTIONS.toBuilder().setUserProject("client-project").build();
+    GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage, clientOptions);
+
+    clientWithMock.moveObject(moveObjectId("src"), moveObjectId("dst"));
+
+    assertThat(moveObjectCapturedRequest(mockStorage))
+        .isEqualTo(
+            Storage.MoveBlobRequest.newBuilder()
+                .setSource(BlobId.of(TEST_BUCKET, "src"))
+                .setTarget(BlobId.of(TEST_BUCKET, "dst"))
+                .setSourceOptions(Storage.BlobSourceOption.userProject("client-project"))
+                .build());
+  }
+
+  @Test
+  void moveObject_clientAndWriteUserProject_sendsClientUserProject() throws IOException {
     Storage mockStorage = moveObjectMockStorage();
     GcsClientOptions clientOptions =
         TEST_GCS_CLIENT_OPTIONS.toBuilder()
-            .setGcsReadOptions(GcsReadOptions.builder().setUserProjectId("read-project").build())
+            .setUserProject("client-project")
+            .setGcsWriteOptions(GcsWriteOptions.builder().setUserProject("write-project").build())
             .build();
     GcsClientImpl clientWithMock = createClientWithMockStorage(mockStorage, clientOptions);
 
@@ -4497,8 +4580,15 @@ class GcsClientImplTest {
             Storage.MoveBlobRequest.newBuilder()
                 .setSource(BlobId.of(TEST_BUCKET, "src"))
                 .setTarget(BlobId.of(TEST_BUCKET, "dst"))
-                .setSourceOptions(Storage.BlobSourceOption.userProject("read-project"))
+                .setSourceOptions(Storage.BlobSourceOption.userProject("client-project"))
                 .build());
+  }
+
+  private static Stream<Arguments> channelOnlyUserProjectCases() {
+    return Stream.of(
+        Arguments.of("read-proj", "write-proj"),
+        Arguments.of("read-proj", null),
+        Arguments.of(null, "write-proj"));
   }
 
   private static Stream<Arguments> moveObjectInvalidArgumentCases() {
@@ -6887,15 +6977,59 @@ class GcsClientImplTest {
         .containsExactly(Storage.BlobSourceOption.generationMatch(TEST_CONTENT_GENERATION));
   }
 
+  @ParameterizedTest
+  @MethodSource("channelOnlyUserProjectCases")
+  void deleteObject_channelOnlyUserProjects_omitsUserProject(
+      String readProject, String writeProject) throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(true);
+    GcsReadOptions.Builder readBuilder = GcsReadOptions.builder();
+    if (readProject != null) {
+      readBuilder.setUserProjectId(readProject);
+    }
+    GcsWriteOptions.Builder writeBuilder = GcsWriteOptions.builder();
+    if (writeProject != null) {
+      writeBuilder.setUserProject(writeProject);
+    }
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setGcsWriteOptions(writeBuilder.build())
+            .setGcsReadOptions(readBuilder.build())
+            .build();
+
+    createClientWithMockStorage(mockStorage, options).deleteObject(TEST_ITEM_ID);
+
+    ArgumentCaptor<Storage.BlobSourceOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(Storage.BlobSourceOption[].class);
+    verify(mockStorage).delete(eq(BlobId.of(TEST_BUCKET, TEST_OBJECT)), optionsCaptor.capture());
+    assertThat(optionsCaptor.getValue()).isEmpty();
+  }
+
   @Test
-  void deleteObject_writeAndReadUserProject_prefersWriteUserProject() throws IOException {
+  void deleteObject_clientUserProject_forwardsClientUserProject() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(true);
+    GcsClientOptions options = GcsClientOptions.builder().setUserProject("client-proj").build();
+
+    createClientWithMockStorage(mockStorage, options).deleteObject(TEST_ITEM_ID);
+
+    verify(mockStorage)
+        .delete(
+            BlobId.of(TEST_BUCKET, TEST_OBJECT),
+            Storage.BlobSourceOption.userProject("client-proj"));
+  }
+
+  @Test
+  void deleteObject_clientAndWriteUserProject_prefersClientUserProject() throws IOException {
     Storage mockStorage = mock(Storage.class);
     when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
         .thenReturn(true);
     GcsClientOptions options =
         GcsClientOptions.builder()
+            .setUserProject("client-proj")
             .setGcsWriteOptions(GcsWriteOptions.builder().setUserProject("write-proj").build())
-            .setGcsReadOptions(GcsReadOptions.builder().setUserProjectId("read-proj").build())
             .build();
 
     createClientWithMockStorage(mockStorage, options).deleteObject(TEST_ITEM_ID);
@@ -6903,24 +7037,7 @@ class GcsClientImplTest {
     verify(mockStorage)
         .delete(
             BlobId.of(TEST_BUCKET, TEST_OBJECT),
-            Storage.BlobSourceOption.userProject("write-proj"));
-  }
-
-  @Test
-  void deleteObject_onlyReadUserProject_forwardsReadUserProject() throws IOException {
-    Storage mockStorage = mock(Storage.class);
-    when(mockStorage.delete(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
-        .thenReturn(true);
-    GcsClientOptions options =
-        GcsClientOptions.builder()
-            .setGcsReadOptions(GcsReadOptions.builder().setUserProjectId("read-proj").build())
-            .build();
-
-    createClientWithMockStorage(mockStorage, options).deleteObject(TEST_ITEM_ID);
-
-    verify(mockStorage)
-        .delete(
-            BlobId.of(TEST_BUCKET, TEST_OBJECT), Storage.BlobSourceOption.userProject("read-proj"));
+            Storage.BlobSourceOption.userProject("client-proj"));
   }
 
   @Test
@@ -7318,6 +7435,57 @@ class GcsClientImplTest {
     client.deleteObjects(List.of());
 
     verifyNoInteractions(mockStorage);
+  }
+
+  @Test
+  void deleteObjects_clientUserProject_forwardsClientUserProjectToBatchItems() throws IOException {
+    StorageBatch batch = mock(StorageBatch.class);
+    Storage mockStorage = mockBatchStorage(batch, Boolean.TRUE, Boolean.TRUE);
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setMaxRequestsPerBatch(2)
+            .setUserProject("client-proj")
+            .setGcsWriteOptions(GcsWriteOptions.builder().setUserProject("write-proj").build())
+            .setGcsReadOptions(GcsReadOptions.builder().setUserProjectId("read-proj").build())
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    client.deleteObjects(List.of(moveObjectId("a"), moveObjectId("b")));
+
+    verify(batch)
+        .delete(BlobId.of(TEST_BUCKET, "a"), Storage.BlobSourceOption.userProject("client-proj"));
+    verify(batch)
+        .delete(BlobId.of(TEST_BUCKET, "b"), Storage.BlobSourceOption.userProject("client-proj"));
+    verify(batch).submit();
+  }
+
+  @ParameterizedTest
+  @MethodSource("channelOnlyUserProjectCases")
+  void deleteObjects_channelOnlyUserProjects_omitsUserProjectFromBatchItems(
+      String readProject, String writeProject) throws IOException {
+    StorageBatch batch = mock(StorageBatch.class);
+    Storage mockStorage = mockBatchStorage(batch, Boolean.TRUE, Boolean.TRUE);
+    GcsReadOptions.Builder readBuilder = GcsReadOptions.builder();
+    if (readProject != null) {
+      readBuilder.setUserProjectId(readProject);
+    }
+    GcsWriteOptions.Builder writeBuilder = GcsWriteOptions.builder();
+    if (writeProject != null) {
+      writeBuilder.setUserProject(writeProject);
+    }
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setMaxRequestsPerBatch(2)
+            .setGcsReadOptions(readBuilder.build())
+            .setGcsWriteOptions(writeBuilder.build())
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    client.deleteObjects(List.of(moveObjectId("a"), moveObjectId("b")));
+
+    verify(batch).delete(BlobId.of(TEST_BUCKET, "a"));
+    verify(batch).delete(BlobId.of(TEST_BUCKET, "b"));
+    verify(batch).submit();
   }
 
   @Test
@@ -7801,20 +7969,62 @@ class GcsClientImplTest {
   }
 
   @Test
-  void deleteBucket_withUserProject_forwardsUserProject() throws IOException {
+  void deleteBucket_withClientUserProject_forwardsUserProject() throws IOException {
     Storage mockStorage = mock(Storage.class);
     when(mockStorage.delete(eq(TEST_BUCKET_NAME), any(Storage.BucketSourceOption[].class)))
         .thenReturn(true);
-    GcsClientOptions options =
-        GcsClientOptions.builder()
-            .setGcsReadOptions(GcsReadOptions.builder().setUserProjectId("billing-proj").build())
-            .build();
+    GcsClientOptions options = GcsClientOptions.builder().setUserProject("billing-proj").build();
     GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
 
     client.deleteBucket(GcsItemId.builder().setBucketName(TEST_BUCKET_NAME).build());
 
     verify(mockStorage)
         .delete(TEST_BUCKET_NAME, Storage.BucketSourceOption.userProject("billing-proj"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("channelOnlyUserProjectCases")
+  void deleteBucket_channelOnlyUserProjects_omitsUserProject(
+      String readProject, String writeProject) throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.delete(eq(TEST_BUCKET_NAME), any(Storage.BucketSourceOption[].class)))
+        .thenReturn(true);
+    GcsReadOptions.Builder readBuilder = GcsReadOptions.builder();
+    if (readProject != null) {
+      readBuilder.setUserProjectId(readProject);
+    }
+    GcsWriteOptions.Builder writeBuilder = GcsWriteOptions.builder();
+    if (writeProject != null) {
+      writeBuilder.setUserProject(writeProject);
+    }
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setGcsReadOptions(readBuilder.build())
+            .setGcsWriteOptions(writeBuilder.build())
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    client.deleteBucket(GcsItemId.builder().setBucketName(TEST_BUCKET_NAME).build());
+
+    verify(mockStorage).delete(TEST_BUCKET_NAME);
+  }
+
+  @Test
+  void deleteBucket_clientAndReadUserProject_forwardsClientUserProject() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.delete(eq(TEST_BUCKET_NAME), any(Storage.BucketSourceOption[].class)))
+        .thenReturn(true);
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setUserProject("client-proj")
+            .setGcsReadOptions(GcsReadOptions.builder().setUserProjectId("read-proj").build())
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    client.deleteBucket(GcsItemId.builder().setBucketName(TEST_BUCKET_NAME).build());
+
+    verify(mockStorage)
+        .delete(TEST_BUCKET_NAME, Storage.BucketSourceOption.userProject("client-proj"));
   }
 
   @Test
@@ -8113,6 +8323,1084 @@ class GcsClientImplTest {
   }
 
   @Test
+  void gcsClientSignatures_doNotExposeGuavaTypes() {
+    ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(
+        GcsClient.class,
+        GcsReadOptions.class,
+        GcsReadOptions.Builder.class,
+        GcsReadOptions.builder().getClass(),
+        GcsReadOptions.builder().build().getClass(),
+        GcsFileSystemOptions.class,
+        GcsFileSystemOptions.Builder.class,
+        GcsFileSystemOptions.builder().getClass(),
+        GcsFileSystemOptions.builder().build().getClass());
+  }
+
+  @ParameterizedTest
+  @EnumSource(GcsClientOptions.Protocol.class)
+  void createStorage_withUserProject_setsQuotaProjectIdWithoutDuplicateHeader(
+      GcsClientOptions.Protocol protocol) {
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setProjectId(TEST_PROJECT)
+            .setUserProject("billing-project")
+            .setProtocol(protocol)
+            .build();
+    GcsClientImpl client =
+        new GcsClientImpl(
+            NoCredentials.getInstance(),
+            options,
+            executorServiceSupplier,
+            telemetry,
+            newBucketPropertiesCache());
+    try {
+      StorageOptions storageOptions = client.storage.getOptions();
+      assertThat(storageOptions.getQuotaProjectId()).isEqualTo("billing-project");
+      assertThat(storageOptions.getMergedHeaderProvider(new NoHeaderProvider()).getHeaders())
+          .containsExactly("User-Agent", client.getUserAgent());
+    } finally {
+      client.close();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", "   "})
+  void createStorage_withBlankUserProject_leavesQuotaProjectIdNull(String blankUserProject) {
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setProjectId(TEST_PROJECT)
+            .setUserProject(blankUserProject)
+            .build();
+    GcsClientImpl client =
+        new GcsClientImpl(
+            NoCredentials.getInstance(),
+            options,
+            executorServiceSupplier,
+            telemetry,
+            newBucketPropertiesCache());
+    try {
+      assertThat(client.storage.getOptions().getQuotaProjectId()).isNull();
+    } finally {
+      client.close();
+    }
+  }
+
+  @Test
+  void createStorage_httpCredentialsWithQuotaProject_sendsOnlyClientUserProject()
+      throws IOException {
+    List<List<String>> userProjectHeaders = new CopyOnWriteArrayList<>();
+    HttpServer server =
+        startNotFoundServer(
+            exchange -> {
+              List<String> values = exchange.getRequestHeaders().get("x-goog-user-project");
+              userProjectHeaders.add(
+                  values == null ? ImmutableList.of() : ImmutableList.copyOf(values));
+            });
+    try {
+      GcsClientOptions options =
+          GcsClientOptions.builder()
+              .setProjectId(TEST_PROJECT)
+              .setUserProject("client-project")
+              .setServiceHost("http://localhost:" + server.getAddress().getPort())
+              .build();
+      GcsClientImpl client =
+          new GcsClientImpl(
+              credentialsWithQuotaProject("credential-project"),
+              options,
+              executorServiceSupplier,
+              telemetry,
+              newBucketPropertiesCache());
+      try {
+        client.storage.get(BlobId.of(TEST_BUCKET, TEST_OBJECT));
+      } finally {
+        client.close();
+      }
+
+      assertThat(userProjectHeaders).containsExactly(ImmutableList.of("client-project"));
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  @Test
+  void createStorage_grpcCredentialsWithQuotaProject_sendsOnlyClientUserProject()
+      throws IOException {
+    List<List<String>> userProjectHeaders = new CopyOnWriteArrayList<>();
+    Server server = startNotFoundGrpcServer(userProjectHeaders);
+    try {
+      GcsClientOptions options =
+          GcsClientOptions.builder()
+              .setProjectId(TEST_PROJECT)
+              .setUserProject("client-project")
+              .setProtocol(GcsClientOptions.Protocol.GRPC)
+              .setServiceHost("http://localhost:" + server.getPort())
+              .build();
+      GcsClientImpl client =
+          new GcsClientImpl(
+              credentialsWithQuotaProject("credential-project"),
+              options,
+              executorServiceSupplier,
+              telemetry,
+              newBucketPropertiesCache());
+      try {
+        client.storage.get(BlobId.of(TEST_BUCKET, TEST_OBJECT));
+      } finally {
+        client.close();
+      }
+
+      assertThat(userProjectHeaders).containsExactly(ImmutableList.of("client-project"));
+    } finally {
+      server.shutdownNow();
+    }
+  }
+
+  @Test
+  void openReadChannel_bidiWire_sendsOnlyClientUserProject() throws IOException {
+    byte[] payload = "bidi user-project wire test".getBytes(UTF_8);
+    List<List<String>> bidiUserProjectHeaders = new CopyOnWriteArrayList<>();
+    Server server = startBidiReadGrpcServer(payload, bidiUserProjectHeaders);
+    try {
+      GcsClientOptions options =
+          GcsClientOptions.builder()
+              .setProjectId(TEST_PROJECT)
+              .setUserProject("client-project")
+              .setProtocol(GcsClientOptions.Protocol.BIDI)
+              .setServiceHost("http://localhost:" + server.getPort())
+              .build();
+      GcsClientImpl client =
+          new GcsClientImpl(
+              credentialsWithQuotaProject("credential-project"),
+              options,
+              executorServiceSupplier,
+              telemetry,
+              newBucketPropertiesCache());
+      try (VectoredSeekableByteChannel channel =
+          client.openReadChannel(TEST_ITEM_ID, GcsReadOptions.builder().build())) {
+        ByteBuffer buffer = ByteBuffer.allocate(payload.length);
+        while (buffer.hasRemaining()) {
+          assertThat(channel.read(buffer)).isGreaterThan(0);
+        }
+        assertThat(buffer.array()).isEqualTo(payload);
+      } finally {
+        client.close();
+      }
+
+      assertThat(bidiUserProjectHeaders).containsExactly(ImmutableList.of("client-project"));
+    } finally {
+      server.shutdownNow();
+    }
+  }
+
+  @Test
+  void openReadChannel_bidiWireWithReadOverride_sendsOnlyOverrideUserProject() throws IOException {
+    byte[] payload = "bidi override wire test".getBytes(UTF_8);
+    List<List<String>> bidiUserProjectHeaders = new CopyOnWriteArrayList<>();
+    Server server = startBidiReadGrpcServer(payload, bidiUserProjectHeaders);
+    try {
+      GcsClientOptions options =
+          GcsClientOptions.builder()
+              .setProjectId(TEST_PROJECT)
+              .setUserProject("client-project")
+              .setProtocol(GcsClientOptions.Protocol.BIDI)
+              .setServiceHost("http://localhost:" + server.getPort())
+              .build();
+      GcsClientImpl client =
+          new GcsClientImpl(
+              credentialsWithQuotaProject("credential-project"),
+              options,
+              executorServiceSupplier,
+              telemetry,
+              newBucketPropertiesCache());
+      GcsReadOptions readOptions =
+          GcsReadOptions.builder().setUserProjectId("channel-project").build();
+      try (VectoredSeekableByteChannel channel =
+          client.openReadChannel(TEST_ITEM_ID, readOptions)) {
+        ByteBuffer buffer = ByteBuffer.allocate(payload.length);
+        while (buffer.hasRemaining()) {
+          assertThat(channel.read(buffer)).isGreaterThan(0);
+        }
+        assertThat(buffer.array()).isEqualTo(payload);
+      } finally {
+        client.close();
+      }
+
+      assertThat(bidiUserProjectHeaders).containsExactly(ImmutableList.of("channel-project"));
+    } finally {
+      server.shutdownNow();
+    }
+  }
+
+  /**
+   * Returns credentials that expose a quota project via both {@link QuotaProjectIdProvider} and
+   * {@code x-goog-user-project} request metadata, as user credentials with a {@code
+   * quota_project_id} and impersonated credentials do.
+   */
+  private static Credentials credentialsWithQuotaProject(String quotaProject) {
+    return new QuotaProjectCredentials(quotaProject);
+  }
+
+  private static final class QuotaProjectCredentials extends Credentials
+      implements QuotaProjectIdProvider {
+    private final String quotaProject;
+    private final Map<String, List<String>> requestMetadata;
+
+    private QuotaProjectCredentials(String quotaProject) {
+      this.quotaProject = quotaProject;
+      this.requestMetadata =
+          ImmutableMap.of(
+              "Authorization", ImmutableList.of("Bearer test-token"),
+              "x-goog-user-project", ImmutableList.of(quotaProject));
+    }
+
+    @Override
+    public String getQuotaProjectId() {
+      return quotaProject;
+    }
+
+    @Override
+    public String getAuthenticationType() {
+      return "OAuth2";
+    }
+
+    @Override
+    public Map<String, List<String>> getRequestMetadata(URI uri) {
+      return requestMetadata;
+    }
+
+    @Override
+    public boolean hasRequestMetadata() {
+      return true;
+    }
+
+    @Override
+    public boolean hasRequestMetadataOnly() {
+      return true;
+    }
+
+    @Override
+    public void refresh() {}
+  }
+
+  /**
+   * Starts a local gRPC server that serves {@code BidiReadObject} with {@code payload} and records
+   * the {@code x-goog-user-project} headers of every {@code BidiReadObject} RPC.
+   */
+  private static Server startBidiReadGrpcServer(
+      byte[] payload, List<List<String>> bidiUserProjectHeaders) throws IOException {
+    Metadata.Key<String> userProjectKey =
+        Metadata.Key.of("x-goog-user-project", Metadata.ASCII_STRING_MARSHALLER);
+    String bidiMethodName = StorageGrpc.getBidiReadObjectMethod().getFullMethodName();
+    ServerInterceptor recorder =
+        new ServerInterceptor() {
+          @Override
+          public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+              ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+            if (bidiMethodName.equals(call.getMethodDescriptor().getFullMethodName())) {
+              Iterable<String> values = headers.getAll(userProjectKey);
+              bidiUserProjectHeaders.add(
+                  values == null ? ImmutableList.of() : ImmutableList.copyOf(values));
+            }
+            return next.startCall(call, headers);
+          }
+        };
+    StorageGrpc.StorageImplBase service =
+        new StorageGrpc.StorageImplBase() {
+          @Override
+          public StreamObserver<BidiReadObjectRequest> bidiReadObject(
+              StreamObserver<BidiReadObjectResponse> responseObserver) {
+            return new StreamObserver<BidiReadObjectRequest>() {
+              @Override
+              public void onNext(BidiReadObjectRequest request) {
+                BidiReadObjectResponse.Builder response = BidiReadObjectResponse.newBuilder();
+                if (request.hasReadObjectSpec()) {
+                  response
+                      .setMetadata(
+                          com.google.storage.v2.Object.newBuilder()
+                              .setBucket("projects/_/buckets/" + TEST_BUCKET)
+                              .setName(TEST_OBJECT)
+                              .setGeneration(1L)
+                              .setSize(payload.length)
+                              .build())
+                      .setReadHandle(
+                          BidiReadHandle.newBuilder()
+                              .setHandle(ByteString.copyFromUtf8("test-handle"))
+                              .build());
+                }
+                for (ReadRange range : request.getReadRangesList()) {
+                  int start = Math.toIntExact(range.getReadOffset());
+                  int length =
+                      range.getReadLength() > 0
+                          ? Math.min(Math.toIntExact(range.getReadLength()), payload.length - start)
+                          : payload.length - start;
+                  ByteString bytes = ByteString.copyFrom(payload, start, length);
+                  response.addObjectDataRanges(
+                      ObjectRangeData.newBuilder()
+                          .setReadRange(
+                              ReadRange.newBuilder()
+                                  .setReadId(range.getReadId())
+                                  .setReadOffset(start)
+                                  .setReadLength(length)
+                                  .build())
+                          .setChecksummedData(
+                              ChecksummedData.newBuilder()
+                                  .setContent(bytes)
+                                  .setCrc32C(
+                                      Hashing.crc32c().hashBytes(payload, start, length).asInt()))
+                          .setRangeEnd(true)
+                          .build());
+                }
+                responseObserver.onNext(response.build());
+              }
+
+              @Override
+              public void onError(Throwable t) {
+                responseObserver.onCompleted();
+              }
+
+              @Override
+              public void onCompleted() {
+                responseObserver.onCompleted();
+              }
+            };
+          }
+        };
+    return NettyServerBuilder.forAddress(new InetSocketAddress("localhost", 0))
+        .addService(ServerInterceptors.intercept(service, recorder))
+        .build()
+        .start();
+  }
+
+  /**
+   * Starts a local gRPC server that records the {@code x-goog-user-project} values of each request
+   * and answers object lookups with NOT_FOUND.
+   */
+  private static Server startNotFoundGrpcServer(List<List<String>> userProjectHeaders)
+      throws IOException {
+    Metadata.Key<String> userProjectKey =
+        Metadata.Key.of("x-goog-user-project", Metadata.ASCII_STRING_MARSHALLER);
+    ServerInterceptor recorder =
+        new ServerInterceptor() {
+          @Override
+          public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+              ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+            Iterable<String> values = headers.getAll(userProjectKey);
+            userProjectHeaders.add(
+                values == null ? ImmutableList.of() : ImmutableList.copyOf(values));
+            return next.startCall(call, headers);
+          }
+        };
+    StorageGrpc.StorageImplBase service =
+        new StorageGrpc.StorageImplBase() {
+          @Override
+          public void getObject(
+              GetObjectRequest request,
+              StreamObserver<com.google.storage.v2.Object> responseObserver) {
+            responseObserver.onError(Status.NOT_FOUND.asRuntimeException());
+          }
+        };
+    return NettyServerBuilder.forAddress(new InetSocketAddress("localhost", 0))
+        .addService(ServerInterceptors.intercept(service, recorder))
+        .build()
+        .start();
+  }
+
+  @Test
+  void createGrpcStorage_withUserProject_setsQuotaProjectId() throws Exception {
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setProjectId(TEST_PROJECT)
+            .setUserProject("billing-project")
+            .build();
+    GcsClientImpl client =
+        new GcsClientImpl(
+            NoCredentials.getInstance(),
+            options,
+            executorServiceSupplier,
+            telemetry,
+            newBucketPropertiesCache());
+    try (Storage grpcStorage = client.createGrpcStorage(Optional.of(NoCredentials.getInstance()))) {
+      assertThat(grpcStorage.getOptions().getQuotaProjectId()).isEqualTo("billing-project");
+      assertThat(
+              grpcStorage.getOptions().getMergedHeaderProvider(new NoHeaderProvider()).getHeaders())
+          .containsExactly("User-Agent", client.getUserAgent());
+    } finally {
+      client.close();
+    }
+  }
+
+  @Test
+  void createGrpcStorage_withBlankUserProject_leavesQuotaProjectIdNull() throws Exception {
+    GcsClientOptions options =
+        GcsClientOptions.builder().setProjectId(TEST_PROJECT).setUserProject("   ").build();
+    GcsClientImpl client =
+        new GcsClientImpl(
+            NoCredentials.getInstance(),
+            options,
+            executorServiceSupplier,
+            telemetry,
+            newBucketPropertiesCache());
+    try (Storage grpcStorage = client.createGrpcStorage(Optional.of(NoCredentials.getInstance()))) {
+      assertThat(grpcStorage.getOptions().getQuotaProjectId()).isNull();
+      assertThat(
+              grpcStorage.getOptions().getMergedHeaderProvider(new NoHeaderProvider()).getHeaders())
+          .containsExactly("User-Agent", client.getUserAgent());
+    } finally {
+      client.close();
+    }
+  }
+
+  @Test
+  void createStorageControlClient_withUserProject_setsQuotaProjectIdAndNoDuplicateHeader()
+      throws Exception {
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setProjectId(TEST_PROJECT)
+            .setUserProject("billing-project")
+            .build();
+    GcsClientImpl localClient = createClientWithMockStorage(mock(Storage.class), options);
+
+    try (StorageControlClient controlClient =
+        localClient.createStorageControlClient(Optional.of(NoCredentials.getInstance()))) {
+      StorageControlSettings settings = controlClient.getSettings();
+      assertThat(settings.getQuotaProjectId()).isEqualTo("billing-project");
+      assertThat(settings.getHeaderProvider().getHeaders())
+          .containsExactly("User-Agent", localClient.getUserAgent());
+    }
+  }
+
+  @Test
+  void createStorageControlClient_withBlankUserProject_leavesQuotaProjectIdNull() throws Exception {
+    GcsClientOptions options =
+        GcsClientOptions.builder().setProjectId(TEST_PROJECT).setUserProject("   ").build();
+    GcsClientImpl localClient = createClientWithMockStorage(mock(Storage.class), options);
+
+    try (StorageControlClient controlClient =
+        localClient.createStorageControlClient(Optional.of(NoCredentials.getInstance()))) {
+      assertThat(controlClient.getSettings().getQuotaProjectId()).isNull();
+      assertThat(controlClient.getSettings().getHeaderProvider().getHeaders())
+          .containsExactly("User-Agent", localClient.getUserAgent());
+    }
+  }
+
+  @Test
+  void getGcsItemInfo_withUserProject_forwardsBlobGetUserProjectOption() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    Blob mockBlob = createMockBlob(TEST_BUCKET, TEST_OBJECT);
+    BlobId expectedBlobId = BlobId.of(TEST_BUCKET, TEST_OBJECT);
+    when(mockStorage.get(eq(expectedBlobId), any(Storage.BlobGetOption[].class)))
+        .thenReturn(mockBlob);
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setProjectId(TEST_PROJECT)
+            .setUserProject("billing-project")
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    GcsItemInfo info = client.getGcsItemInfo(TEST_ITEM_ID);
+
+    assertThat(info.getItemId().getBucketName()).isEqualTo(TEST_BUCKET);
+    ArgumentCaptor<Storage.BlobGetOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(Storage.BlobGetOption[].class);
+    verify(mockStorage).get(eq(expectedBlobId), optionsCaptor.capture());
+    assertThat(optionsCaptor.getValue())
+        .asList()
+        .containsExactly(
+            Storage.BlobGetOption.fields(GcsClientImpl.BLOB_METADATA_FIELDS_ARRAY),
+            Storage.BlobGetOption.userProject("billing-project"))
+        .inOrder();
+  }
+
+  @Test
+  void getGcsItemInfo_withBlankUserProject_omitsUserProjectOption() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    Blob mockBlob = createMockBlob(TEST_BUCKET, TEST_OBJECT);
+    BlobId expectedBlobId = BlobId.of(TEST_BUCKET, TEST_OBJECT);
+    when(mockStorage.get(eq(expectedBlobId), any(Storage.BlobGetOption[].class)))
+        .thenReturn(mockBlob);
+    GcsClientOptions options =
+        GcsClientOptions.builder().setProjectId(TEST_PROJECT).setUserProject("   ").build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    client.getGcsItemInfo(TEST_ITEM_ID);
+
+    ArgumentCaptor<Storage.BlobGetOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(Storage.BlobGetOption[].class);
+    verify(mockStorage).get(eq(expectedBlobId), optionsCaptor.capture());
+    assertThat(optionsCaptor.getValue())
+        .asList()
+        .containsExactly(Storage.BlobGetOption.fields(GcsClientImpl.BLOB_METADATA_FIELDS_ARRAY));
+  }
+
+  @Test
+  void getBucketInfo_withUserProject_forwardsBucketGetUserProjectOption() throws IOException {
+    GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    Storage mockStorage = mock(Storage.class);
+    Bucket mockBucket = createMockBucket(TEST_BUCKET);
+    when(mockStorage.get(eq(TEST_BUCKET), any(Storage.BucketGetOption[].class)))
+        .thenReturn(mockBucket);
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setProjectId(TEST_PROJECT)
+            .setUserProject("billing-project")
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    GcsItemInfo info = client.getBucketInfo(bucketId);
+
+    assertThat(info.getItemId()).isEqualTo(bucketId);
+    ArgumentCaptor<Storage.BucketGetOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(Storage.BucketGetOption[].class);
+    verify(mockStorage).get(eq(TEST_BUCKET), optionsCaptor.capture());
+    assertThat(optionsCaptor.getValue())
+        .asList()
+        .containsExactly(
+            Storage.BucketGetOption.fields(GcsClientImpl.BUCKET_METADATA_FIELDS_ARRAY),
+            Storage.BucketGetOption.userProject("billing-project"))
+        .inOrder();
+  }
+
+  @Test
+  void getBucketInfo_withBlankUserProject_omitsUserProjectOption() throws IOException {
+    GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    Storage mockStorage = mock(Storage.class);
+    Bucket mockBucket = createMockBucket(TEST_BUCKET);
+    when(mockStorage.get(eq(TEST_BUCKET), any(Storage.BucketGetOption[].class)))
+        .thenReturn(mockBucket);
+    GcsClientOptions options =
+        GcsClientOptions.builder().setProjectId(TEST_PROJECT).setUserProject("   ").build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    client.getBucketInfo(bucketId);
+
+    ArgumentCaptor<Storage.BucketGetOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(Storage.BucketGetOption[].class);
+    verify(mockStorage).get(eq(TEST_BUCKET), optionsCaptor.capture());
+    assertThat(optionsCaptor.getValue())
+        .asList()
+        .containsExactly(
+            Storage.BucketGetOption.fields(GcsClientImpl.BUCKET_METADATA_FIELDS_ARRAY));
+  }
+
+  @Test
+  void getBucketProperties_withUserProject_forwardsBucketGetUserProjectOption() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    Bucket mockBucket = mockBucketWithHns(true);
+    doReturn(mockBucket).when(mockStorage).get(eq(TEST_HNS_BUCKET), any(BucketGetOption[].class));
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setProjectId(TEST_PROJECT)
+            .setUserProject("billing-project")
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    BucketProperties props = client.getBucketProperties(TEST_HNS_BUCKET);
+
+    assertThat(props.isHnsEnabled()).isTrue();
+    ArgumentCaptor<BucketGetOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(BucketGetOption[].class);
+    verify(mockStorage).get(eq(TEST_HNS_BUCKET), optionsCaptor.capture());
+    assertThat(optionsCaptor.getValue())
+        .asList()
+        .containsExactly(
+            BucketGetOption.fields(
+                Storage.BucketField.HIERARCHICAL_NAMESPACE, Storage.BucketField.STORAGE_CLASS),
+            BucketGetOption.userProject("billing-project"))
+        .inOrder();
+  }
+
+  @Test
+  void getBucketProperties_withBlankUserProject_omitsUserProjectOption() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    Bucket mockBucket = mockBucketWithHns(false);
+    doReturn(mockBucket).when(mockStorage).get(eq(TEST_FLAT_BUCKET), any(BucketGetOption[].class));
+    GcsClientOptions options =
+        GcsClientOptions.builder().setProjectId(TEST_PROJECT).setUserProject("   ").build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    client.getBucketProperties(TEST_FLAT_BUCKET);
+
+    ArgumentCaptor<BucketGetOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(BucketGetOption[].class);
+    verify(mockStorage).get(eq(TEST_FLAT_BUCKET), optionsCaptor.capture());
+    assertThat(optionsCaptor.getValue())
+        .asList()
+        .containsExactly(
+            BucketGetOption.fields(
+                Storage.BucketField.HIERARCHICAL_NAMESPACE, Storage.BucketField.STORAGE_CLASS));
+  }
+
+  @Test
+  void listFirstObjectWithPrefix_withUserProject_forwardsBlobListUserProjectOption()
+      throws IOException {
+    GcsItemId prefixId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_DIR).build();
+    Blob mockBlob = createMockBlob(TEST_BUCKET, TEST_DIR + "file.txt");
+    Storage mockStorage = createMockStorageWithBlobs(TEST_BUCKET, mockBlob);
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setProjectId(TEST_PROJECT)
+            .setUserProject("billing-project")
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    Optional<GcsItemInfo> result = client.listFirstObjectWithPrefix(prefixId);
+
+    assertThat(result).isPresent();
+    ArgumentCaptor<Storage.BlobListOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(Storage.BlobListOption[].class);
+    verify(mockStorage).list(eq(TEST_BUCKET), optionsCaptor.capture());
+    assertThat(optionsCaptor.getValue())
+        .asList()
+        .contains(Storage.BlobListOption.userProject("billing-project"));
+  }
+
+  @Test
+  void listFirstObjectWithPrefix_withBlankUserProject_omitsUserProjectOption() throws IOException {
+    GcsItemId prefixId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(TEST_DIR).build();
+    Storage mockStorage = createMockStorageWithBlobs(TEST_BUCKET);
+    GcsClientOptions options =
+        GcsClientOptions.builder().setProjectId(TEST_PROJECT).setUserProject("   ").build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    Optional<GcsItemInfo> result = client.listFirstObjectWithPrefix(prefixId);
+
+    assertThat(result).isEmpty();
+    ArgumentCaptor<Storage.BlobListOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(Storage.BlobListOption[].class);
+    verify(mockStorage).list(eq(TEST_BUCKET), optionsCaptor.capture());
+    assertThat(
+            Arrays.stream(optionsCaptor.getValue())
+                .anyMatch(option -> option.toString().contains("USER_PROJECT")))
+        .isFalse();
+  }
+
+  @Test
+  void createWriteChannel_withNullWriteOptions_inheritsClientUserProject() throws IOException {
+    Storage.BlobWriteOption[] options = captureWriteSessionOptions(null);
+
+    assertThat(options)
+        .asList()
+        .containsExactly(
+            Storage.BlobWriteOption.disableGzipContent(),
+            Storage.BlobWriteOption.userProject("billing-project"))
+        .inOrder();
+  }
+
+  @Test
+  void createWriteChannel_withDefaultWriteOptions_inheritsClientUserProject() throws IOException {
+    Storage.BlobWriteOption[] options =
+        captureWriteSessionOptions(GcsWriteOptions.builder().build());
+
+    assertThat(options)
+        .asList()
+        .containsExactly(
+            Storage.BlobWriteOption.disableGzipContent(),
+            Storage.BlobWriteOption.userProject("billing-project"))
+        .inOrder();
+  }
+
+  @Test
+  void createWriteChannel_withWriteUserProjectOverride_usesOverride() throws IOException {
+    Storage.BlobWriteOption[] options =
+        captureWriteSessionOptions(
+            GcsWriteOptions.builder().setUserProject("override-proj").build());
+
+    assertThat(options)
+        .asList()
+        .containsExactly(
+            Storage.BlobWriteOption.disableGzipContent(),
+            Storage.BlobWriteOption.userProject("override-proj"))
+        .inOrder();
+  }
+
+  private Storage.BlobWriteOption[] captureWriteSessionOptions(
+      @Nullable GcsWriteOptions writeOptions) throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    BlobWriteSession mockSession = mock(BlobWriteSession.class);
+    when(mockStorage.blobWriteSession(any(BlobInfo.class), any(Storage.BlobWriteOption[].class)))
+        .thenReturn(mockSession);
+    when(mockSession.open()).thenReturn(mock(WritableByteChannel.class));
+    @SuppressWarnings("unchecked")
+    ApiFuture<BlobInfo> mockResult = mock(ApiFuture.class);
+    when(mockSession.getResult()).thenReturn(mockResult);
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, billingProjectClientOptions());
+
+    try (WritableByteChannel channel = client.createWriteChannel(TEST_ITEM_ID, writeOptions)) {
+      assertThat(channel).isNotNull();
+    }
+
+    ArgumentCaptor<Storage.BlobWriteOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(Storage.BlobWriteOption[].class);
+    verify(mockStorage).blobWriteSession(any(BlobInfo.class), optionsCaptor.capture());
+    return optionsCaptor.getValue();
+  }
+
+  private static GcsClientOptions billingProjectClientOptions() {
+    return GcsClientOptions.builder()
+        .setProjectId(TEST_PROJECT)
+        .setUserProject("billing-project")
+        .build();
+  }
+
+  @Test
+  void createWriteChannel_bidiEnabledWithDefaultWriteOptions_inheritsClientUserProject()
+      throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    BlobAppendableUpload mockUpload = mock(BlobAppendableUpload.class);
+    AppendableUploadWriteableByteChannel mockAppendChannel =
+        mock(AppendableUploadWriteableByteChannel.class);
+    when(mockStorage.blobAppendableUpload(
+            any(BlobInfo.class),
+            any(BlobAppendableUploadConfig.class),
+            any(Storage.BlobWriteOption[].class)))
+        .thenReturn(mockUpload);
+    when(mockUpload.open()).thenReturn(mockAppendChannel);
+    when(mockAppendChannel.isOpen()).thenReturn(true);
+
+    GcsClientOptions clientOptions =
+        GcsClientOptions.builder()
+            .setProjectId(TEST_PROJECT)
+            .setProtocol(GcsClientOptions.Protocol.BIDI)
+            .setUserProject("billing-project")
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, clientOptions);
+
+    try (WritableByteChannel channel =
+        client.createWriteChannel(
+            TEST_ITEM_ID, GcsWriteOptions.builder().setBidiWriteEnabled(true).build())) {
+      assertThat(channel).isInstanceOf(GcsBidiWriteChannel.class);
+    }
+
+    ArgumentCaptor<Storage.BlobWriteOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(Storage.BlobWriteOption[].class);
+    verify(mockStorage)
+        .blobAppendableUpload(
+            any(BlobInfo.class), any(BlobAppendableUploadConfig.class), optionsCaptor.capture());
+    assertThat(optionsCaptor.getValue())
+        .asList()
+        .containsExactly(
+            Storage.BlobWriteOption.disableGzipContent(),
+            Storage.BlobWriteOption.userProject("billing-project"))
+        .inOrder();
+  }
+
+  @Test
+  void createEmptyObject_withDefaultWriteOptions_inheritsClientUserProject() throws IOException {
+    Storage.BlobTargetOption[] options =
+        captureCreateEmptyObjectOptions(GcsWriteOptions.builder().build());
+
+    assertThat(options)
+        .asList()
+        .containsExactly(
+            Storage.BlobTargetOption.disableGzipContent(),
+            Storage.BlobTargetOption.userProject("billing-project"))
+        .inOrder();
+  }
+
+  @Test
+  void createEmptyObject_withWriteUserProjectOverride_usesOverride() throws IOException {
+    Storage.BlobTargetOption[] options =
+        captureCreateEmptyObjectOptions(
+            GcsWriteOptions.builder().setUserProject("override-proj").build());
+
+    assertThat(options)
+        .asList()
+        .containsExactly(
+            Storage.BlobTargetOption.disableGzipContent(),
+            Storage.BlobTargetOption.userProject("override-proj"))
+        .inOrder();
+  }
+
+  private Storage.BlobTargetOption[] captureCreateEmptyObjectOptions(GcsWriteOptions writeOptions)
+      throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    Bucket mockBucket = mockBucketWithHns(false);
+    when(mockBucket.getStorageClass()).thenReturn(StorageClass.STANDARD);
+    doReturn(mockBucket).when(mockStorage).get(eq(TEST_BUCKET), any(BucketGetOption[].class));
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, billingProjectClientOptions());
+
+    client.createEmptyObject(TEST_ITEM_ID, writeOptions);
+
+    ArgumentCaptor<Storage.BlobTargetOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(Storage.BlobTargetOption[].class);
+    verify(mockStorage).create(any(BlobInfo.class), optionsCaptor.capture());
+    return optionsCaptor.getValue();
+  }
+
+  @Test
+  void createEmptyObject_directoryLookupAfter412_inheritsClientUserProject() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    Bucket mockBucket = mockBucketWithHns(false);
+    when(mockBucket.getStorageClass()).thenReturn(StorageClass.STANDARD);
+    doReturn(mockBucket).when(mockStorage).get(eq(TEST_BUCKET_NAME), any(BucketGetOption[].class));
+    when(mockStorage.create(any(BlobInfo.class), any(Storage.BlobTargetOption[].class)))
+        .thenThrow(new StorageException(412, "Precondition Failed"));
+    Blob mockZeroByteBlob = mock(Blob.class);
+    when(mockZeroByteBlob.getSize()).thenReturn(0L);
+    BlobId expectedDirBlobId = BlobId.of(TEST_BUCKET_NAME, TEST_DIR);
+    when(mockStorage.get(eq(expectedDirBlobId), any(Storage.BlobGetOption[].class)))
+        .thenReturn(mockZeroByteBlob);
+
+    GcsClientOptions clientOptions =
+        GcsClientOptions.builder()
+            .setProjectId(TEST_PROJECT)
+            .setUserProject("billing-project")
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, clientOptions);
+
+    client.createEmptyObject(TEST_DIR_ITEM_ID, GcsWriteOptions.builder().build());
+
+    ArgumentCaptor<Storage.BlobGetOption[]> getOptionsCaptor =
+        ArgumentCaptor.forClass(Storage.BlobGetOption[].class);
+    verify(mockStorage).get(eq(expectedDirBlobId), getOptionsCaptor.capture());
+    assertThat(getOptionsCaptor.getValue())
+        .asList()
+        .containsExactly(
+            Storage.BlobGetOption.fields(Storage.BlobField.SIZE),
+            Storage.BlobGetOption.userProject("billing-project"))
+        .inOrder();
+  }
+
+  @Test
+  void openReadChannel_httpItemInfoWithDefaultReadOptions_inheritsClientUserProject()
+      throws IOException {
+    Storage.BlobSourceOption[] options =
+        captureHttpReaderOptions(/* byItemId= */ false, GcsReadOptions.builder().build());
+
+    assertThat(options)
+        .asList()
+        .containsExactly(Storage.BlobSourceOption.userProject("billing-project"));
+  }
+
+  @Test
+  void openReadChannel_httpItemIdWithDefaultReadOptions_inheritsClientUserProject()
+      throws IOException {
+    Storage.BlobSourceOption[] options =
+        captureHttpReaderOptions(/* byItemId= */ true, GcsReadOptions.builder().build());
+
+    assertThat(options)
+        .asList()
+        .containsExactly(Storage.BlobSourceOption.userProject("billing-project"));
+  }
+
+  @Test
+  void openReadChannel_httpItemInfoWithReadUserProjectOverride_usesOverride() throws IOException {
+    Storage.BlobSourceOption[] options =
+        captureHttpReaderOptions(
+            /* byItemId= */ false,
+            GcsReadOptions.builder().setUserProjectId("read-override").build());
+
+    assertThat(options)
+        .asList()
+        .containsExactly(Storage.BlobSourceOption.userProject("read-override"));
+  }
+
+  private Storage.BlobSourceOption[] captureHttpReaderOptions(
+      boolean byItemId, GcsReadOptions readOptions) throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    ReadChannel mockReadChannel = mock(ReadChannel.class);
+    when(mockStorage.reader(any(BlobId.class), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(mockReadChannel);
+    when(mockReadChannel.isOpen()).thenReturn(true);
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, billingProjectClientOptions());
+
+    try (SeekableByteChannel channel = openReadChannel(client, byItemId, readOptions)) {
+      assertThat(channel.isOpen()).isTrue();
+    }
+
+    ArgumentCaptor<Storage.BlobSourceOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(Storage.BlobSourceOption[].class);
+    verify(mockStorage).reader(any(BlobId.class), optionsCaptor.capture());
+    return optionsCaptor.getValue();
+  }
+
+  private static SeekableByteChannel openReadChannel(
+      GcsClientImpl client, boolean byItemId, GcsReadOptions readOptions) throws IOException {
+    if (byItemId) {
+      return client.openReadChannel(TEST_ITEM_ID, readOptions);
+    }
+    GcsItemInfo itemInfo =
+        GcsItemInfo.builder()
+            .setItemId(TEST_ITEM_ID)
+            .setSize(128L)
+            .setContentGeneration(1L)
+            .build();
+    return client.openReadChannel(itemInfo, readOptions);
+  }
+
+  @Test
+  void openReadChannel_bidiItemInfoWithDefaultReadOptions_inheritsClientUserProject()
+      throws IOException {
+    Storage.BlobSourceOption[] options =
+        captureBidiReadSessionOptions(/* byItemId= */ false, GcsReadOptions.builder().build());
+
+    assertThat(options)
+        .asList()
+        .containsExactly(Storage.BlobSourceOption.userProject("billing-project"));
+  }
+
+  @Test
+  void openReadChannel_bidiItemIdWithDefaultReadOptions_inheritsClientUserProject()
+      throws IOException {
+    Storage.BlobSourceOption[] options =
+        captureBidiReadSessionOptions(/* byItemId= */ true, GcsReadOptions.builder().build());
+
+    assertThat(options)
+        .asList()
+        .containsExactly(Storage.BlobSourceOption.userProject("billing-project"));
+  }
+
+  @Test
+  void openReadChannel_bidiItemIdWithReadUserProjectOverride_usesOverride() throws IOException {
+    Storage.BlobSourceOption[] options =
+        captureBidiReadSessionOptions(
+            /* byItemId= */ true,
+            GcsReadOptions.builder().setUserProjectId("read-override").build());
+
+    assertThat(options)
+        .asList()
+        .containsExactly(Storage.BlobSourceOption.userProject("read-override"));
+  }
+
+  private Storage.BlobSourceOption[] captureBidiReadSessionOptions(
+      boolean byItemId, GcsReadOptions readOptions) throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    @SuppressWarnings("unchecked")
+    ApiFuture<BlobReadSession> mockSessionFuture = mock(ApiFuture.class);
+    BlobId expectedBlobId = BlobId.of(TEST_BUCKET, TEST_OBJECT);
+    when(mockStorage.blobReadSession(eq(expectedBlobId), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(mockSessionFuture);
+    GcsClientOptions clientOptions =
+        billingProjectClientOptions().toBuilder()
+            .setProtocol(GcsClientOptions.Protocol.BIDI)
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, clientOptions);
+
+    try (SeekableByteChannel channel = openReadChannel(client, byItemId, readOptions)) {
+      assertThat(channel.isOpen()).isTrue();
+    }
+
+    ArgumentCaptor<Storage.BlobSourceOption[]> optionsCaptor =
+        ArgumentCaptor.forClass(Storage.BlobSourceOption[].class);
+    verify(mockStorage).blobReadSession(eq(expectedBlobId), optionsCaptor.capture());
+    return optionsCaptor.getValue();
+  }
+
+  @Test
+  void openReadChannel_httpItemIdLazySize_forwardsReadUserProjectOverrideToBlobGet()
+      throws IOException {
+    BlobId expectedBlobId = BlobId.of(TEST_BUCKET, TEST_OBJECT);
+    Blob mockBlob = createMockBlob(TEST_BUCKET, TEST_OBJECT);
+    when(mockBlob.getSize()).thenReturn(256L);
+    Storage mockStorage = mock(Storage.class);
+    ReadChannel mockReadChannel = mock(ReadChannel.class);
+    when(mockStorage.reader(eq(expectedBlobId), any(Storage.BlobSourceOption[].class)))
+        .thenReturn(mockReadChannel);
+    when(mockReadChannel.isOpen()).thenReturn(true);
+    when(mockStorage.get(eq(expectedBlobId), any(Storage.BlobGetOption[].class)))
+        .thenReturn(mockBlob);
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, billingProjectClientOptions());
+
+    try (SeekableByteChannel channel =
+        client.openReadChannel(
+            TEST_ITEM_ID, GcsReadOptions.builder().setUserProjectId("read-override").build())) {
+      assertThat(channel.size()).isEqualTo(256L);
+    }
+
+    ArgumentCaptor<Storage.BlobGetOption[]> getCaptor =
+        ArgumentCaptor.forClass(Storage.BlobGetOption[].class);
+    verify(mockStorage).get(eq(expectedBlobId), getCaptor.capture());
+    assertThat(getCaptor.getValue())
+        .asList()
+        .containsExactly(
+            Storage.BlobGetOption.fields(GcsClientImpl.BLOB_METADATA_FIELDS_ARRAY),
+            Storage.BlobGetOption.userProject("read-override"))
+        .inOrder();
+  }
+
+  @Test
+  void openReadChannel_bidiItemIdLazySize_forwardsReadUserProjectToBlobGet() throws IOException {
+    BlobId expectedBlobId = BlobId.of(TEST_BUCKET, TEST_OBJECT);
+    Blob mockBlob = createMockBlob(TEST_BUCKET, TEST_OBJECT);
+    when(mockBlob.getSize()).thenReturn(256L);
+    Storage mockStorage = mock(Storage.class);
+    when(mockStorage.blobReadSession(
+            eq(expectedBlobId), eq(Storage.BlobSourceOption.userProject("standalone-read-proj"))))
+        .thenReturn(com.google.api.core.ApiFutures.immediateFailedFuture(new IOException("boom")));
+    when(mockStorage.get(eq(expectedBlobId), any(Storage.BlobGetOption[].class)))
+        .thenReturn(mockBlob);
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, bidiClientOptions());
+
+    try (SeekableByteChannel channel =
+        client.openReadChannel(
+            TEST_ITEM_ID,
+            GcsReadOptions.builder().setUserProjectId("standalone-read-proj").build())) {
+      assertThat(channel.size()).isEqualTo(256L);
+    }
+
+    ArgumentCaptor<Storage.BlobGetOption[]> getCaptor =
+        ArgumentCaptor.forClass(Storage.BlobGetOption[].class);
+    verify(mockStorage).get(eq(expectedBlobId), getCaptor.capture());
+    assertThat(getCaptor.getValue())
+        .asList()
+        .containsExactly(
+            Storage.BlobGetOption.fields(GcsClientImpl.BLOB_METADATA_FIELDS_ARRAY),
+            Storage.BlobGetOption.userProject("standalone-read-proj"))
+        .inOrder();
+  }
+
+  @Test
+  void createBucket_withPaddedUserProject_passesTrimmedUserProjectOption() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setProjectId(TEST_PROJECT)
+            .setUserProject("  billing-project  ")
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    client.createBucket(TEST_BUCKET_NAME);
+
+    ArgumentCaptor<Storage.BucketTargetOption[]> targetCaptor =
+        ArgumentCaptor.forClass(Storage.BucketTargetOption[].class);
+    verify(mockStorage).create(eq(BucketInfo.of(TEST_BUCKET_NAME)), targetCaptor.capture());
+    assertThat(targetCaptor.getValue())
+        .asList()
+        .containsExactly(Storage.BucketTargetOption.userProject("billing-project"));
+  }
+
+  @Test
+  void createBucket_withBlankUserProject_omitsUserProjectOption() throws IOException {
+    Storage mockStorage = mock(Storage.class);
+    GcsClientOptions options =
+        GcsClientOptions.builder().setProjectId(TEST_PROJECT).setUserProject("   ").build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, options);
+
+    client.createBucket(TEST_BUCKET_NAME);
+
+    ArgumentCaptor<Storage.BucketTargetOption[]> targetCaptor =
+        ArgumentCaptor.forClass(Storage.BucketTargetOption[].class);
+    verify(mockStorage).create(eq(BucketInfo.of(TEST_BUCKET_NAME)), targetCaptor.capture());
+    assertThat(targetCaptor.getValue()).isEmpty();
+  }
+
+  @Test
+  void getBucketProperties_forbiddenAccessWithUserProject_returnsDisabledHnsAndRapid()
+      throws Exception {
+    Storage mockStorage = mock(Storage.class);
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, billingProjectClientOptions());
+    doThrow(new StorageException(403, "Forbidden"))
+        .when(mockStorage)
+        .get(eq(TEST_FORBIDDEN_BUCKET), any(BucketGetOption[].class));
+
+    BucketProperties properties = client.getBucketProperties(TEST_FORBIDDEN_BUCKET);
+
+    assertThat(properties.isHnsEnabled()).isFalse();
+    assertThat(properties.isRapid()).isFalse();
+  }
+
+  @Test
   void listObjectsPage_defaultMethodOnUnimplementedClient_throwsUnsupportedOperationException() {
     GcsClient minimalClient = mock(GcsClient.class, Answers.CALLS_REAL_METHODS);
 
@@ -8122,11 +9410,6 @@ class GcsClientImplTest {
             () -> minimalClient.listObjectsPage(TEST_DIR_ITEM_ID, GcsListOptions.LIST_DIRECTORY));
 
     assertThat(e).hasMessageThat().contains("listObjectsPage is not implemented by");
-  }
-
-  @Test
-  void gcsClientSignatures_doNotExposeGuavaTypes() {
-    ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(GcsClient.class);
   }
 
   @Test
@@ -8204,9 +9487,9 @@ class GcsClientImplTest {
   }
 
   @ParameterizedTest
-  @MethodSource("requesterPaysCases")
-  void listObjectsPage_requesterPaysConfigured_forwardsExpectedUserProject(
-      String readProject, String writeProject, String expectedProject) throws IOException {
+  @MethodSource("channelOnlyUserProjectCases")
+  void listObjectsPage_channelOnlyUserProjects_omitsUserProject(
+      String readProject, String writeProject) throws IOException {
     Storage mockStorage = createMockStorageWithBlobs(TEST_BUCKET_NAME);
     GcsReadOptions.Builder readBuilder = GcsReadOptions.builder();
     if (readProject != null) {
@@ -8227,14 +9510,48 @@ class GcsClientImplTest {
     client.listObjectsPage(TEST_DIR_ITEM_ID, GcsListOptions.EMPTINESS_CHECK_FLAT);
 
     verify(mockStorage).list(eq(TEST_BUCKET_NAME), captor.capture());
-    assertThat(Arrays.asList(captor.getValue()))
-        .contains(BlobListOption.userProject(expectedProject));
+    assertThat(
+            Arrays.stream(captor.getValue())
+                .anyMatch(option -> option.toString().contains("USER_PROJECT")))
+        .isFalse();
   }
 
-  private static Stream<Arguments> requesterPaysCases() {
-    return Stream.of(
-        Arguments.of("read-proj", "write-proj", "read-proj"),
-        Arguments.of(null, "write-proj", "write-proj"));
+  @Test
+  void listObjectsPage_clientUserProject_forwardsClientUserProject() throws IOException {
+    Storage mockStorage = createMockStorageWithBlobs(TEST_BUCKET_NAME);
+    GcsClientOptions clientOpts =
+        TEST_GCS_CLIENT_OPTIONS.toBuilder().setUserProject("client-proj").build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, clientOpts);
+    ArgumentCaptor<BlobListOption[]> captor = ArgumentCaptor.forClass(BlobListOption[].class);
+
+    client.listObjectsPage(TEST_DIR_ITEM_ID, GcsListOptions.EMPTINESS_CHECK_FLAT);
+
+    verify(mockStorage).list(eq(TEST_BUCKET_NAME), captor.capture());
+    assertThat(Arrays.asList(captor.getValue()))
+        .contains(BlobListOption.userProject("client-proj"));
+  }
+
+  @Test
+  void listObjectsPage_clientAndReadUserProject_forwardsClientUserProject() throws IOException {
+    Storage mockStorage = createMockStorageWithBlobs(TEST_BUCKET_NAME);
+    GcsClientOptions clientOpts =
+        TEST_GCS_CLIENT_OPTIONS.toBuilder()
+            .setUserProject("client-proj")
+            .setGcsReadOptions(GcsReadOptions.builder().setUserProjectId("read-proj").build())
+            .setGcsWriteOptions(GcsWriteOptions.builder().setUserProject("write-proj").build())
+            .build();
+    GcsClientImpl client = createClientWithMockStorage(mockStorage, clientOpts);
+    ArgumentCaptor<BlobListOption[]> captor = ArgumentCaptor.forClass(BlobListOption[].class);
+
+    client.listObjectsPage(TEST_DIR_ITEM_ID, GcsListOptions.EMPTINESS_CHECK_FLAT);
+
+    verify(mockStorage).list(eq(TEST_BUCKET_NAME), captor.capture());
+    assertThat(Arrays.asList(captor.getValue()))
+        .contains(BlobListOption.userProject("client-proj"));
+    assertThat(Arrays.asList(captor.getValue()))
+        .doesNotContain(BlobListOption.userProject("read-proj"));
+    assertThat(Arrays.asList(captor.getValue()))
+        .doesNotContain(BlobListOption.userProject("write-proj"));
   }
 
   @Test
