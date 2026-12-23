@@ -257,7 +257,7 @@ final class RowGroupPrefetchTracker {
       if (knownChunk.isPresent()) {
         int rowGroupIndex = rowGroup.get().getIndex();
         readState.recordDictionaryRead(rowGroupIndex, knownChunk.get().getColumnPath());
-        if (rowGroupIndex >= highestDataReadIndex
+        if (rowGroupIndex > highestDataReadIndex
             && readsToDictionaryPageEnd(endOffsetOf(range), knownChunk.get())) {
           triggeredRowGroups.add(rowGroupIndex);
         }

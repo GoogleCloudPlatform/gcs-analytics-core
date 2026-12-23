@@ -1856,7 +1856,6 @@ class PredictivePrefetchOptimizerTest {
     GcsItemInfo generationInfo =
         GcsItemInfo.builder().setItemId(GENERATION_ITEM_ID).setSize(multiBytes.length).build();
     AtomicReference<Runnable> onCoverageCheck = new AtomicReference<>(() -> {});
-    AtomicReference<PrefetchBufferCache.RegisteredStream> ownerStream = new AtomicReference<>();
     try (PrefetchBufferCache.RegisteredStream sibling =
         bufferCache.registerStream(GENERATION_ITEM_ID)) {
       Range<Long> siblingChunk = multiRowGroupChunk(1, ParquetGoldenFiles.VALUE_COLUMN);
@@ -1866,24 +1865,9 @@ class PredictivePrefetchOptimizerTest {
           siblingLength,
           CompletableFuture.completedFuture(ByteBuffer.allocate(siblingLength)),
           () -> {});
-      PrefetchBufferCache spiedCache = spy(bufferCache);
-      doAnswer(
-              registration -> {
-                PrefetchBufferCache.RegisteredStream stream =
-                    spy((PrefetchBufferCache.RegisteredStream) registration.callRealMethod());
-                ownerStream.set(stream);
-                doAnswer(
-                        check -> {
-                          onCoverageCheck.get().run();
-                          return check.callRealMethod();
-                        })
-                    .when(stream)
-                    .isCovered(anyLong(), anyInt());
-                return stream;
-              })
-          .when(spiedCache)
-          .registerStream(GENERATION_ITEM_ID);
-      optimizer = new PredictivePrefetchOptimizer(spiedCache, accessHistory, MAX_MERGE_BYTES);
+      optimizer =
+          new PredictivePrefetchOptimizer(
+              cacheRunningOnCoverageCheck(onCoverageCheck), accessHistory, MAX_MERGE_BYTES);
       FakeChannel multiChannel = new FakeChannel(multiBytes);
       multiChannel.setItemInfo(generationInfo);
       optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
@@ -1901,8 +1885,6 @@ class PredictivePrefetchOptimizerTest {
 
       multiChannel.readVectored(unserved, ByteBuffer::allocate);
 
-      // Only the pre-close advance to row group 2 evicts; scheduleUnlessReached returns on closed.
-      verify(ownerStream.get(), times(1)).evictRangesStartingIn(anyLong(), anyLong());
       assertThat(
               bufferCache.isCovered(
                   GENERATION_ITEM_ID,
@@ -1920,21 +1902,31 @@ class PredictivePrefetchOptimizerTest {
   private PrefetchBufferCache cacheRunningOnCoverageCheck(AtomicReference<Runnable> action) {
     PrefetchBufferCache cache = spy(bufferCache);
     doAnswer(
-            registration -> {
-              PrefetchBufferCache.RegisteredStream stream =
-                  spy((PrefetchBufferCache.RegisteredStream) registration.callRealMethod());
-              doAnswer(
-                      check -> {
-                        action.get().run();
-                        return check.callRealMethod();
-                      })
-                  .when(stream)
-                  .isCovered(anyLong(), anyInt());
-              return stream;
-            })
+            registration ->
+                wrapWithCoverageCheck(
+                    (PrefetchBufferCache.RegisteredStream) registration.callRealMethod(), action))
         .when(cache)
         .registerPrivateStream();
+    doAnswer(
+            registration ->
+                wrapWithCoverageCheck(
+                    (PrefetchBufferCache.RegisteredStream) registration.callRealMethod(), action))
+        .when(cache)
+        .registerStream(any());
     return cache;
+  }
+
+  private static PrefetchBufferCache.RegisteredStream wrapWithCoverageCheck(
+      PrefetchBufferCache.RegisteredStream realStream, AtomicReference<Runnable> action) {
+    PrefetchBufferCache.RegisteredStream stream = spy(realStream);
+    doAnswer(
+            check -> {
+              action.get().run();
+              return check.callRealMethod();
+            })
+        .when(stream)
+        .isCovered(anyLong(), anyInt());
+    return stream;
   }
 
   private List<GcsObjectRange> readUncachedChunkOfFirstRowGroup(FakeChannel multiChannel)

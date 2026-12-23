@@ -240,16 +240,18 @@ class GcsBidiReadChannel extends GcsReadChannel {
       completeRangesExceptionally(pendingRanges, notReady);
       throw notReady;
     }
+    BlobReadSession session;
     try {
-      BlobReadSession unused = getBlobReadSession();
+      session = getBlobReadSession();
     } catch (IOException | RuntimeException e) {
       completeRangesExceptionally(pendingRanges, e);
       throw e;
     }
-    submitCombinedRanges(pendingRanges, allocate, prefetch);
+    submitCombinedRanges(session, pendingRanges, allocate, prefetch);
   }
 
   private void submitCombinedRanges(
+      BlobReadSession session,
       ImmutableList<GcsObjectRange> pendingRanges,
       IntFunction<ByteBuffer> allocate,
       boolean prefetch)
@@ -261,14 +263,14 @@ class GcsBidiReadChannel extends GcsReadChannel {
       GcsObjectCombinedRange combinedRange = combinedRanges.get(i);
       try {
         ApiFuture<DisposableByteString> futureBytes =
-            startRead(combinedRange.getOffset(), combinedRange.getLength());
+            startRead(session, combinedRange.getOffset(), combinedRange.getLength());
         attachReadCallback(futureBytes, combinedRange, allocate);
       } catch (ClosedChannelException e) {
         for (int j = i; j < combinedRanges.size(); j++) {
-          completeRangesExceptionally(combinedRanges.get(j).getUnderlyingRanges(), e);
+          completeWithException(combinedRanges.get(j), e);
         }
         throw e;
-      } catch (IOException | RuntimeException e) {
+      } catch (RuntimeException e) {
         completeWithException(combinedRange, e);
       }
     }
@@ -311,8 +313,8 @@ class GcsBidiReadChannel extends GcsReadChannel {
   }
 
   private int readBytesFromSession(ByteBuffer dst, long offset, long length) throws IOException {
-    BlobReadSession unused = getBlobReadSession();
-    ApiFuture<DisposableByteString> futureBytes = startRead(offset, length);
+    BlobReadSession session = getBlobReadSession();
+    ApiFuture<DisposableByteString> futureBytes = startRead(session, offset, length);
     try (DisposableByteString dbs = futureBytes.get(bidiClientTimeoutSeconds, TimeUnit.SECONDS)) {
       ByteString byteString = dbs.byteString();
       int bytesRead = byteString.size();
@@ -347,8 +349,7 @@ class GcsBidiReadChannel extends GcsReadChannel {
     BlobInfo blobInfo = null;
     IOException sessionFailure = null;
     try {
-      BlobReadSession session = getBlobReadSession();
-      blobInfo = (session != null) ? session.getBlobInfo() : null;
+      blobInfo = getBlobReadSession().getBlobInfo();
     } catch (ClosedChannelException | FileNotFoundException e) {
       throw e;
     } catch (IOException e) {
@@ -405,6 +406,9 @@ class GcsBidiReadChannel extends GcsReadChannel {
     BlobReadSession resolvedAfterClose = null;
     synchronized (sessionLock) {
       if (!closed) {
+        if (resolved == null) {
+          throw new IOException("Bidi read session is not initialized.");
+        }
         if (blobReadSession == null) {
           blobReadSession = resolved;
         }
@@ -443,14 +447,11 @@ class GcsBidiReadChannel extends GcsReadChannel {
     }
   }
 
-  private ApiFuture<DisposableByteString> startRead(long offset, long length) throws IOException {
+  private ApiFuture<DisposableByteString> startRead(
+      BlobReadSession session, long offset, long length) throws ClosedChannelException {
     synchronized (sessionLock) {
       if (closed) {
         throw newClosedChannelException();
-      }
-      BlobReadSession session = blobReadSession;
-      if (session == null) {
-        throw new IOException("Bidi read session is not initialized.");
       }
       return session.readAs(
           ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(offset, length)));
@@ -565,8 +566,6 @@ class GcsBidiReadChannel extends GcsReadChannel {
   }
 
   private static void completeWithException(GcsObjectCombinedRange combinedRange, Throwable t) {
-    for (GcsObjectRange underlyingRange : combinedRange.getUnderlyingRanges()) {
-      underlyingRange.getByteBufferFuture().completeExceptionally(t);
-    }
+    completeRangesExceptionally(combinedRange.getUnderlyingRanges(), t);
   }
 }

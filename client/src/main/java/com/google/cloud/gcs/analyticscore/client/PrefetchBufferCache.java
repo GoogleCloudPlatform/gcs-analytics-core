@@ -60,9 +60,9 @@ import javax.annotation.Nullable;
  * range that holds them.
  *
  * <p>A stored range leaves the cache when every one of its bytes has been consumed, when its
- * download fails or returns the wrong number of bytes, or when the last stream on its object
- * closes. A range that has been idle for the configured time is evicted when the cache needs room
- * for a new range.
+ * download fails or returns the wrong number of bytes, when it is evicted via {@link
+ * RegisteredStream#evictRangesStartingIn}, or when the last stream on its object closes. A range
+ * that has been idle for the configured time is evicted when the cache needs room for a new range.
  *
  * <p>This class is thread-safe.
  */

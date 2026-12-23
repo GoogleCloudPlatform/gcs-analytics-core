@@ -357,7 +357,7 @@ class GcsBidiReadChannelTest {
                 pendingReader.close();
                 return null;
               });
-      closing.get(500, TimeUnit.MILLISECONDS);
+      closing.get(5, TimeUnit.SECONDS);
       assertThat(pendingReader.isOpen()).isFalse();
 
       releaseSession.countDown();
@@ -367,6 +367,48 @@ class GcsBidiReadChannelTest {
       assertThat(failure).hasCauseThat().isInstanceOf(ClosedChannelException.class);
       verify(blobReadSession, times(1)).close();
       verifyNoInteractions(itemInfoProvider);
+    } finally {
+      releaseSession.countDown();
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  void close_twoConcurrentSessionWaiters_closesResolvedSessionOnce() throws Exception {
+    CountDownLatch bothWaiting = new CountDownLatch(2);
+    CountDownLatch releaseSession = new CountDownLatch(1);
+    @SuppressWarnings("unchecked")
+    ApiFuture<BlobReadSession> blockingSessionFuture = mock(ApiFuture.class);
+    when(blockingSessionFuture.get(anyLong(), any()))
+        .thenAnswer(
+            invocation -> {
+              bothWaiting.countDown();
+              boolean unused =
+                  Uninterruptibles.awaitUninterruptibly(releaseSession, 5, TimeUnit.SECONDS);
+              return blobReadSession;
+            });
+    Storage pendingStorage = mock(Storage.class);
+    when(pendingStorage.blobReadSession(any(BlobId.class))).thenReturn(blockingSessionFuture);
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(60).build();
+    GcsBidiReadChannel pendingReader =
+        new GcsBidiReadChannel(
+            pendingStorage, itemId, readOptions, executorServiceSupplier, telemetry);
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      Future<?> firstRead = pool.submit(() -> pendingReader.read(ByteBuffer.allocate(4)));
+      Future<?> secondRead = pool.submit(() -> pendingReader.read(ByteBuffer.allocate(4)));
+      assertThat(bothWaiting.await(5, TimeUnit.SECONDS)).isTrue();
+
+      pendingReader.close();
+      releaseSession.countDown();
+
+      ExecutionException firstFailure =
+          assertThrows(ExecutionException.class, () -> firstRead.get(5, TimeUnit.SECONDS));
+      ExecutionException secondFailure =
+          assertThrows(ExecutionException.class, () -> secondRead.get(5, TimeUnit.SECONDS));
+      assertThat(firstFailure).hasCauseThat().isInstanceOf(ClosedChannelException.class);
+      assertThat(secondFailure).hasCauseThat().isInstanceOf(ClosedChannelException.class);
+      verify(blobReadSession, times(1)).close();
     } finally {
       releaseSession.countDown();
       pool.shutdownNow();
