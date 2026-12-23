@@ -53,6 +53,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -83,6 +84,24 @@ class PredictivePrefetchOptimizerTest {
           .setBucketName("bucket")
           .setObjectName("data.parquet")
           .setContentGeneration(42L)
+          .build();
+  private static final GcsItemId SECOND_GENERATION_ITEM_ID =
+      GcsItemId.builder()
+          .setBucketName("bucket")
+          .setObjectName("data2.parquet")
+          .setContentGeneration(43L)
+          .build();
+  private static final GcsItemId THIRD_GENERATION_ITEM_ID =
+      GcsItemId.builder()
+          .setBucketName("bucket")
+          .setObjectName("data3.parquet")
+          .setContentGeneration(44L)
+          .build();
+  private static final GcsItemId FOURTH_GENERATION_ITEM_ID =
+      GcsItemId.builder()
+          .setBucketName("bucket")
+          .setObjectName("data4.parquet")
+          .setContentGeneration(45L)
           .build();
   private static final long MAX_MERGE_BYTES = 8L * 1024 * 1024;
   private static final long CACHE_CAPACITY_BYTES = 1024 * 1024;
@@ -151,13 +170,14 @@ class PredictivePrefetchOptimizerTest {
     ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
     GcsFileInfo fileInfo =
         GcsFileInfo.builder()
             .setItemInfo(
                 GcsItemInfo.builder()
-                    .setItemId(ITEM_ID)
+                    .setItemId(GENERATION_ITEM_ID)
                     .setSize(singleRowGroupBytes.length)
+                    .setContentGeneration(42L)
                     .build())
             .setUri(URI.create("gs://bucket/data.parquet"))
             .setAttributes(ImmutableMap.of())
@@ -176,18 +196,22 @@ class PredictivePrefetchOptimizerTest {
     ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
     channel.failOnSizeCall();
     channel.setItemInfo(null);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
 
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
-    channel.setItemInfo(GcsItemInfo.builder().setItemId(ITEM_ID).build());
+    channel.setItemInfo(GcsItemInfo.builder().setItemId(GENERATION_ITEM_ID).build());
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
     assertThat(channel.prefetchedRanges()).isEmpty();
 
     channel.setItemInfo(
-        GcsItemInfo.builder().setItemId(ITEM_ID).setSize(singleRowGroupBytes.length).build());
+        GcsItemInfo.builder()
+            .setItemId(GENERATION_ITEM_ID)
+            .setSize(singleRowGroupBytes.length)
+            .setContentGeneration(42L)
+            .build());
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
 
     assertThat(channel.prefetchedRanges()).containsExactly(idChunk.getByteRange());
@@ -197,9 +221,14 @@ class PredictivePrefetchOptimizerTest {
   void afterRead_fileSizeSmallerThanCachedFooter_skipsPrefetchWithoutThrowing() throws IOException {
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    channel.setItemInfo(GcsItemInfo.builder().setItemId(ITEM_ID).setSize(0L).build());
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    channel.setItemInfo(
+        GcsItemInfo.builder()
+            .setItemId(GENERATION_ITEM_ID)
+            .setSize(0L)
+            .setContentGeneration(42L)
+            .build());
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
 
     optimizer.afterRead(0L, 8, channel);
 
@@ -249,8 +278,8 @@ class PredictivePrefetchOptimizerTest {
   @Test
   void singleRead_coldThenWarmSingleRowGroup_prefetchesAndServesFromCache() throws IOException {
     ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
 
     // Cold file: footer read triggers nothing; data read teaches the column.
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
@@ -262,10 +291,10 @@ class PredictivePrefetchOptimizerTest {
 
     // Warm file: footer read prefetches the learned column and subsequent read hits cache.
     FakeChannel warmChannel = new FakeChannel(singleRowGroupBytes);
-    cacheFooter(SECOND_ITEM_ID, singleRowGroupBytes);
+    cacheFooter(SECOND_GENERATION_ITEM_ID, singleRowGroupBytes);
     PredictivePrefetchOptimizer warmOptimizer =
         new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
-    warmOptimizer.onOpen(SECOND_ITEM_ID, cacheManager);
+    warmOptimizer.onOpen(SECOND_GENERATION_ITEM_ID, cacheManager);
     try {
       warmOptimizer.afterRead(singleRowGroupBytes.length - 8L, 8, warmChannel);
       ByteBuffer dst = ByteBuffer.allocate(32);
@@ -326,8 +355,8 @@ class PredictivePrefetchOptimizerTest {
     accessHistory.recordDataAccess(
         multiLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
     FakeChannel multiChannel = new FakeChannel(multiBytes);
-    cacheFooter(ITEM_ID, multiBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, multiBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
 
     optimizer.afterRead(multiBytes.length - 8L, 8, multiChannel);
 
@@ -343,8 +372,8 @@ class PredictivePrefetchOptimizerTest {
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDictionaryAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.CATEGORY_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
 
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
 
@@ -358,8 +387,8 @@ class PredictivePrefetchOptimizerTest {
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
     byte[] alternateBytes = ParquetGoldenFiles.read(ParquetGoldenFiles.ALTERNATE_SCHEMA);
     FakeChannel alternateChannel = new FakeChannel(alternateBytes);
-    cacheFooter(ITEM_ID, alternateBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, alternateBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
 
     optimizer.afterRead(alternateBytes.length - 8L, 8, alternateChannel);
 
@@ -375,8 +404,8 @@ class PredictivePrefetchOptimizerTest {
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.CATEGORY_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
 
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
 
@@ -395,11 +424,11 @@ class PredictivePrefetchOptimizerTest {
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.CATEGORY_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
     PredictivePrefetchOptimizer noMergeOptimizer =
         new PredictivePrefetchOptimizer(bufferCache, accessHistory, maxMergeBytes);
     try {
-      noMergeOptimizer.onOpen(ITEM_ID, cacheManager);
+      noMergeOptimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
 
       noMergeOptimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
 
@@ -412,7 +441,7 @@ class PredictivePrefetchOptimizerTest {
 
   @Test
   void read_withoutCachedFooter_doesNotRecordMiss() throws IOException {
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
 
     int served = optimizer.read(4L, ByteBuffer.allocate(16), channel);
 
@@ -423,8 +452,8 @@ class PredictivePrefetchOptimizerTest {
   @Test
   void afterRead_unparseableCachedFooter_looksUpTheFooterOnce() throws IOException {
     AnalyticsCacheManager countingCacheManager = spy(cacheManager);
-    cacheFooter(ITEM_ID, new byte[] {1, 2, 3, 4});
-    optimizer.onOpen(ITEM_ID, countingCacheManager);
+    cacheFooter(GENERATION_ITEM_ID, new byte[] {1, 2, 3, 4});
+    optimizer.onOpen(GENERATION_ITEM_ID, countingCacheManager);
     optimizer.afterRead(4L, 16, channel);
 
     optimizer.afterRead(20L, 16, channel);
@@ -435,7 +464,7 @@ class PredictivePrefetchOptimizerTest {
   @Test
   void read_cacheMiss_doesNotLookUpTheFooter() throws IOException {
     AnalyticsCacheManager countingCacheManager = spy(cacheManager);
-    optimizer.onOpen(ITEM_ID, countingCacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, countingCacheManager);
 
     optimizer.read(4L, ByteBuffer.allocate(16), channel);
 
@@ -462,7 +491,7 @@ class PredictivePrefetchOptimizerTest {
   @Test
   void afterRead_trailerReadWithoutCachedFooter_stopsLookingUpTheFooter() throws IOException {
     AnalyticsCacheManager countingCacheManager = spy(cacheManager);
-    optimizer.onOpen(ITEM_ID, countingCacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, countingCacheManager);
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 4, channel);
 
     optimizer.afterRead(4L, 16, channel);
@@ -475,9 +504,9 @@ class PredictivePrefetchOptimizerTest {
     ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(0L, 4, channel);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
 
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
 
@@ -490,9 +519,9 @@ class PredictivePrefetchOptimizerTest {
     ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(singleRowGroupBytes.length - 16L, 8, channel);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
 
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
 
@@ -505,10 +534,10 @@ class PredictivePrefetchOptimizerTest {
     ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.readVectored(
         ImmutableList.of(range(singleRowGroupBytes.length - 8L, 8)), ByteBuffer::allocate, channel);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
 
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
 
@@ -518,8 +547,8 @@ class PredictivePrefetchOptimizerTest {
   @Test
   void read_coldFileWithLoadedLayout_doesNotRecordMiss() throws IOException {
     ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
 
     optimizer.read(idChunk.getDataPageOffset(), ByteBuffer.allocate(16), channel);
 
@@ -593,8 +622,8 @@ class PredictivePrefetchOptimizerTest {
         new PredictivePrefetchOptimizer(smallCache, accessHistory, MAX_MERGE_BYTES);
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    smallCacheOptimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    smallCacheOptimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     try {
       smallCacheOptimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
 
@@ -693,8 +722,8 @@ class PredictivePrefetchOptimizerTest {
   @Test
   void readVectored_coldLearnsColumnAndWarmServesFromCache() throws Exception {
     ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     GcsObjectRange coldRange = range(idChunk.getStartOffset(), (int) idChunk.getCompressedSize());
 
     List<GcsObjectRange> unservedCold =
@@ -706,10 +735,10 @@ class PredictivePrefetchOptimizerTest {
 
     // Warm file: footer read prefetches the learned column; vectored read serves it from cache.
     FakeChannel warmChannel = new FakeChannel(singleRowGroupBytes);
-    cacheFooter(SECOND_ITEM_ID, singleRowGroupBytes);
+    cacheFooter(SECOND_GENERATION_ITEM_ID, singleRowGroupBytes);
     PredictivePrefetchOptimizer warmOptimizer =
         new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
-    warmOptimizer.onOpen(SECOND_ITEM_ID, cacheManager);
+    warmOptimizer.onOpen(SECOND_GENERATION_ITEM_ID, cacheManager);
     try {
       warmOptimizer.afterRead(singleRowGroupBytes.length - 8L, 8, warmChannel);
       GcsObjectRange warmRange = range(idChunk.getStartOffset(), (int) idChunk.getCompressedSize());
@@ -749,9 +778,9 @@ class PredictivePrefetchOptimizerTest {
     ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
     channel.holdPrefetches();
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
 
     GcsObjectRange request = range(idChunk.getStartOffset(), (int) idChunk.getCompressedSize());
@@ -774,10 +803,10 @@ class PredictivePrefetchOptimizerTest {
     ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
     channel.holdPrefetches();
     channel.failReadVectoredWith(new IOException("fallback failed"));
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
 
     GcsObjectRange request = range(idChunk.getStartOffset(), (int) idChunk.getCompressedSize());
@@ -813,8 +842,8 @@ class PredictivePrefetchOptimizerTest {
   @Test
   void onClose_afterDictionaryPageRead_recordsDictionaryColumn() throws IOException {
     Range<Long> dictionaryPage = ParquetGoldenFiles.SINGLE_ROW_GROUP_CATEGORY_DICTIONARY_PAGE;
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(
         dictionaryPage.lowerEndpoint(),
         (int) (dictionaryPage.upperEndpoint() - dictionaryPage.lowerEndpoint()),
@@ -834,12 +863,18 @@ class PredictivePrefetchOptimizerTest {
     PrefetchBufferCache oneChunkCache =
         new PrefetchBufferCache(idChunk.getCompressedSize(), 60, telemetry);
     PredictivePrefetchOptimizer firstOptimizer =
-        new PredictivePrefetchOptimizer(oneChunkCache, accessHistory, MAX_MERGE_BYTES);
+        new PredictivePrefetchOptimizer(
+            oneChunkCache,
+            accessHistory,
+            MAX_MERGE_BYTES,
+            () -> Optional.of(ByteBuffer.wrap(singleRowGroupBytes)));
     PredictivePrefetchOptimizer secondOptimizer =
-        new PredictivePrefetchOptimizer(oneChunkCache, accessHistory, MAX_MERGE_BYTES);
+        new PredictivePrefetchOptimizer(
+            oneChunkCache,
+            accessHistory,
+            MAX_MERGE_BYTES,
+            () -> Optional.of(ByteBuffer.wrap(singleRowGroupBytes)));
     FakeChannel secondChannel = new FakeChannel(singleRowGroupBytes);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    cacheFooter(SECOND_ITEM_ID, singleRowGroupBytes);
     firstOptimizer.onOpen(ITEM_ID, cacheManager);
     firstOptimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
     secondOptimizer.onOpen(SECOND_ITEM_ID, cacheManager);
@@ -858,9 +893,9 @@ class PredictivePrefetchOptimizerTest {
   void onClose_cancelsInFlightPrefetches() throws IOException {
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
     channel.holdPrefetches();
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
 
     optimizer.onClose();
@@ -902,13 +937,22 @@ class PredictivePrefetchOptimizerTest {
     byte[] overwrittenBytes = singleRowGroupBytes.clone();
     overwrittenBytes[(int) idChunk.getDataPageOffset()] ^= 0x5A;
     FakeChannel overwrittenChannel = new FakeChannel(overwrittenBytes);
+    PredictivePrefetchOptimizer firstLocalOptimizer =
+        new PredictivePrefetchOptimizer(
+            bufferCache,
+            accessHistory,
+            MAX_MERGE_BYTES,
+            () -> Optional.of(ByteBuffer.wrap(singleRowGroupBytes)));
     PredictivePrefetchOptimizer overwrittenOptimizer =
-        new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+        new PredictivePrefetchOptimizer(
+            bufferCache,
+            accessHistory,
+            MAX_MERGE_BYTES,
+            () -> Optional.of(ByteBuffer.wrap(overwrittenBytes)));
+    firstLocalOptimizer.onOpen(ITEM_ID, cacheManager);
     overwrittenOptimizer.onOpen(ITEM_ID, cacheManager);
     try {
-      optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
+      firstLocalOptimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
       overwrittenOptimizer.afterRead(overwrittenBytes.length - 8L, 8, overwrittenChannel);
       ByteBuffer dst = ByteBuffer.allocate(32);
 
@@ -916,7 +960,56 @@ class PredictivePrefetchOptimizerTest {
 
       assertThat(dst.array()).isEqualTo(slice(overwrittenBytes, idChunk.getDataPageOffset(), 32));
     } finally {
+      firstLocalOptimizer.onClose();
       overwrittenOptimizer.onClose();
+    }
+  }
+
+  @Test
+  void read_streamsWithZeroGeneration_usePrivateCacheAndBypassSharedFooterCache()
+      throws IOException {
+    ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
+    accessHistory.recordDataAccess(
+        singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
+    GcsItemId zeroGenId =
+        GcsItemId.builder()
+            .setBucketName("bucket")
+            .setObjectName("data.parquet")
+            .setContentGeneration(0L)
+            .build();
+    cacheFooter(zeroGenId, singleRowGroupBytes);
+    AnalyticsCacheManager countingCacheManager = spy(cacheManager);
+    byte[] overwrittenBytes = singleRowGroupBytes.clone();
+    overwrittenBytes[(int) idChunk.getDataPageOffset()] ^= 0x33;
+    FakeChannel overwrittenChannel = new FakeChannel(overwrittenBytes);
+    PredictivePrefetchOptimizer firstZeroOpt =
+        new PredictivePrefetchOptimizer(
+            bufferCache,
+            accessHistory,
+            MAX_MERGE_BYTES,
+            () -> Optional.of(ByteBuffer.wrap(singleRowGroupBytes)));
+    PredictivePrefetchOptimizer secondZeroOpt =
+        new PredictivePrefetchOptimizer(
+            bufferCache,
+            accessHistory,
+            MAX_MERGE_BYTES,
+            () -> Optional.of(ByteBuffer.wrap(overwrittenBytes)));
+    optimizer.onOpen(zeroGenId, countingCacheManager);
+    optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
+    firstZeroOpt.onOpen(zeroGenId, countingCacheManager);
+    secondZeroOpt.onOpen(zeroGenId, countingCacheManager);
+    try {
+      firstZeroOpt.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
+      secondZeroOpt.afterRead(overwrittenBytes.length - 8L, 8, overwrittenChannel);
+      ByteBuffer dst = ByteBuffer.allocate(32);
+
+      secondZeroOpt.read(idChunk.getDataPageOffset(), dst, overwrittenChannel);
+
+      assertThat(dst.array()).isEqualTo(slice(overwrittenBytes, idChunk.getDataPageOffset(), 32));
+      verify(countingCacheManager, never()).getFooter(any(GcsItemId.class));
+    } finally {
+      firstZeroOpt.onClose();
+      secondZeroOpt.onClose();
     }
   }
 
@@ -1000,20 +1093,25 @@ class PredictivePrefetchOptimizerTest {
             .setUri(URI.create("gs://bucket/data.parquet"))
             .setAttributes(ImmutableMap.of())
             .build();
+    GcsFooterOptimizer footerOptimizer = new GcsFooterOptimizer(readOptions, telemetry);
+    PredictivePrefetchOptimizer wiredOptimizer =
+        new PredictivePrefetchOptimizer(
+            bufferCache, accessHistory, MAX_MERGE_BYTES, footerOptimizer::getLocalFooterBuffer);
     try (SmartReadChannel smartChannel =
         SmartReadChannel.builder()
             .setDelegate(channel)
             .setItemId(ITEM_ID)
             .setFileInfo(fileInfo)
             .setCacheManager(cacheManager)
-            .addOptimizer(new GcsFooterOptimizer(readOptions, telemetry))
-            .addOptimizer(optimizer)
+            .addOptimizer(footerOptimizer)
+            .addOptimizer(wiredOptimizer)
             .build()) {
       smartChannel.position(singleRowGroupBytes.length - 8L);
 
       smartChannel.read(ByteBuffer.allocate(8));
 
       assertThat(channel.prefetchedRanges()).containsExactly(idChunk.getByteRange());
+      assertThat(cacheManager.getFooter(ITEM_ID)).isEmpty();
     }
   }
 
@@ -1027,8 +1125,8 @@ class PredictivePrefetchOptimizerTest {
     accessHistory.recordDictionaryAccess(
         multiLayout.getSchemaFingerprint(), ParquetGoldenFiles.CATEGORY_COLUMN);
     FakeChannel multiChannel = new FakeChannel(multiBytes);
-    cacheFooter(ITEM_ID, multiBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, multiBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
 
     optimizer.afterRead(multiBytes.length - 8L, 8, multiChannel);
 
@@ -1079,9 +1177,9 @@ class PredictivePrefetchOptimizerTest {
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDictionaryAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.CATEGORY_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
     channel.holdPrefetches();
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
     assertThat(channel.prefetchedRanges()).containsExactly(categoryDict);
 
@@ -1125,9 +1223,9 @@ class PredictivePrefetchOptimizerTest {
     accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
     accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
     closeFooterGate(fingerprint);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
     channel.holdPrefetches();
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
     assertThat(channel.prefetchedRanges()).isEmpty();
 
@@ -1200,9 +1298,10 @@ class PredictivePrefetchOptimizerTest {
     long fingerprint = multiLayout.getSchemaFingerprint();
     accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
-    cacheFooter(ITEM_ID, multiBytes);
+    cacheFooter(GENERATION_ITEM_ID, multiBytes);
 
-    for (GcsItemId rejectedItemId : ImmutableList.of(SECOND_ITEM_ID, THIRD_ITEM_ID)) {
+    for (GcsItemId rejectedItemId :
+        ImmutableList.of(SECOND_GENERATION_ITEM_ID, THIRD_GENERATION_ITEM_ID)) {
       PredictivePrefetchOptimizer rejected =
           new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
       FakeChannel rejectedChannel = new FakeChannel(multiBytes);
@@ -1213,7 +1312,7 @@ class PredictivePrefetchOptimizerTest {
     }
 
     FakeChannel thirdChannel = new FakeChannel(multiBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(multiBytes.length - 8L, 8, thirdChannel);
     assertThat(thirdChannel.prefetchedRanges()).isEmpty();
 
@@ -1260,9 +1359,10 @@ class PredictivePrefetchOptimizerTest {
     long fingerprint = singleRowGroupLayout.getSchemaFingerprint();
     accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
 
-    for (GcsItemId rejectedItemId : ImmutableList.of(SECOND_ITEM_ID, THIRD_ITEM_ID)) {
+    for (GcsItemId rejectedItemId :
+        ImmutableList.of(SECOND_GENERATION_ITEM_ID, THIRD_GENERATION_ITEM_ID)) {
       PredictivePrefetchOptimizer rejected =
           new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
       FakeChannel rejectedChannel = new FakeChannel(singleRowGroupBytes);
@@ -1274,7 +1374,7 @@ class PredictivePrefetchOptimizerTest {
     }
 
     FakeChannel thirdChannel = new FakeChannel(singleRowGroupBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, thirdChannel);
     assertThat(thirdChannel.prefetchedRanges()).containsExactly(categoryDict);
 
@@ -1295,16 +1395,18 @@ class PredictivePrefetchOptimizerTest {
     accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.ID_COLUMN);
     accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
     accessHistory.recordFileOutcome(
-        fingerprint, SECOND_ITEM_ID, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+        fingerprint,
+        SECOND_GENERATION_ITEM_ID,
+        SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
     accessHistory.recordFileOutcome(
-        fingerprint, THIRD_ITEM_ID, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+        fingerprint, THIRD_GENERATION_ITEM_ID, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
     accessHistory.recordFileOutcome(
-        fingerprint, GENERATION_ITEM_ID, SchemaAccessHistory.FileFilterOutcome.SURVIVED);
+        fingerprint, FOURTH_GENERATION_ITEM_ID, SchemaAccessHistory.FileFilterOutcome.SURVIVED);
     assertThat(accessHistory.shouldSpeculateOnDictionary(fingerprint)).isFalse();
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
 
     // Stream stays open after reading data; SURVIVED must already be recorded.
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
     optimizer.afterRead(idChunk.getDataPageOffset(), 16, channel);
 
@@ -1313,8 +1415,8 @@ class PredictivePrefetchOptimizerTest {
         new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
     FakeChannel nextChannel = new FakeChannel(singleRowGroupBytes);
     try {
-      nextStream.onOpen(SECOND_ITEM_ID, cacheManager);
-      cacheFooter(SECOND_ITEM_ID, singleRowGroupBytes);
+      nextStream.onOpen(SECOND_GENERATION_ITEM_ID, cacheManager);
+      cacheFooter(SECOND_GENERATION_ITEM_ID, singleRowGroupBytes);
       nextStream.afterRead(singleRowGroupBytes.length - 8L, 8, nextChannel);
       nextStream.read(categoryDict.lowerEndpoint(), ByteBuffer.allocate(dictLen), nextChannel);
 
@@ -1383,8 +1485,8 @@ class PredictivePrefetchOptimizerTest {
     accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
     closeFooterGate(fingerprint);
     FakeChannel multiChannel = new FakeChannel(multiBytes);
-    cacheFooter(ITEM_ID, multiBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, multiBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     List<Range<Long>> dictionaries = new ArrayList<>();
     for (ParquetRowGroup rowGroup : multiLayout.getRowGroups()) {
       dictionaries.add(
@@ -1436,8 +1538,8 @@ class PredictivePrefetchOptimizerTest {
   void readVectored_trackingFails_stillReturnsUnservedRanges() throws IOException {
     accessHistory = spy(accessHistory);
     optimizer = new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     failTracking();
     GcsObjectRange request =
         rangeOf(columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN).getByteRange());
@@ -1455,7 +1557,8 @@ class PredictivePrefetchOptimizerTest {
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
 
-    for (GcsItemId fileId : ImmutableList.of(ITEM_ID, SECOND_ITEM_ID, THIRD_ITEM_ID)) {
+    for (GcsItemId fileId :
+        ImmutableList.of(GENERATION_ITEM_ID, SECOND_GENERATION_ITEM_ID, THIRD_GENERATION_ITEM_ID)) {
       cacheFooter(fileId, singleRowGroupBytes);
       PredictivePrefetchOptimizer footerStream =
           new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
@@ -1483,8 +1586,8 @@ class PredictivePrefetchOptimizerTest {
   }
 
   private void readFooterOnMainStream() throws IOException {
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
   }
 
@@ -1518,7 +1621,8 @@ class PredictivePrefetchOptimizerTest {
   }
 
   private void closeFooterGate(long fingerprint) {
-    for (GcsItemId rejectedItemId : ImmutableList.of(SECOND_ITEM_ID, THIRD_ITEM_ID)) {
+    for (GcsItemId rejectedItemId :
+        ImmutableList.of(SECOND_GENERATION_ITEM_ID, THIRD_GENERATION_ITEM_ID)) {
       accessHistory.recordFileOutcome(
           fingerprint, rejectedItemId, SchemaAccessHistory.FileFilterOutcome.FOOTER_REJECTED);
     }
@@ -1552,8 +1656,8 @@ class PredictivePrefetchOptimizerTest {
   private void prefetchIdChunkOnFooterRead() throws IOException {
     accessHistory.recordDataAccess(
         singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
-    cacheFooter(ITEM_ID, singleRowGroupBytes);
-    optimizer.onOpen(ITEM_ID, cacheManager);
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
   }
 

@@ -31,10 +31,17 @@ import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 
-/** A {@link FormatOptimizer} that caches and serves GCS object footers (e.g., for Parquet). */
+/**
+ * A {@link FormatOptimizer} that prefetches and serves GCS object footers (e.g., for Parquet).
+ *
+ * <p>Cross-stream caching in {@link AnalyticsCacheManager} requires a positive {@link
+ * GcsItemId#getContentGeneration()} pinned when the stream is opened. Streams opened without a
+ * positive content generation keep their prefetched footer local to the stream.
+ */
 public class GcsFooterOptimizer implements FormatOptimizer {
 
   private static final int LARGE_FILE_SIZE_THRESHOLD = 1024 * 1024 * 1024; // 1 GB
@@ -72,6 +79,9 @@ public class GcsFooterOptimizer implements FormatOptimizer {
   public void onOpen(GcsItemId itemId, AnalyticsCacheManager cacheManager) {
     this.gcsItemId = itemId;
     this.cacheManager = cacheManager;
+    this.fileSize = -1;
+    this.prefetchSize = -1;
+    resetStreamState();
   }
 
   @Override
@@ -79,20 +89,52 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     this.gcsItemId = fileInfo.getItemInfo().getItemId();
     this.cacheManager = cacheManager;
     this.fileSize = fileInfo.getItemInfo().getSize();
-    this.prefetchSize = calculatePrefetchSize(fileSize, readOptions);
+    this.prefetchSize = fileSize >= 0 ? calculatePrefetchSize(fileSize, readOptions) : -1;
+    resetStreamState();
+  }
+
+  private void resetStreamState() {
+    this.localFooterBuffer = null;
+    this.localBufferStartPosition = -1;
+    this.speculativeReadAttempted = false;
+    this.pendingSpeculativeBuffer = null;
+    this.pendingSpeculativeStartPosition = -1;
+  }
+
+  /**
+   * Returns a read-only view of the footer tail buffered by this stream, anchored at the end of the
+   * object, or empty if no footer tail has been loaded yet.
+   */
+  public Optional<ByteBuffer> getLocalFooterBuffer() {
+    if (localFooterBuffer == null
+        || fileSize < 0
+        || localBufferStartPosition < 0
+        || localBufferStartPosition + localFooterBuffer.limit() != fileSize) {
+      return Optional.empty();
+    }
+    ByteBuffer view = localFooterBuffer.asReadOnlyBuffer();
+    view.position(0);
+    return Optional.of(view);
+  }
+
+  private static boolean hasPinnedGeneration(GcsItemId itemId) {
+    return itemId != null && itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent();
   }
 
   @Override
   public int read(long position, ByteBuffer dst, VectoredSeekableByteChannel source)
       throws IOException {
-    if (fileSize == -1) {
+    if (fileSize < 0) {
       resolveFileSizeFromItemInfo(source);
     }
-    if (fileSize == -1) {
+    if (fileSize < 0) {
       if (!speculativeReadAttempted) {
         return readWithUnknownFileSize(position, dst, source);
       }
       resolveFileSizeExplicitly(source);
+      if (fileSize < 0) {
+        return 0;
+      }
     }
     adoptPendingSpeculativeBuffer();
 
@@ -110,6 +152,13 @@ public class GcsFooterOptimizer implements FormatOptimizer {
       return serveFromBuffer(position, dst);
     }
 
+    if (!hasPinnedGeneration(gcsItemId)) {
+      adoptFooterBuffer(loadFooter(source));
+      return serveFromBuffer(position, dst);
+    }
+
+    validateSourceGeneration(source);
+
     // AtomicBoolean serves as a mutable wrapper to signal intent clearly
     AtomicBoolean isMiss = new AtomicBoolean(false);
     ByteBuffer footer =
@@ -117,7 +166,9 @@ public class GcsFooterOptimizer implements FormatOptimizer {
             gcsItemId,
             itemId -> {
               isMiss.set(true);
-              return loadFooter(source);
+              ByteBuffer loaded = loadFooter(source);
+              validateSourceGeneration(source);
+              return loaded;
             });
     adoptFooterBuffer(footer);
     int bytesRead = serveFromBuffer(position, dst);
@@ -130,6 +181,11 @@ public class GcsFooterOptimizer implements FormatOptimizer {
   }
 
   private void adoptFooterBuffer(ByteBuffer footer) {
+    // A footer longer than the object cannot belong to it; pass through to the delegate rather
+    // than anchoring it at a negative offset.
+    if (footer == null || footer.limit() > fileSize) {
+      return;
+    }
     localFooterBuffer = footer;
     localBufferStartPosition = fileSize - footer.limit();
   }
@@ -148,12 +204,12 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     ByteBuffer prefetchedBuffer = readToEndOfObject(startPosition, estimatedPrefetchSize, source);
     resolveFileSizeFromItemInfo(source);
     if (prefetchedBuffer == null) {
-      return fileSize != -1 && position >= fileSize ? -1 : 0;
+      return fileSize >= 0 && position >= fileSize ? -1 : 0;
     }
 
     pendingSpeculativeBuffer = prefetchedBuffer;
     pendingSpeculativeStartPosition = startPosition;
-    if (fileSize == -1) {
+    if (fileSize < 0) {
       return copyOut(prefetchedBuffer, startPosition, position, dst);
     }
     adoptPendingSpeculativeBuffer();
@@ -185,9 +241,9 @@ public class GcsFooterOptimizer implements FormatOptimizer {
   }
 
   private ByteBuffer shareFooterIfGenerationKnown(ByteBuffer canonicalFooter) throws IOException {
-    // Without a generation the cache key is the bare object name and could serve a stale footer
-    // to a later generation of the same object, so keep the footer local to this stream.
-    if (gcsItemId.getContentGeneration().isEmpty()) {
+    // Without a pinned positive generation, the cache key is unversioned and could serve a stale
+    // footer after the object is replaced, so keep the footer local to this stream.
+    if (!hasPinnedGeneration(gcsItemId)) {
       return canonicalFooter;
     }
     return cacheManager.getFooter(gcsItemId, itemId -> canonicalFooter);
@@ -261,7 +317,7 @@ public class GcsFooterOptimizer implements FormatOptimizer {
   private void resolveFileSizeExplicitly(VectoredSeekableByteChannel source) throws IOException {
     long size = source.size();
     resolveFileSizeFromItemInfo(source);
-    if (fileSize == -1) {
+    if (fileSize < 0 && size >= 0) {
       fileSize = size;
       prefetchSize = calculatePrefetchSize(fileSize, readOptions);
     }
@@ -309,16 +365,40 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     }
   }
 
-  private void resolveFileSizeFromItemInfo(VectoredSeekableByteChannel source) {
+  private void validateSourceGeneration(VectoredSeekableByteChannel source) throws IOException {
+    if (!hasPinnedGeneration(gcsItemId)) {
+      return;
+    }
+    GcsItemInfo itemInfo = source.getItemInfo();
+    if (itemInfo == null) {
+      return;
+    }
+    Optional<Long> expectedGeneration = gcsItemId.getContentGeneration();
+    Optional<Long> resolvedIdGeneration =
+        itemInfo.getItemId().getContentGeneration().filter(gen -> gen > 0L);
+    if (resolvedIdGeneration.isPresent() && !resolvedIdGeneration.equals(expectedGeneration)) {
+      throw new IOException(
+          String.format(
+              "Resolved item info generation mismatch for %s: expected %d, got %d",
+              gcsItemId, expectedGeneration.get(), resolvedIdGeneration.get()));
+    }
+    Optional<Long> resolvedInfoGeneration = itemInfo.getContentGeneration().filter(gen -> gen > 0L);
+    if (resolvedInfoGeneration.isPresent() && !resolvedInfoGeneration.equals(expectedGeneration)) {
+      throw new IOException(
+          String.format(
+              "Resolved item info generation mismatch for %s: expected %d, got %d",
+              gcsItemId, expectedGeneration.get(), resolvedInfoGeneration.get()));
+    }
+  }
+
+  private void resolveFileSizeFromItemInfo(VectoredSeekableByteChannel source) throws IOException {
+    validateSourceGeneration(source);
     GcsItemInfo itemInfo = source.getItemInfo();
     if (itemInfo == null || itemInfo.getSize() < 0) {
       return;
     }
     fileSize = itemInfo.getSize();
     prefetchSize = calculatePrefetchSize(fileSize, readOptions);
-    if (itemInfo.getItemId().getContentGeneration().isPresent()) {
-      this.gcsItemId = itemInfo.getItemId();
-    }
   }
 
   @VisibleForTesting
