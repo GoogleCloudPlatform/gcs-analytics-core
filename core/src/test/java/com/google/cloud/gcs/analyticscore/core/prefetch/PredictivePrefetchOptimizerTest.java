@@ -1846,6 +1846,26 @@ class PredictivePrefetchOptimizerTest {
   }
 
   @Test
+  void readVectored_deferredPrefetchThrowsError_leavesForegroundReadIntactAndDropsRange()
+      throws Exception {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1);
+    List<GcsObjectRange> unserved = readUncachedChunkOfFirstRowGroup(multiChannel);
+    Range<Long> nextChunk = multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN);
+    multiChannel.holdPrefetches();
+    multiChannel.onNextPrefetch(
+        () -> {
+          throw new AssertionError("boom");
+        });
+
+    multiChannel.readVectored(unserved, ByteBuffer::allocate);
+
+    assertThat(unserved.get(0).getByteBufferFuture().get(5, TimeUnit.SECONDS).remaining())
+        .isEqualTo(unserved.get(0).getLength());
+    assertReadIsUncachedButNotAMiss(multiChannel, nextChunk);
+  }
+
+  @Test
   void readVectored_passedAndClosedWhileScheduleInProgress_skipsPostCloseEviction()
       throws IOException {
     byte[] multiBytes = ParquetGoldenFiles.read(ParquetGoldenFiles.MULTI_ROW_GROUP);

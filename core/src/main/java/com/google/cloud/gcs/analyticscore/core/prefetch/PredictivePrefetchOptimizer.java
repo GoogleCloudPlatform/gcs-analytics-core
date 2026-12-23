@@ -343,7 +343,15 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
             .toArray(CompletableFuture<?>[]::new);
     CompletableFuture<Void> unused =
         CompletableFuture.allOf(reads)
-            .thenRun(() -> runBestEffort(() -> scheduleUnlessReached(next, source)));
+            .thenRun(
+                () -> {
+                  try {
+                    runBestEffort(() -> scheduleUnlessReached(next, source));
+                  } catch (Error e) {
+                    LOG.error("Unexpected error while scheduling next-row-group prefetch", e);
+                    throw e;
+                  }
+                });
   }
 
   /**
