@@ -36,6 +36,7 @@ class RowGroupReadStateTest {
   @Test
   void initialState_hasNoDictionaryReadsAndNegativeOneHighestDataReadIndex() {
     assertThat(tracker.hasDictionaryReads()).isFalse();
+    assertThat(tracker.getLowestTouchedIndex()).isEqualTo(-1);
     assertThat(tracker.getHighestDataReadIndex()).isEqualTo(-1);
     assertThat(tracker.hasDataRead(0)).isFalse();
     assertThat(tracker.getDictionaryColumnsRead(0)).isEmpty();
@@ -87,8 +88,18 @@ class RowGroupReadStateTest {
     tracker.recordDataRead(0);
 
     assertThat(tracker.getHighestDataReadIndex()).isEqualTo(2);
+    assertThat(tracker.getLowestTouchedIndex()).isEqualTo(0);
     assertThat(tracker.hasDataRead(0)).isTrue();
     assertThat(tracker.hasDataRead(2)).isTrue();
     assertThat(tracker.hasDataRead(1)).isFalse();
+  }
+
+  @Test
+  void getLowestTouchedIndex_tracksLowestAcrossDictionaryAndDataReads() {
+    tracker.recordDataRead(3);
+    tracker.recordDictionaryRead(1, "category");
+    tracker.recordDataRead(2);
+
+    assertThat(tracker.getLowestTouchedIndex()).isEqualTo(1);
   }
 }

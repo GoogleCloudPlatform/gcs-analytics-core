@@ -34,6 +34,7 @@ import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.ZeroCopySupport.DisposableByteString;
 import com.google.common.base.Supplier;
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.protobuf.ByteString;
 import java.io.EOFException;
 import java.io.FileNotFoundException;
@@ -42,6 +43,8 @@ import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.SeekableByteChannel;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -56,7 +59,14 @@ class GcsBidiReadChannel extends GcsReadChannel {
 
   private final long bidiClientTimeoutSeconds;
   private final BlobId blobId;
+  // Lock order when both are acquired: sessionInitLock -> sessionLock. Neither is held together
+  // with `this` (metadata init and super.close()). sessionInitLock serializes waiting on
+  // sessionFuture; sessionLock guards closed, blobReadSession swaps, sessionReadyFuture, and
+  // starting session.readAs without holding it across blocking I/O.
+  private final Object sessionInitLock = new Object();
+  private final Object sessionLock = new Object();
   private volatile BlobReadSession blobReadSession;
+  @Nullable private CompletableFuture<Void> sessionReadyFuture;
   private volatile boolean closed = false;
   private volatile long position = 0;
   private final ApiFuture<BlobReadSession> sessionFuture;
@@ -217,16 +227,8 @@ class GcsBidiReadChannel extends GcsReadChannel {
       List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate, boolean prefetch)
       throws IOException {
     if (closed) {
-      ClosedChannelException e =
-          new ClosedChannelException() {
-            @Override
-            public String getMessage() {
-              return "Reader is closed.";
-            }
-          };
-      for (GcsObjectRange range : ranges) {
-        range.getByteBufferFuture().completeExceptionally(e);
-      }
+      ClosedChannelException e = newClosedChannelException();
+      completeRangesExceptionally(ranges, e);
       throw e;
     }
     ImmutableList<GcsObjectRange> pendingRanges =
@@ -236,25 +238,169 @@ class GcsBidiReadChannel extends GcsReadChannel {
     if (pendingRanges.isEmpty()) {
       return;
     }
-    BlobReadSession session;
+    if (prefetch && blobReadSession == null && !sessionFuture.isDone()) {
+      deferPrefetchUntilSessionReady(pendingRanges, allocate);
+      return;
+    }
     try {
-      session = getBlobReadSession();
+      BlobReadSession unused = getBlobReadSession();
     } catch (IOException | RuntimeException e) {
-      for (GcsObjectRange range : pendingRanges) {
-        range.getByteBufferFuture().completeExceptionally(e);
-      }
+      completeRangesExceptionally(pendingRanges, e);
       throw e;
     }
+    submitCombinedRanges(pendingRanges, allocate, prefetch);
+  }
+
+  private void deferPrefetchUntilSessionReady(
+      ImmutableList<GcsObjectRange> pendingRanges, IntFunction<ByteBuffer> allocate)
+      throws ClosedChannelException {
+    boolean alreadyClosed = false;
+    boolean sessionReady = false;
+    boolean attachSessionListener = false;
+    CompletableFuture<Void> readyFuture = null;
+    ExecutorService executor;
+    try {
+      executor = checkNotNull(executorServiceSupplier.get(), "Thread pool must not be null");
+      synchronized (sessionLock) {
+        if (closed) {
+          alreadyClosed = true;
+        } else if (blobReadSession != null) {
+          sessionReady = true;
+        } else {
+          if (sessionReadyFuture == null) {
+            sessionReadyFuture =
+                new CompletableFuture<Void>().orTimeout(bidiClientTimeoutSeconds, TimeUnit.SECONDS);
+            attachSessionListener = true;
+          }
+          readyFuture = sessionReadyFuture;
+        }
+      }
+    } catch (Throwable t) {
+      completeRangesExceptionally(pendingRanges, t);
+      throw t;
+    }
+    if (alreadyClosed) {
+      ClosedChannelException closedException = newClosedChannelException();
+      completeRangesExceptionally(pendingRanges, closedException);
+      throw closedException;
+    }
+    if (sessionReady) {
+      submitCombinedRanges(pendingRanges, allocate, /* prefetch= */ true);
+      return;
+    }
+    CompletableFuture<Void> targetReadyFuture = readyFuture;
+    if (attachSessionListener) {
+      try {
+        sessionFuture.addListener(
+            () -> targetReadyFuture.complete(null), MoreExecutors.directExecutor());
+      } catch (Throwable t) {
+        targetReadyFuture.completeExceptionally(t);
+        completeRangesExceptionally(pendingRanges, t);
+        throw t;
+      }
+    }
+    try {
+      CompletableFuture<Void> unused =
+          targetReadyFuture.whenComplete(
+              (ignored, error) ->
+                  enqueueDeferredPrefetch(executor, pendingRanges, allocate, error));
+    } catch (Throwable t) {
+      completeRangesExceptionally(pendingRanges, t);
+      throw t;
+    }
+  }
+
+  private void enqueueDeferredPrefetch(
+      ExecutorService executor,
+      ImmutableList<GcsObjectRange> pendingRanges,
+      IntFunction<ByteBuffer> allocate,
+      @Nullable Throwable error) {
+    if (allObjectRangesDone(pendingRanges)) {
+      return;
+    }
+    // Dispatch even failures onto the read executor so waiting siblings do not run fallbackRead on
+    // close()'s thread or the shared CompletableFuture timeout thread.
+    DeferredPrefetchTask task = new DeferredPrefetchTask(pendingRanges, allocate, error);
+    try {
+      executor.execute(task);
+    } catch (Throwable t) {
+      task.abort(error != null ? normalizeDeferredFailure(error) : t);
+      if (t instanceof Error) {
+        throw (Error) t;
+      }
+    }
+  }
+
+  private static boolean allObjectRangesDone(List<GcsObjectRange> ranges) {
+    for (GcsObjectRange range : ranges) {
+      if (!range.getByteBufferFuture().isDone()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static Throwable normalizeDeferredFailure(Throwable error) {
+    Throwable cause =
+        error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+    if (cause instanceof TimeoutException) {
+      return new IOException("Failed to get BlobReadSession due to client timeout limit", cause);
+    }
+    return cause;
+  }
+
+  private void submitDeferredPrefetch(
+      ImmutableList<GcsObjectRange> pendingRanges, IntFunction<ByteBuffer> allocate) {
+    try {
+      if (closed) {
+        completeRangesExceptionally(pendingRanges, newClosedChannelException());
+        return;
+      }
+      ImmutableList<GcsObjectRange> activeRanges =
+          pendingRanges.stream()
+              .filter(range -> !range.getByteBufferFuture().isDone())
+              .collect(toImmutableList());
+      if (activeRanges.isEmpty()) {
+        return;
+      }
+      BlobReadSession unused = getBlobReadSession();
+      submitCombinedRanges(activeRanges, allocate, /* prefetch= */ true);
+    } catch (Throwable t) {
+      completeRangesExceptionally(pendingRanges, t);
+      if (t instanceof Error) {
+        throw (Error) t;
+      }
+    }
+  }
+
+  private void submitCombinedRanges(
+      ImmutableList<GcsObjectRange> pendingRanges,
+      IntFunction<ByteBuffer> allocate,
+      boolean prefetch)
+      throws ClosedChannelException {
     GcsVectoredReadOptions vectoredReadOptions = readOptions.getGcsVectoredReadOptions();
     ImmutableList<GcsObjectCombinedRange> combinedRanges =
         buildCombinedRanges(pendingRanges, prefetch, vectoredReadOptions);
-    for (GcsObjectCombinedRange combinedRange : combinedRanges) {
+    for (int i = 0; i < combinedRanges.size(); i++) {
+      GcsObjectCombinedRange combinedRange = combinedRanges.get(i);
       try {
-        readAndAttachCallback(combinedRange, session, allocate);
-      } catch (RuntimeException e) {
+        ApiFuture<DisposableByteString> futureBytes =
+            startRead(combinedRange.getOffset(), combinedRange.getLength());
+        attachReadCallback(futureBytes, combinedRange, allocate);
+      } catch (ClosedChannelException e) {
+        for (int j = i; j < combinedRanges.size(); j++) {
+          completeRangesExceptionally(combinedRanges.get(j).getUnderlyingRanges(), e);
+        }
+        throw e;
+      } catch (IOException | RuntimeException e) {
         completeWithException(combinedRange, e);
       }
     }
+  }
+
+  @Override
+  public boolean isOpen() {
+    return !closed && super.isOpen();
   }
 
   @Override
@@ -262,14 +408,28 @@ class GcsBidiReadChannel extends GcsReadChannel {
     if (closed) {
       return;
     }
-    synchronized (this) {
+    BlobReadSession sessionToClose;
+    CompletableFuture<Void> readyFutureToFail;
+    synchronized (sessionLock) {
+      if (closed) {
+        return;
+      }
       closed = true;
+      sessionToClose = blobReadSession;
+      blobReadSession = null;
+      readyFutureToFail = sessionReadyFuture;
+      sessionReadyFuture = null;
+    }
+    try {
+      super.close();
+    } finally {
       try {
-        super.close();
+        if (readyFutureToFail != null) {
+          readyFutureToFail.completeExceptionally(newClosedChannelException());
+        }
       } finally {
-        if (blobReadSession != null) {
-          blobReadSession.close();
-          blobReadSession = null;
+        if (sessionToClose != null) {
+          sessionToClose.close();
         }
       }
     }
@@ -281,10 +441,8 @@ class GcsBidiReadChannel extends GcsReadChannel {
   }
 
   private int readBytesFromSession(ByteBuffer dst, long offset, long length) throws IOException {
-    BlobReadSession session = getBlobReadSession();
-    ApiFuture<DisposableByteString> futureBytes =
-        session.readAs(
-            ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(offset, length)));
+    BlobReadSession unused = getBlobReadSession();
+    ApiFuture<DisposableByteString> futureBytes = startRead(offset, length);
     try (DisposableByteString dbs = futureBytes.get(bidiClientTimeoutSeconds, TimeUnit.SECONDS)) {
       ByteString byteString = dbs.byteString();
       int bytesRead = byteString.size();
@@ -315,22 +473,26 @@ class GcsBidiReadChannel extends GcsReadChannel {
     if (metadataInitialized) {
       return;
     }
+    // Wait on the session outside synchronized (this) so close() does not block in super.close().
+    BlobInfo blobInfo = null;
+    IOException sessionFailure = null;
+    try {
+      BlobReadSession session = getBlobReadSession();
+      blobInfo = (session != null) ? session.getBlobInfo() : null;
+    } catch (ClosedChannelException | FileNotFoundException e) {
+      throw e;
+    } catch (IOException e) {
+      logger.debug("Falling back to item info lookup for {}", blobId, e);
+      sessionFailure = e;
+    }
+
     synchronized (this) {
+      if (closed) {
+        throw newClosedChannelException();
+      }
       if (metadataInitialized) {
         return;
       }
-      BlobInfo blobInfo = null;
-      IOException sessionFailure = null;
-      try {
-        BlobReadSession session = getBlobReadSession();
-        blobInfo = (session != null) ? session.getBlobInfo() : null;
-      } catch (FileNotFoundException e) {
-        throw e;
-      } catch (IOException e) {
-        logger.debug("Falling back to item info lookup for {}", blobId, e);
-        sessionFailure = e;
-      }
-
       if (blobInfo == null || blobInfo.getSize() == null || blobInfo.getSize() < 0) {
         this.objectSize = resolveSizeFromItemInfo(sessionFailure);
       } else {
@@ -362,41 +524,125 @@ class GcsBidiReadChannel extends GcsReadChannel {
   }
 
   private BlobReadSession getBlobReadSession() throws IOException {
-    if (blobReadSession != null) {
-      return blobReadSession;
+    BlobReadSession session = blobReadSession;
+    if (session != null) {
+      return session;
     }
-    synchronized (this) {
-      if (closed) {
-        throw new IOException("Reader is closed.");
+    boolean closedDuringLookup = false;
+    BlobReadSession resolvedAfterClose = null;
+    BlobReadSession publishedSession = null;
+    CompletableFuture<Void> readyFutureToComplete = null;
+    synchronized (sessionInitLock) {
+      session = blobReadSession;
+      if (session != null) {
+        return session;
       }
-      if (blobReadSession == null) {
-        try {
-          blobReadSession = this.sessionFuture.get(bidiClientTimeoutSeconds, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-          throw new IOException("Failed to get BlobReadSession due to thread interruption", e);
-        } catch (ExecutionException e) {
-          Throwable cause = e.getCause();
-          if (cause instanceof StorageException && ((StorageException) cause).getCode() == 404) {
-            throw new FileNotFoundException("Object not found: " + blobId);
-          }
-          throw new IOException("Failed to get BlobReadSession", e);
-        } catch (TimeoutException e) {
-          throw new IOException("Failed to get BlobReadSession due to client timeout limit", e);
+      if (closed) {
+        throw newClosedChannelException();
+      }
+      BlobReadSession resolved = awaitSessionFuture();
+      synchronized (sessionLock) {
+        if (closed) {
+          closedDuringLookup = true;
+          resolvedAfterClose = resolved;
+        } else {
+          blobReadSession = resolved;
+          publishedSession = resolved;
+          readyFutureToComplete = sessionReadyFuture;
+          sessionReadyFuture = null;
         }
       }
     }
-    return blobReadSession;
+    if (readyFutureToComplete != null) {
+      readyFutureToComplete.complete(null);
+    }
+    if (!closedDuringLookup) {
+      return publishedSession;
+    }
+    ClosedChannelException closedException = newClosedChannelException();
+    if (resolvedAfterClose != null) {
+      try {
+        resolvedAfterClose.close();
+      } catch (IOException | RuntimeException e) {
+        closedException.addSuppressed(e);
+      }
+    }
+    throw closedException;
   }
 
-  private void readAndAttachCallback(
+  private BlobReadSession awaitSessionFuture() throws IOException {
+    try {
+      return this.sessionFuture.get(bidiClientTimeoutSeconds, TimeUnit.SECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IOException("Failed to get BlobReadSession due to thread interruption", e);
+    } catch (ExecutionException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof StorageException && ((StorageException) cause).getCode() == 404) {
+        throw new FileNotFoundException("Object not found: " + blobId);
+      }
+      throw new IOException("Failed to get BlobReadSession", e);
+    } catch (TimeoutException e) {
+      throw new IOException("Failed to get BlobReadSession due to client timeout limit", e);
+    }
+  }
+
+  private ApiFuture<DisposableByteString> startRead(long offset, long length) throws IOException {
+    synchronized (sessionLock) {
+      if (closed) {
+        throw newClosedChannelException();
+      }
+      BlobReadSession session = blobReadSession;
+      if (session == null) {
+        throw new IOException("Bidi read session is not initialized.");
+      }
+      return session.readAs(
+          ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(offset, length)));
+    }
+  }
+
+  private final class DeferredPrefetchTask implements AbortableTask {
+    private final ImmutableList<GcsObjectRange> pendingRanges;
+    private final IntFunction<ByteBuffer> allocate;
+    @Nullable private final Throwable failure;
+
+    private DeferredPrefetchTask(
+        ImmutableList<GcsObjectRange> pendingRanges,
+        IntFunction<ByteBuffer> allocate,
+        @Nullable Throwable failure) {
+      this.pendingRanges = pendingRanges;
+      this.allocate = allocate;
+      this.failure = failure;
+    }
+
+    @Override
+    public void run() {
+      if (failure != null) {
+        abort(normalizeDeferredFailure(failure));
+        return;
+      }
+      submitDeferredPrefetch(pendingRanges, allocate);
+    }
+
+    @Override
+    public void abort(Throwable cause) {
+      completeRangesExceptionally(pendingRanges, cause);
+    }
+  }
+
+  private static ClosedChannelException newClosedChannelException() {
+    return new ClosedChannelException() {
+      @Override
+      public String getMessage() {
+        return "Reader is closed.";
+      }
+    };
+  }
+
+  private void attachReadCallback(
+      ApiFuture<DisposableByteString> futureBytes,
       GcsObjectCombinedRange combinedRange,
-      BlobReadSession session,
       IntFunction<ByteBuffer> allocate) {
-    ApiFuture<DisposableByteString> futureBytes =
-        session.readAs(
-            ReadProjectionConfigs.asFutureByteString()
-                .withRangeSpec(RangeSpec.of(combinedRange.getOffset(), combinedRange.getLength())));
 
     ApiFutures.addCallback(
         futureBytes,

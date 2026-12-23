@@ -54,8 +54,9 @@ import org.slf4j.LoggerFactory;
  * {@link AnalyticsCacheManager}.
  *
  * <p>This class is for internal use by the library and can change without notice. Instances are
- * bound to a single stream and are not thread-safe. The only work done on another thread is
- * scheduling the next row group once a vectored read finishes.
+ * bound to a single stream and are not thread-safe. Two callbacks can also run on another thread:
+ * fallback reads when a cached download fails, and scheduling the next row group once a vectored
+ * read finishes.
  */
 public final class PredictivePrefetchOptimizer implements FormatOptimizer {
 
@@ -82,10 +83,13 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
   // the call removes the bytes it read from expectedCachedRanges, and a column chunk scheduled by a
   // read of its dictionary page still holds those bytes.
   private final List<Range<Long>> newlyScheduledRanges = new ArrayList<>();
-  // The next-row-group prefetches scheduled after a vectored read. They are added on any thread and
-  // handled on the stream thread.
-  private final Queue<RowGroupPrefetch> scheduledNextRowGroups = new ConcurrentLinkedQueue<>();
+  // Set once on the stream thread. Only hasReached and hasPassed may be called off-thread.
   @Nullable private RowGroupPrefetchTracker tracker;
+  // Fields below are touched by the next-row-group completion callback, which can run on another
+  // thread (together with scheduler, fileSize, and tracker.hasReached/hasPassed, all set once
+  // before the callback is registered).
+  private final Queue<RowGroupPrefetch> scheduledNextRowGroups = new ConcurrentLinkedQueue<>();
+  private volatile boolean closed;
   private volatile boolean trackingFailureLogged;
 
   /**
@@ -200,6 +204,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
 
   @Override
   public void onClose() {
+    closed = true;
     // The cache stream is released first, so a failure in the tracker cannot leak it.
     if (scheduler != null) {
       scheduler.close();
@@ -256,7 +261,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
               accessHistory,
               cacheStream::isCovered,
               ranges -> scheduleRanges(source, ranges),
-              this::discardRangesStartingBefore);
+              this::discardRangesStartingIn);
     }
   }
 
@@ -341,26 +346,32 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
             .thenRun(() -> runBestEffort(() -> scheduleUnlessReached(next, source)));
   }
 
-  /** Runs on the thread that finished the vectored read. */
+  /**
+   * Runs when the foreground vectored read finishes, either on the thread completing its last range
+   * or inline on the stream thread when every range was already downloaded in the cache.
+   */
   private void scheduleUnlessReached(RowGroupPrefetch next, VectoredSeekableByteChannel source) {
     ParquetRowGroup rowGroup = next.getRowGroup();
-    if (tracker.hasReached(rowGroup.getIndex())) {
+    if (closed || tracker.hasReached(rowGroup.getIndex())) {
       return;
     }
     ImmutableList<Range<Long>> scheduled = scheduler.schedule(source, next.getRanges(), fileSize);
+    if (closed || scheduled.isEmpty()) {
+      return;
+    }
     // The stream thread may have discarded this row group before its ranges were in the cache.
     if (tracker.hasPassed(rowGroup.getIndex())) {
-      scheduler.discardRangesStartingBefore(rowGroup.getEndOffset());
+      scheduler.discardRangesStartingIn(rowGroup.getStartOffset(), rowGroup.getEndOffset());
       return;
     }
     scheduledNextRowGroups.add(RowGroupPrefetch.create(rowGroup, scheduled));
   }
 
-  private void discardRangesStartingBefore(long offset) {
+  private void discardRangesStartingIn(long startOffset, long endOffset) {
     // Ranges scheduled earlier in this call must not be expected again after the discard.
     expectNewlyScheduledRanges();
-    scheduler.discardRangesStartingBefore(offset);
-    expectedCachedRanges.remove(Range.lessThan(offset));
+    scheduler.discardRangesStartingIn(startOffset, endOffset);
+    expectedCachedRanges.remove(Range.closedOpen(startOffset, endOffset));
   }
 
   private void expectNewlyScheduledRanges() {

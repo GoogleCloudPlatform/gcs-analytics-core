@@ -31,6 +31,7 @@ final class RowGroupReadState {
 
   private final Set<Integer> dataTouchedIndices = new HashSet<>();
   private final TreeMap<Integer, Set<String>> dictionaryColumnsByRowGroup = new TreeMap<>();
+  private int lowestTouchedIndex = -1;
   // Written by the stream thread only. Volatile, because a prefetch callback reads it on another
   // thread.
   private volatile int highestDataReadIndex = -1;
@@ -44,6 +45,7 @@ final class RowGroupReadState {
     if (dataTouchedIndices.contains(rowGroupIndex)) {
       return;
     }
+    recordTouched(rowGroupIndex);
     dictionaryColumnsByRowGroup
         .computeIfAbsent(rowGroupIndex, unused -> new HashSet<>())
         .add(columnPath);
@@ -52,8 +54,15 @@ final class RowGroupReadState {
   /** Records that data pages in {@code rowGroupIndex} were read. */
   void recordDataRead(int rowGroupIndex) {
     dataTouchedIndices.add(rowGroupIndex);
+    recordTouched(rowGroupIndex);
     if (rowGroupIndex > highestDataReadIndex) {
       highestDataReadIndex = rowGroupIndex;
+    }
+  }
+
+  private void recordTouched(int rowGroupIndex) {
+    if (lowestTouchedIndex == -1 || rowGroupIndex < lowestTouchedIndex) {
+      lowestTouchedIndex = rowGroupIndex;
     }
   }
 
@@ -80,6 +89,14 @@ final class RowGroupReadState {
   OptionalInt findNextRowGroupWithDictionaryRead(int rowGroupIndex) {
     Integer nextIndex = dictionaryColumnsByRowGroup.higherKey(rowGroupIndex);
     return nextIndex == null ? OptionalInt.empty() : OptionalInt.of(nextIndex);
+  }
+
+  /**
+   * Returns the lowest row group index whose dictionary or data pages have been read, or {@code -1}
+   * if none have been read yet.
+   */
+  int getLowestTouchedIndex() {
+    return lowestTouchedIndex;
   }
 
   /**

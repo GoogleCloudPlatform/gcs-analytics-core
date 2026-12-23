@@ -432,37 +432,76 @@ class PrefetchSchedulerTest {
   }
 
   @Test
-  void discardRangesStartingBefore_pendingFetches_cancelsOnlyThoseBeforeTheOffset() {
-    long laterOffset = RANGE_OFFSET + 2 * RANGE_LENGTH;
+  void discardRangesStartingIn_pendingFetches_cancelsOnlyThoseInsideWindow() {
+    long middleOffset = RANGE_OFFSET + 2 * RANGE_LENGTH;
+    long laterOffset = RANGE_OFFSET + 4 * RANGE_LENGTH;
     channel.deferCompletion();
-    schedule(RANGE_OFFSET, laterOffset);
+    schedule(RANGE_OFFSET, middleOffset, laterOffset);
 
-    scheduler.discardRangesStartingBefore(laterOffset);
+    scheduler.discardRangesStartingIn(middleOffset, laterOffset);
 
-    assertThat(channel.ranges.get(0).getByteBufferFuture().isCancelled()).isTrue();
-    assertThat(channel.ranges.get(1).getByteBufferFuture().isDone()).isFalse();
-    assertThat(bufferCache.isCovered(ITEM_ID, RANGE_OFFSET, 1)).isFalse();
+    assertThat(channel.ranges.get(0).getByteBufferFuture().isDone()).isFalse();
+    assertThat(channel.ranges.get(1).getByteBufferFuture().isCancelled()).isTrue();
+    assertThat(channel.ranges.get(2).getByteBufferFuture().isDone()).isFalse();
+    assertThat(bufferCache.isCovered(ITEM_ID, RANGE_OFFSET, 1)).isTrue();
+    assertThat(bufferCache.isCovered(ITEM_ID, middleOffset, 1)).isFalse();
     assertThat(bufferCache.isCovered(ITEM_ID, laterOffset, 1)).isTrue();
   }
 
   @Test
-  void discardRangesStartingBefore_downloadedRange_evictsIt() {
+  void discardRangesStartingIn_downloadedRange_evictsIt() {
     schedule(RANGE_OFFSET);
 
-    scheduler.discardRangesStartingBefore(RANGE_OFFSET + RANGE_LENGTH);
+    scheduler.discardRangesStartingIn(RANGE_OFFSET, RANGE_OFFSET + RANGE_LENGTH);
 
     assertThat(bufferCache.isCovered(ITEM_ID, RANGE_OFFSET, 1)).isFalse();
   }
 
   @Test
-  void discardRangesStartingBefore_readerWaitsOnFetch_keepsTheFetch() {
+  void discardRangesStartingIn_readerWaitsOnFetch_keepsAndServesTheFetch() throws Exception {
     channel.deferCompletion();
     schedule(RANGE_OFFSET);
-    startWaitingOn(RANGE_OFFSET);
+    GcsObjectRange waitingRequest =
+        GcsObjectRange.builder()
+            .setOffset(RANGE_OFFSET)
+            .setLength(RANGE_LENGTH)
+            .setByteBufferFuture(new CompletableFuture<>())
+            .build();
+    assertThat(
+            bufferCache.serveVectoredFromCache(
+                ITEM_ID, ImmutableList.of(waitingRequest), ByteBuffer::allocate, range -> {}))
+        .isEmpty();
 
-    scheduler.discardRangesStartingBefore(RANGE_OFFSET + RANGE_LENGTH);
+    scheduler.discardRangesStartingIn(RANGE_OFFSET, RANGE_OFFSET + RANGE_LENGTH);
+    channel
+        .ranges
+        .get(0)
+        .getByteBufferFuture()
+        .complete(ByteBuffer.wrap(slice(RANGE_OFFSET, RANGE_LENGTH)));
 
     assertThat(cancelledFetchCount()).isEqualTo(0);
+    ByteBuffer served = waitingRequest.getByteBufferFuture().get();
+    byte[] actual = new byte[served.remaining()];
+    served.get(actual);
+    assertThat(actual).isEqualTo(slice(RANGE_OFFSET, RANGE_LENGTH));
+  }
+
+  @Test
+  void discardRangesStartingIn_emptyWindow_isNoOp() {
+    schedule(RANGE_OFFSET);
+
+    scheduler.discardRangesStartingIn(RANGE_OFFSET, RANGE_OFFSET);
+
+    assertThat(bufferCache.isCovered(ITEM_ID, RANGE_OFFSET, 1)).isTrue();
+  }
+
+  @Test
+  void discardRangesStartingIn_invalidBounds_throwsIllegalArgumentException() {
+    assertThrows(
+        IllegalArgumentException.class, () -> scheduler.discardRangesStartingIn(-1, RANGE_OFFSET));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> scheduler.discardRangesStartingIn(RANGE_OFFSET + 1, RANGE_OFFSET));
   }
 
   @Test

@@ -486,7 +486,9 @@ public final class PrefetchBufferCache {
       return;
     }
     // Completing the future runs its callbacks, and those may register new ranges. The bytes are
-    // released first, so they do not take up room that the new ranges need.
+    // released first, so they do not take up room that the new ranges need. If the caller cancels
+    // between isDone() above and complete() below, the bytes are still evicted while the metrics
+    // stay skipped because the caller did not receive them.
     int newlyConsumed = consumeSegments(state, segments);
     if (range.getByteBufferFuture().complete(buffer)) {
       recordBytesConsumed(newlyConsumed);
@@ -727,20 +729,45 @@ public final class PrefetchBufferCache {
     }
 
     /**
-     * Evicts the ranges that this stream registered and that start before {@code offset}. Ranges
-     * registered by other streams stay cached. A read that already waits on an evicted range is
-     * still served.
+     * Evicts the ranges that this stream registered and that start inside {@code [startOffset,
+     * endOffset)}. Ranges registered by other streams stay cached. A read that already waits on an
+     * evicted range is still served. Does nothing if this stream is closed or {@code startOffset ==
+     * endOffset}.
+     *
+     * @throws IllegalArgumentException if {@code startOffset} is negative or {@code endOffset <
+     *     startOffset}
      */
-    public void evictRangesStartingBefore(long offset) {
-      ItemState state = itemStates.get(cacheKey);
-      if (state == null) {
+    public void evictRangesStartingIn(long startOffset, long endOffset) {
+      checkArgument(startOffset >= 0, "startOffset %s must be non-negative", startOffset);
+      checkArgument(
+          endOffset >= startOffset,
+          "endOffset %s must be at least startOffset %s",
+          endOffset,
+          startOffset);
+      if (closed.get() || startOffset == endOffset) {
         return;
       }
-      for (Entry entry : state.index.headMap(RangeKey.create(offset, 0)).values()) {
-        if (entry.owner == this) {
-          evict(entry);
-        }
-      }
+      itemStates.computeIfPresent(
+          cacheKey,
+          (key, state) -> {
+            if (closed.get()) {
+              return state;
+            }
+            long evictedBytes = 0;
+            for (Entry entry :
+                state
+                    .index
+                    .subMap(RangeKey.create(startOffset, 0), RangeKey.create(endOffset, 0))
+                    .values()) {
+              if (entry.owner == this && state.index.remove(entry.key, entry)) {
+                evictedBytes += entry.range.getLength();
+              }
+            }
+            if (evictedBytes > 0) {
+              reservedBytes.addAndGet(-evictedBytes);
+            }
+            return state;
+          });
     }
 
     @Override

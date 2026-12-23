@@ -292,16 +292,26 @@ final class PrefetchScheduler implements AutoCloseable {
   }
 
   /**
-   * Drops the ranges this scheduler fetched that start before {@code offset}. Requests that no
-   * reader waits on are cancelled, and cached bytes are evicted.
+   * Drops the ranges this scheduler fetched that start inside {@code [startOffset, endOffset)}.
+   * Requests that no reader waits on are cancelled, and cached bytes are evicted.
    */
-  void discardRangesStartingBefore(long offset) {
+  void discardRangesStartingIn(long startOffset, long endOffset) {
+    checkArgument(startOffset >= 0, "startOffset %s must be non-negative", startOffset);
+    checkArgument(
+        endOffset >= startOffset,
+        "endOffset %s must be at least startOffset %s",
+        endOffset,
+        startOffset);
+    if (startOffset == endOffset) {
+      return;
+    }
     for (GcsObjectRange fetch : cancellableFetches) {
-      if (fetch.getOffset() < offset) {
+      long offset = fetch.getOffset();
+      if (offset >= startOffset && offset < endOffset) {
         cancelUnlessReaderWaits(fetch);
       }
     }
-    registeredStream.evictRangesStartingBefore(offset);
+    registeredStream.evictRangesStartingIn(startOffset, endOffset);
   }
 
   private void cancelUnlessReaderWaits(GcsObjectRange fetch) {

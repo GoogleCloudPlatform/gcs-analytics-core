@@ -57,6 +57,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -686,6 +687,122 @@ class GcsReadChannelTest {
       assertThat(operations)
           .containsExactly(
               GcsAnalyticsCoreTelemetryConstants.Operation.PREFETCH_VECTORED_READ.name());
+    }
+  }
+
+  @Test
+  void prefetchVectored_channelClosed_throwsClosedChannelExceptionAndFailsRanges()
+      throws Exception {
+    GcsReadChannel gcsReadChannel =
+        createDirectExecutorChannel("hello world", new RecordingOperationListener());
+    ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5));
+    gcsReadChannel.close();
+    Mockito.clearInvocations(storage);
+
+    assertThrows(
+        ClosedChannelException.class,
+        () -> gcsReadChannel.prefetchVectored(ranges, ByteBuffer::allocate));
+
+    ExecutionException failure =
+        assertThrows(ExecutionException.class, () -> ranges.get(0).getByteBufferFuture().get());
+    assertThat(failure).hasCauseThat().isInstanceOf(ClosedChannelException.class);
+    Mockito.verify(storage, Mockito.never())
+        .reader(Mockito.any(BlobId.class), Mockito.any(BlobSourceOption[].class));
+  }
+
+  @Test
+  void prefetchVectored_closedWhileTaskQueued_abortsWithoutOpeningReadChannel() throws Exception {
+    GcsItemInfo itemInfo = createItemInfoWith(11);
+    StorageTestUtils.createBlobInStorage(
+        storage, BlobId.of(TEST_BUCKET, TEST_OBJECT), "hello world");
+    List<Runnable> queuedTasks = new ArrayList<>();
+    ExecutorService queueingExecutor =
+        new AbstractExecutorService() {
+          @Override
+          public void execute(Runnable command) {
+            queuedTasks.add(command);
+          }
+
+          @Override
+          public void shutdown() {}
+
+          @Override
+          public List<Runnable> shutdownNow() {
+            return Collections.emptyList();
+          }
+
+          @Override
+          public boolean isShutdown() {
+            return false;
+          }
+
+          @Override
+          public boolean isTerminated() {
+            return false;
+          }
+
+          @Override
+          public boolean awaitTermination(long timeout, TimeUnit unit) {
+            return true;
+          }
+        };
+    GcsReadChannel gcsReadChannel =
+        new GcsReadChannel(
+            storage, itemInfo, TEST_GCS_READ_OPTIONS, () -> queueingExecutor, telemetry);
+    ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5));
+    Mockito.clearInvocations(storage);
+
+    gcsReadChannel.prefetchVectored(ranges, ByteBuffer::allocate);
+    gcsReadChannel.close();
+    queuedTasks.forEach(Runnable::run);
+
+    ExecutionException failure =
+        assertThrows(ExecutionException.class, () -> ranges.get(0).getByteBufferFuture().get());
+    assertThat(failure).hasCauseThat().isInstanceOf(IOException.class);
+    assertThat(failure.getCause()).hasCauseThat().isInstanceOf(ClosedChannelException.class);
+    Mockito.verify(storage, Mockito.never())
+        .reader(Mockito.any(BlobId.class), Mockito.any(BlobSourceOption[].class));
+  }
+
+  @Test
+  void prefetchVectored_concurrentClose_completesOrFailsEveryRangeCleanly() throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      for (int i = 0; i < 20; i++) {
+        GcsReadChannel gcsReadChannel =
+            createDirectExecutorChannel("hello world", new RecordingOperationListener());
+        ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(0L, 5));
+        CountDownLatch start = new CountDownLatch(1);
+        Future<?> prefetch =
+            pool.submit(
+                () -> {
+                  assertThat(start.await(5, TimeUnit.SECONDS)).isTrue();
+                  try {
+                    gcsReadChannel.prefetchVectored(ranges, ByteBuffer::allocate);
+                  } catch (ClosedChannelException expected) {
+                    assertThat(ranges.get(0).getByteBufferFuture().isCompletedExceptionally())
+                        .isTrue();
+                  }
+                  return null;
+                });
+        Future<?> close =
+            pool.submit(
+                () -> {
+                  assertThat(start.await(5, TimeUnit.SECONDS)).isTrue();
+                  gcsReadChannel.close();
+                  return null;
+                });
+
+        start.countDown();
+        prefetch.get(5, TimeUnit.SECONDS);
+        close.get(5, TimeUnit.SECONDS);
+
+        CompletableFuture<ByteBuffer> future = ranges.get(0).getByteBufferFuture();
+        assertThat(future.isDone()).isTrue();
+        assertThat(gcsReadChannel.isOpen()).isFalse();
+      }
+    } finally {
+      pool.shutdownNow();
     }
   }
 
