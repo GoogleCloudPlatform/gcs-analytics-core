@@ -339,7 +339,7 @@ class GcsClientImpl implements GcsClient {
         .getContentGeneration()
         .map(Storage.BlobSourceOption::generationMatch)
         .ifPresent(sourceOptions::add);
-    resolveUserProject().map(Storage.BlobSourceOption::userProject).ifPresent(sourceOptions::add);
+    getUserProject().map(Storage.BlobSourceOption::userProject).ifPresent(sourceOptions::add);
     List<Storage.BlobTargetOption> targetOptions = new ArrayList<>();
     dstId
         .getContentGeneration()
@@ -647,11 +647,7 @@ class GcsClientImpl implements GcsClient {
     options.getStartOffset().map(BlobListOption::startOffset).ifPresent(blobListOptions::add);
     options.getEndOffset().map(BlobListOption::endOffset).ifPresent(blobListOptions::add);
     options.getMatchGlob().map(BlobListOption::matchGlob).ifPresent(blobListOptions::add);
-    getUserProject()
-        .or(() -> clientOptions.getGcsReadOptions().getUserProjectId())
-        .or(() -> clientOptions.getGcsWriteOptions().getUserProject())
-        .map(BlobListOption::userProject)
-        .ifPresent(blobListOptions::add);
+    getUserProject().map(BlobListOption::userProject).ifPresent(blobListOptions::add);
     blobListOptions.add(BlobListOption.fields(resolveBlobFields(options)));
     return blobListOptions.toArray(new BlobListOption[0]);
   }
@@ -1699,7 +1695,7 @@ class GcsClientImpl implements GcsClient {
         .getContentGeneration()
         .map(Storage.BlobSourceOption::generationMatch)
         .ifPresent(sourceOptions::add);
-    resolveUserProject().map(Storage.BlobSourceOption::userProject).ifPresent(sourceOptions::add);
+    getUserProject().map(Storage.BlobSourceOption::userProject).ifPresent(sourceOptions::add);
     return sourceOptions.toArray(new Storage.BlobSourceOption[0]);
   }
 
@@ -1709,7 +1705,7 @@ class GcsClientImpl implements GcsClient {
     checkArgument(itemId.isBucket(), "Expected a bucket itemId, but got: %s", itemId);
     String bucketName = itemId.getBucketName();
     List<Storage.BucketSourceOption> sourceOptions = new ArrayList<>();
-    resolveUserProject().map(Storage.BucketSourceOption::userProject).ifPresent(sourceOptions::add);
+    getUserProject().map(Storage.BucketSourceOption::userProject).ifPresent(sourceOptions::add);
     boolean deleted;
     try {
       deleted =
@@ -1727,16 +1723,6 @@ class GcsClientImpl implements GcsClient {
     if (!deleted) {
       throw GcsExceptionUtil.createBucketNotFoundException(bucketName);
     }
-  }
-
-  /**
-   * Returns the user project for move and delete requests: the client-level project, else the
-   * project of the write options, else the project of the read options.
-   */
-  private Optional<String> resolveUserProject() {
-    return getUserProject()
-        .or(() -> clientOptions.getGcsWriteOptions().getUserProject())
-        .or(() -> clientOptions.getGcsReadOptions().getUserProjectId());
   }
 
   @VisibleForTesting

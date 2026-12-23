@@ -17,19 +17,26 @@ These properties govern the core connections, identity, and access parameters be
 | `universe-domain` | The Google Cloud universe domain to send GCS requests to, such as a Trusted Partner Cloud domain. When unset, the `GOOGLE_CLOUD_UNIVERSE_DOMAIN` environment variable is used. Credentials must belong to the same universe. | `googleapis.com` |
 | `user-agent` | The user agent string. | - |
 | `project-id` | The Google Cloud project ID for the GCS client. | - |
-| `user-project` | Project ID that Cloud Storage bills for requests to Requester Pays buckets and charges for request quota. See the notes below the table. | - |
+| `user-project` | Default [user project](#user-project) ID for request quota and Requester Pays billing on supported operations. | - |
 | `decryption-key` | Decryption key for the object. | - |
 | `kms-key-name` | Name of the Cloud KMS key that encrypts the objects that the library writes. | - |
 | `encryption-key` | Customer-supplied encryption key (a Base64-encoded AES-256 key) that encrypts the objects that the library writes. To read these objects over `HTTP` or `GRPC`, set the same key as `decryption-key` (`decryption-key` is not applied when `client.protocol` is `BIDI`). Treat it as a secret. | - |
 | `client.protocol` | Transport protocol for the GCS client. Supported values: `HTTP`, `GRPC`, `BIDI` (gRPC with bidi streaming reads; required for `channel.write.bidi.enabled`). | `HTTP` |
 
-Notes on `user-project`:
+#### User project
 
-* The library sets the project as the quota project of the Cloud Storage client, which sends it in the `x-goog-user-project` header. The library also adds it as the `userProject` parameter of object, bucket, and listing requests. It replaces a quota project that the credentials carry.
-* Cloud Storage requires `serviceusage.services.use` on the user project for each request that names it. This also applies to buckets that don't have Requester Pays enabled, so set `user-project` only if the caller can use the project for all the buckets that the client accesses. If the caller can't use the project, requests fail with 403.
-* If Cloud Storage denies a bucket metadata request, the library logs a warning and treats the bucket as a flat bucket that isn't Rapid. The library keeps this result for 10 minutes, so a permission that you grant later takes effect only after that time.
-* In code, a user project on `GcsReadOptions` or `GcsWriteOptions` takes precedence over `user-project` for the requests of that read or write channel. Over gRPC, such a request carries only the channel project. Over HTTP, it carries the channel project in the `userProject` parameter and the `user-project` value in the `x-goog-user-project` header.
-* Listing, move, and delete requests use `user-project`. If it isn't set, listing uses the project of the read options and then the project of the write options. Move and delete use the project of the write options and then the project of the read options.
+`user-project` sets the client's default quota project and overrides any quota project in your credentials. To override the default for a read or write channel, set the user project in `GcsReadOptions` or `GcsWriteOptions`.
+
+When you set both the client and channel projects, the transport determines what the client sends:
+
+* **gRPC:** Supported calls, including `BIDI` reads and regular writes, send only the channel project in `x-goog-user-project`.
+* **HTTP:** Supported calls send the channel project in the `userProject` query parameter and the client project in the `x-goog-user-project` header. The `userProject` query parameter takes precedence, while the client project is still sent in the header, so the caller can need `serviceusage.services.use` on both projects.
+
+Client-level operations (listings, standalone metadata lookups, bucket creation and deletion, object moves, and object deletes) use only the client `user-project`. A user project set only on `GcsReadOptions` or `GcsWriteOptions` applies only to those channels (and to default-option `createEmptyObject(GcsItemId)` writes). When `user-project` is set, each HTTP batch delete subrequest carries `userProject`, while the outer batch request omits the `x-goog-user-project` header.
+
+**SDK limitations:** With `GRPC` or `BIDI`, `google-cloud-storage` 2.69.0 omits the configured user project for object moves (`moveBlob`) and appendable uploads (`blobAppendableUpload`). This also affects empty objects in Rapid buckets. Even with `client.protocol=HTTP`, the library creates a gRPC client on demand for these appendable uploads.
+
+**Permissions:** You need `serviceusage.services.use` on the user project. Without it, requests can fail with `403` even if the bucket doesn't use Requester Pays. The library needs `storage.buckets.get` to detect hierarchical namespaces and Rapid storage. If that lookup returns `401` or `403`, the library logs a warning and treats the bucket as flat and non-Rapid. It caches this result for up to 10 minutes.
 
 ### Authentication Options
 
@@ -86,9 +93,9 @@ The value uses the JSON format from the Cloud IAM documentation and can have up 
 * The library rejects a boundary that isn't strict JSON, such as one with comments, that misspells or repeats a field, that sets a field to `null`, or that leaves a resource, permission, or expression blank, so that a mistake fails instead of widening access. To leave out an optional field, such as `availabilityCondition`, omit it.
 * Enable the IAM API and the Security Token Service API. The credentials still need IAM roles that grant the permissions, because a boundary only removes access.
 * A condition on object names must also allow the list prefix, as the example does, or directory lookups fail. On buckets with hierarchical namespace, also allow the folder names, such as `projects/_/buckets/example-bucket/folders/eu/`.
-* The library reads bucket metadata to detect hierarchical namespace and Rapid buckets, which needs `storage.buckets.get`. `roles/storage.objectViewer` doesn't include this permission, and a condition on object names blocks it. Without a rule that allows it, the library treats the bucket as a flat bucket that isn't Rapid: on a bucket with hierarchical namespace, it doesn't find folders that have no objects, and on a Rapid bucket, it creates empty objects without an appendable upload. The library keeps this result for 10 minutes.
+* The library reads bucket metadata to detect hierarchical namespace and Rapid buckets, which needs `storage.buckets.get`. `roles/storage.objectViewer` doesn't include this permission, and a condition on object names blocks it. Without a rule that allows it, the library treats the bucket as a flat bucket that isn't Rapid: on a bucket with hierarchical namespace, it doesn't find folders that have no objects, and on a Rapid bucket, it creates empty objects without an appendable upload. The library caches this result for up to 10 minutes.
 * Before `mkdirs` creates a directory, it checks the parent paths for conflicting files (see `analytics-core.create.items.conflict.check.enable`). With a boundary that allows writes under a prefix, a parent path outside the prefix can't be read, such as `eu` for `mkdirs("gs://example-bucket/eu/data/")`. The check skips such paths and logs one warning per `mkdirs` call that names only the bucket.
-* Downscoped credentials don't keep the quota project of the source credentials, so requests don't send it in the `x-goog-user-project` header. The Cloud Storage client still sends the `quota_project_id` from the file that the `GOOGLE_APPLICATION_CREDENTIALS` environment variable names. To choose the quota and Requester Pays billing project for requests, set `user-project`.
+* Downscoped credentials don't inherit the quota project of the source credentials. The client can still use `quota_project_id` from the file that `GOOGLE_APPLICATION_CREDENTIALS` specifies. To override this default, set [`user-project`](#user-project).
 * The boundary applies only to credentials that the library creates. The library uses `Credentials` that you pass to `GcsFileSystemImpl` as they are, so downscope those yourself.
 
 ### Caching and Prefetching

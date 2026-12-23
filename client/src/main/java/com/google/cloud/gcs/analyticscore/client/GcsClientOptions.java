@@ -115,12 +115,14 @@ public abstract class GcsClientOptions {
    * for request quota.
    *
    * <p>The client sets this project as the quota project of the Cloud Storage client and adds it as
-   * the {@code userProject} of object, bucket, and listing requests. It replaces a quota project
-   * that the credentials carry.
+   * the {@code userProject} of client-level requests (object and bucket metadata lookups, bucket
+   * creation and deletion, listings, moves, and object deletes). It replaces a quota project that
+   * the credentials carry.
    *
-   * <p>A user project on {@link GcsReadOptions} or {@link GcsWriteOptions} takes precedence for the
-   * requests of that read or write channel. Listing, move, and delete requests use this project. If
-   * it is not set, they fall back to a project that is set on the read or write options.
+   * <p>A user project set on {@link GcsReadOptions} or {@link GcsWriteOptions} applies only to read
+   * or write channels (and to {@link GcsClient#createEmptyObject(GcsItemId)} writes via write
+   * options) and takes precedence over this project on those channels. It is not used for listing,
+   * move, delete, or standalone metadata requests.
    */
   public abstract Optional<String> getUserProject();
 
