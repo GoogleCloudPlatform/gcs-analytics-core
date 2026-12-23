@@ -63,6 +63,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -252,6 +253,7 @@ class GcsBidiReadChannelTest {
     assertThat(failure).hasCauseThat().isInstanceOf(ClosedChannelException.class);
     pendingSession.set(blobReadSession);
     verify(blobReadSession, never()).readAs(any());
+    verify(blobReadSession, times(1)).close();
   }
 
   @Test
@@ -368,6 +370,75 @@ class GcsBidiReadChannelTest {
       assertThat(range.getByteBufferFuture().isCancelled()).isTrue();
       verifyNoInteractions(blobReadSession);
     }
+    verify(blobReadSession, times(1)).close();
+  }
+
+  @Test
+  void close_sessionAlreadyResolvedWithoutRead_closesInlineWithoutAccessingExecutor()
+      throws Exception {
+    Storage resolvedStorage = mock(Storage.class);
+    when(resolvedStorage.blobReadSession(any(BlobId.class)))
+        .thenReturn(ApiFutures.immediateFuture(blobReadSession));
+    @SuppressWarnings("unchecked")
+    Supplier<ExecutorService> unusedExecutorSupplier = mock(Supplier.class);
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(60).build();
+    GcsBidiReadChannel unopenedReader =
+        new GcsBidiReadChannel(
+            resolvedStorage, itemId, readOptions, unusedExecutorSupplier, telemetry);
+
+    unopenedReader.close();
+
+    verify(blobReadSession, times(1)).close();
+    verifyNoInteractions(unusedExecutorSupplier);
+  }
+
+  @Test
+  void close_pendingSessionResolves_closesOnExecutorThread() throws Exception {
+    SettableApiFuture<BlobReadSession> pendingSession = SettableApiFuture.create();
+    Storage pendingStorage = mock(Storage.class);
+    when(pendingStorage.blobReadSession(any(BlobId.class))).thenReturn(pendingSession);
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    CountDownLatch closedLatch = new CountDownLatch(1);
+    AtomicReference<Thread> closingThread = new AtomicReference<>();
+    doAnswer(
+            invocation -> {
+              closingThread.set(Thread.currentThread());
+              closedLatch.countDown();
+              return null;
+            })
+        .when(blobReadSession)
+        .close();
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(60).build();
+    GcsBidiReadChannel pendingReader =
+        new GcsBidiReadChannel(pendingStorage, itemId, readOptions, () -> pool, telemetry);
+    try {
+      pendingReader.close();
+      pendingSession.set(blobReadSession);
+
+      assertThat(closedLatch.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(closingThread.get()).isNotSameInstanceAs(Thread.currentThread());
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  void close_pendingSessionResolvesAfterExecutorShutdown_skipsInlineCloseWithoutThrowing()
+      throws Exception {
+    SettableApiFuture<BlobReadSession> pendingSession = SettableApiFuture.create();
+    Storage pendingStorage = mock(Storage.class);
+    when(pendingStorage.blobReadSession(any(BlobId.class))).thenReturn(pendingSession);
+    ExecutorService shutdownExecutor = Executors.newSingleThreadExecutor();
+    shutdownExecutor.shutdown();
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(60).build();
+    GcsBidiReadChannel pendingReader =
+        new GcsBidiReadChannel(
+            pendingStorage, itemId, readOptions, () -> shutdownExecutor, telemetry);
+
+    pendingReader.close();
+    pendingSession.set(blobReadSession);
+
+    verify(blobReadSession, never()).close();
   }
 
   @Test

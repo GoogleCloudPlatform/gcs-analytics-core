@@ -61,11 +61,12 @@ class GcsBidiReadChannel extends GcsReadChannel {
   private final BlobId blobId;
   // Lock order when both are acquired: sessionInitLock -> sessionLock. Neither is held together
   // with `this` (metadata init and super.close()). sessionInitLock serializes waiting on
-  // sessionFuture; sessionLock guards closed, blobReadSession swaps, sessionReadyFuture, and
-  // starting session.readAs without holding it across blocking I/O.
+  // sessionFuture; sessionLock guards closed, blobReadSession swaps, sessionCloseClaimed,
+  // sessionReadyFuture, and starting session.readAs without holding it across blocking I/O.
   private final Object sessionInitLock = new Object();
   private final Object sessionLock = new Object();
   private volatile BlobReadSession blobReadSession;
+  private boolean sessionCloseClaimed;
   @Nullable private CompletableFuture<Void> sessionReadyFuture;
   private volatile boolean closed = false;
   private volatile long position = 0;
@@ -417,6 +418,9 @@ class GcsBidiReadChannel extends GcsReadChannel {
       closed = true;
       sessionToClose = blobReadSession;
       blobReadSession = null;
+      if (sessionToClose != null) {
+        sessionCloseClaimed = true;
+      }
       readyFutureToFail = sessionReadyFuture;
       sessionReadyFuture = null;
     }
@@ -430,8 +434,80 @@ class GcsBidiReadChannel extends GcsReadChannel {
       } finally {
         if (sessionToClose != null) {
           sessionToClose.close();
+        } else {
+          closePendingSession();
         }
       }
+    }
+  }
+
+  private void closePendingSession() {
+    if (sessionFuture.isDone()) {
+      BlobReadSession resolved = getCompletedSessionOrNull();
+      if (resolved != null && claimSessionClose()) {
+        closeSessionQuietly(resolved);
+      }
+      return;
+    }
+    // Do not cancel sessionFuture: a concurrent awaitSessionFuture() does not map
+    // CancellationException.
+    ApiFutures.addCallback(
+        sessionFuture,
+        new ApiFutureCallback<BlobReadSession>() {
+          @Override
+          public void onSuccess(@Nullable BlobReadSession resolved) {
+            if (resolved == null || !claimSessionClose()) {
+              return;
+            }
+            // Offload off the SDK completion thread because BlobReadSession.close() blocks waiting
+            // for stream teardown; if the executor is shut down, storage teardown handles it.
+            try {
+              ExecutorService executor = executorServiceSupplier.get();
+              if (executor == null) {
+                logger.warn("Skipping async close of bidi read session for {}: null pool", blobId);
+                return;
+              }
+              executor.execute(() -> closeSessionQuietly(resolved));
+            } catch (RuntimeException e) {
+              logger.warn("Skipping async close of bidi read session for {}", blobId, e);
+            }
+          }
+
+          @Override
+          public void onFailure(Throwable t) {
+            logger.debug("Pending bidi read session failed after close for {}", blobId, t);
+          }
+        },
+        MoreExecutors.directExecutor());
+  }
+
+  @Nullable
+  private BlobReadSession getCompletedSessionOrNull() {
+    try {
+      return sessionFuture.get(0, TimeUnit.NANOSECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return null;
+    } catch (ExecutionException | TimeoutException | RuntimeException e) {
+      return null;
+    }
+  }
+
+  private boolean claimSessionClose() {
+    synchronized (sessionLock) {
+      if (sessionCloseClaimed) {
+        return false;
+      }
+      sessionCloseClaimed = true;
+      return true;
+    }
+  }
+
+  private void closeSessionQuietly(BlobReadSession session) {
+    try {
+      session.close();
+    } catch (IOException | RuntimeException e) {
+      logger.warn("Failed to close late-resolved bidi read session for {}", blobId, e);
     }
   }
 
@@ -544,7 +620,10 @@ class GcsBidiReadChannel extends GcsReadChannel {
       synchronized (sessionLock) {
         if (closed) {
           closedDuringLookup = true;
-          resolvedAfterClose = resolved;
+          if (resolved != null && !sessionCloseClaimed) {
+            sessionCloseClaimed = true;
+            resolvedAfterClose = resolved;
+          }
         } else {
           blobReadSession = resolved;
           publishedSession = resolved;
