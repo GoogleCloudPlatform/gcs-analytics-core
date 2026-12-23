@@ -37,6 +37,7 @@ import com.google.cloud.gcs.analyticscore.client.GcsFileInfo;
 import com.google.cloud.gcs.analyticscore.client.GcsFileSystemOptions;
 import com.google.cloud.gcs.analyticscore.client.GcsItemId;
 import com.google.cloud.gcs.analyticscore.client.GcsItemInfo;
+import com.google.cloud.gcs.analyticscore.client.GcsObjectRange;
 import com.google.cloud.gcs.analyticscore.client.GcsReadOptions;
 import com.google.cloud.gcs.analyticscore.client.VectoredSeekableByteChannel;
 import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants.Metric;
@@ -48,7 +49,11 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
@@ -913,6 +918,218 @@ class GcsFooterOptimizerTest {
     assertThat(dst.array()).isEqualTo(bytesAt(992, 8));
     assertThat(dataReadCount.get()).isEqualTo(1);
     verify(mockCacheManager, never()).getFooter(any(), any());
+  }
+
+  @Test
+  void readVectored_mixedRanges_servesWindowRangesFromCacheAndReturnsRestInOrder()
+      throws Exception {
+    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    cacheFooter(cachedFooter());
+    GcsObjectRange data = range(0, 10), tail = range(990, 10), straddle = range(850, 100);
+    GcsObjectRange start = range(900, 50), empty = range(990, 0);
+
+    List<GcsObjectRange> remaining =
+        optimizer.readVectored(
+            ImmutableList.of(data, tail, straddle, start, empty), ByteBuffer::allocate);
+
+    assertThat(remaining).containsExactly(data, straddle, empty).inOrder();
+    assertThat(toBytes(tail.getByteBufferFuture().get())).isEqualTo(bytesAt(990, 10));
+    assertThat(toBytes(start.getByteBufferFuture().get())).isEqualTo(bytesAt(900, 50));
+    assertThat(data.getByteBufferFuture().isDone()).isFalse();
+    assertThat(straddle.getByteBufferFuture().isDone()).isFalse();
+    assertThat(empty.getByteBufferFuture().isDone()).isFalse();
+    verify(telemetry, times(1)).recordMetric(eq(Metric.FOOTER_CACHE_HIT), eq(2L), any());
+  }
+
+  @Test
+  void readVectored_rangesOutsideWindowOrOverflowing_returnedUntouchedWithoutCacheLookup()
+      throws IOException {
+    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    List<GcsObjectRange> ranges =
+        ImmutableList.of(
+            range(0, 10),
+            range(850, 100),
+            range(995, 10),
+            range(1000, 10),
+            range(Long.MAX_VALUE, 10),
+            range(Long.MAX_VALUE - 4, 10));
+
+    assertThat(optimizer.readVectored(ranges, ByteBuffer::allocate)).isSameInstanceAs(ranges);
+    assertThat(ranges.stream().noneMatch(r -> r.getByteBufferFuture().isDone())).isTrue();
+    verify(mockCacheManager, never()).getFooter(any());
+  }
+
+  @Test
+  void readVectored_maxLongFileSize_overflowingRangeNotCoveredByFooterBuffer() throws Exception {
+    GcsFileInfo maxFile =
+        FILE_INFO.toBuilder()
+            .setItemInfo(ITEM_INFO.toBuilder().setSize(Long.MAX_VALUE).build())
+            .build();
+    optimizer.onOpen(maxFile, mockCacheManager);
+    cacheFooter(cachedFooter());
+    GcsObjectRange valid = range(Long.MAX_VALUE - 10, 10);
+    GcsObjectRange overflow = range(Long.MAX_VALUE - 5, 10);
+
+    List<GcsObjectRange> remaining =
+        optimizer.readVectored(ImmutableList.of(valid, overflow), ByteBuffer::allocate);
+
+    assertThat(remaining).containsExactly(overflow);
+    assertThat(overflow.getByteBufferFuture().isDone()).isFalse();
+    assertThat(toBytes(valid.getByteBufferFuture().get())).isEqualTo(bytesAt(990, 10));
+  }
+
+  @Test
+  void readVectored_sizeUnknownOrFooterUncachedOrOversized_returnsRangesUntouched()
+      throws IOException {
+    optimizer.onOpen(ITEM_ID, mockCacheManager);
+    List<GcsObjectRange> ranges = ImmutableList.of(range(990, 10), range(0, 10));
+    assertThat(optimizer.readVectored(ranges, ByteBuffer::allocate)).isSameInstanceAs(ranges);
+    verify(mockCacheManager, never()).getFooter(any());
+
+    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    assertThat(optimizer.readVectored(ranges, ByteBuffer::allocate)).isSameInstanceAs(ranges);
+    verify(mockCacheManager, never()).getFooter(any(), any());
+
+    cacheFooter(ByteBuffer.allocate(testData.length + 1));
+    assertThat(optimizer.readVectored(ranges, ByteBuffer::allocate)).isSameInstanceAs(ranges);
+    assertThat(ranges.stream().noneMatch(r -> r.getByteBufferFuture().isDone())).isTrue();
+  }
+
+  @Test
+  void readVectored_allocatorFailures_wrapInIoExceptionAndPreserveOtherRanges() throws Exception {
+    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    cacheFooter(cachedFooter());
+    RuntimeException boom = new RuntimeException("allocator exploded");
+    GcsObjectRange nullBuf = range(990, 10), smallBuf = range(950, 20);
+    GcsObjectRange throwing = range(930, 12), ok = range(910, 15), data = range(0, 10);
+
+    List<GcsObjectRange> remaining =
+        optimizer.readVectored(
+            ImmutableList.of(nullBuf, smallBuf, throwing, ok, data),
+            size -> {
+              if (size == 10) return null;
+              if (size == 20) return ByteBuffer.allocate(4);
+              if (size == 12) throw boom;
+              return ByteBuffer.allocate(size + 16).position(4);
+            });
+
+    assertThat(remaining).containsExactly(data);
+    assertThat(assertIoFailure(nullBuf).getCause()).isInstanceOf(IllegalArgumentException.class);
+    assertThat(assertIoFailure(smallBuf).getCause()).isInstanceOf(IllegalArgumentException.class);
+    assertThat(assertIoFailure(throwing).getCause()).isSameInstanceAs(boom);
+    ByteBuffer completed = ok.getByteBufferFuture().get();
+    assertThat(completed.position()).isEqualTo(4);
+    assertThat(toBytes(completed)).isEqualTo(bytesAt(910, 15));
+    verify(telemetry, times(1)).recordMetric(eq(Metric.FOOTER_CACHE_HIT), eq(1L), any());
+  }
+
+  @Test
+  void readVectored_allocatorThrowsError_failsRangeWithIoExceptionAndRethrowsError() {
+    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    cacheFooter(cachedFooter());
+    OutOfMemoryError oom = new OutOfMemoryError("direct buffer OOM");
+    GcsObjectRange failingRange = range(990, 10);
+
+    OutOfMemoryError thrown =
+        assertThrows(
+            OutOfMemoryError.class,
+            () ->
+                optimizer.readVectored(
+                    ImmutableList.of(failingRange),
+                    size -> {
+                      throw oom;
+                    }));
+
+    assertThat(thrown).isSameInstanceAs(oom);
+    assertThat(assertIoFailure(failingRange).getCause()).isSameInstanceAs(oom);
+    verify(telemetry, never()).recordMetric(eq(Metric.FOOTER_CACHE_HIT), anyLong(), any());
+  }
+
+  @Test
+  void readVectored_afterCacheHitOrLocalRead_usesLocalBufferWithoutDoubleCountingMetrics()
+      throws Exception {
+    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    cacheFooter(cachedFooter());
+    GcsObjectRange first = range(990, 10), second = range(920, 30);
+
+    assertThat(optimizer.readVectored(ImmutableList.of(first), ByteBuffer::allocate)).isEmpty();
+    assertThat(optimizer.readVectored(ImmutableList.of(second), ByteBuffer::allocate)).isEmpty();
+
+    assertThat(toBytes(first.getByteBufferFuture().get())).isEqualTo(bytesAt(990, 10));
+    assertThat(toBytes(second.getByteBufferFuture().get())).isEqualTo(bytesAt(920, 30));
+    verify(mockCacheManager, times(1)).getFooter(ITEM_ID);
+    verify(telemetry, times(1)).recordMetric(eq(Metric.FOOTER_CACHE_HIT), eq(1L), any());
+    verify(telemetry, times(1)).recordMetric(eq(Metric.FOOTER_PREFETCH_HIT), eq(1L), any());
+  }
+
+  @Test
+  void readVectored_adoptsPendingSpeculativeBufferWhenMetadataResolves_withoutDoubleCounting()
+      throws Exception {
+    optimizer.onOpen(ITEM_ID, mockCacheManager);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
+        .thenAnswer(
+            inv ->
+                inv.getArgument(1, AnalyticsCacheManager.FooterLoader.class).load(PINNED_ITEM_ID));
+    AtomicBoolean resolved = new AtomicBoolean(false);
+    VectoredSeekableByteChannel src =
+        fakeChannel(testData.length, new AtomicInteger(0), /* itemInfo= */ null);
+    when(src.getItemInfo()).thenAnswer(inv -> resolved.get() ? PINNED_ITEM_INFO : null);
+
+    assertThat(optimizer.read(992, ByteBuffer.allocate(8), src)).isEqualTo(8);
+    resolved.set(true);
+    GcsObjectRange tail = range(920, 30);
+    assertThat(optimizer.readVectored(ImmutableList.of(tail), ByteBuffer::allocate, src)).isEmpty();
+    assertThat(toBytes(tail.getByteBufferFuture().get())).isEqualTo(bytesAt(920, 30));
+    assertThat(optimizer.read(950, ByteBuffer.allocate(10), src)).isEqualTo(10);
+    verify(mockCacheManager, never()).getFooter(any());
+    verify(mockCacheManager, times(1)).getFooter(eq(PINNED_ITEM_ID), any());
+    verify(telemetry, times(1)).recordMetric(eq(Metric.FOOTER_CACHE_MISS), eq(1L), any());
+    verify(telemetry, times(2)).recordMetric(eq(Metric.FOOTER_PREFETCH_HIT), eq(1L), any());
+    verify(telemetry, never()).recordMetric(eq(Metric.FOOTER_CACHE_HIT), anyLong(), any());
+  }
+
+  @Test
+  void readVectored_cachedFooterShorterThanPrefetchSize_servesOnlyCoveredRanges()
+      throws IOException {
+    optimizer.onOpen(FILE_INFO, mockCacheManager);
+    cacheFooter(ByteBuffer.wrap(Arrays.copyOfRange(testData, 960, 1000)));
+    List<GcsObjectRange> uncovered = ImmutableList.of(range(950, 20), range(0, 10));
+    assertThat(optimizer.readVectored(uncovered, ByteBuffer::allocate)).isSameInstanceAs(uncovered);
+    verify(telemetry, never()).recordMetric(eq(Metric.FOOTER_CACHE_HIT), anyLong(), any());
+
+    GcsObjectRange covered = range(990, 10), partial = range(950, 20);
+    assertThat(optimizer.readVectored(ImmutableList.of(covered, partial), ByteBuffer::allocate))
+        .containsExactly(partial);
+    assertThat(covered.getByteBufferFuture().isDone()).isTrue();
+  }
+
+  private static IOException assertIoFailure(GcsObjectRange range) {
+    ExecutionException e =
+        assertThrows(ExecutionException.class, () -> range.getByteBufferFuture().get());
+    assertThat(e).hasCauseThat().isInstanceOf(IOException.class);
+    return (IOException) e.getCause();
+  }
+
+  private static GcsObjectRange range(long offset, int length) {
+    return GcsObjectRange.builder()
+        .setOffset(offset)
+        .setLength(length)
+        .setByteBufferFuture(new CompletableFuture<>())
+        .build();
+  }
+
+  private void cacheFooter(ByteBuffer footer) {
+    when(mockCacheManager.getFooter(ITEM_ID)).thenReturn(Optional.of(footer));
+  }
+
+  private ByteBuffer cachedFooter() {
+    return ByteBuffer.wrap(Arrays.copyOfRange(testData, 900, 1000));
+  }
+
+  private static byte[] toBytes(ByteBuffer buffer) {
+    byte[] bytes = new byte[buffer.remaining()];
+    buffer.duplicate().get(bytes);
+    return bytes;
   }
 
   private VectoredSeekableByteChannel lazyMetadataChannel(AtomicInteger dataReadCount)
