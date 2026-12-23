@@ -38,6 +38,9 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.IntFunction;
 import javax.annotation.Nullable;
 import org.slf4j.Logger;
@@ -45,13 +48,14 @@ import org.slf4j.LoggerFactory;
 
 /**
  * A {@link FormatOptimizer} that learns read columns per Parquet schema and prefetches dictionary
- * and data ranges on footer and dictionary reads.
+ * and data ranges on footer, dictionary and data reads.
  *
  * <p>Footer I/O is owned by {@code GcsFooterOptimizer}; this optimizer reads the cached footer from
  * {@link AnalyticsCacheManager}.
  *
  * <p>This class is for internal use by the library and can change without notice. Instances are
- * bound to a single stream and are not thread-safe.
+ * bound to a single stream and are not thread-safe. The only work done on another thread is
+ * scheduling the next row group once a vectored read finishes.
  */
 public final class PredictivePrefetchOptimizer implements FormatOptimizer {
 
@@ -78,8 +82,11 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
   // the call removes the bytes it read from expectedCachedRanges, and a column chunk scheduled by a
   // read of its dictionary page still holds those bytes.
   private final List<Range<Long>> newlyScheduledRanges = new ArrayList<>();
+  // The next-row-group prefetches scheduled after a vectored read. They are added on any thread and
+  // handled on the stream thread.
+  private final Queue<RowGroupPrefetch> scheduledNextRowGroups = new ConcurrentLinkedQueue<>();
   @Nullable private RowGroupPrefetchTracker tracker;
-  private boolean trackingFailureLogged;
+  private volatile boolean trackingFailureLogged;
 
   /**
    * Creates an optimizer backed by {@code bufferCache} and {@code accessHistory}, merging touching
@@ -126,6 +133,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     if (!registerWithCache(source)) {
       return 0;
     }
+    expectScheduledNextRowGroups();
     int requestedLength = dst.remaining();
     runBestEffort(
         () -> {
@@ -165,6 +173,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     if (!registerWithCache(source)) {
       return ranges;
     }
+    expectScheduledNextRowGroups();
     runBestEffort(() -> ensureTrackerLoaded(source, /* readsFileTrailer= */ false));
     // A download that fails later runs the fallback on another thread, so it gets its own copy.
     ImmutableRangeSet<Long> expectedRanges = ImmutableRangeSet.copyOf(expectedCachedRanges);
@@ -180,7 +189,9 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     runBestEffort(
         () -> {
           if (tracker != null) {
-            tracker.onVectoredRead(ranges);
+            tracker
+                .onVectoredRead(ranges)
+                .ifPresent(next -> scheduleOnceRead(ranges, next, source));
           }
         });
     expectNewlyScheduledRanges();
@@ -244,7 +255,8 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
               resolvedItemId,
               accessHistory,
               cacheStream::isCovered,
-              ranges -> scheduleRanges(source, ranges));
+              ranges -> scheduleRanges(source, ranges),
+              this::discardRangesStartingBefore);
     }
   }
 
@@ -312,9 +324,58 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     return !scheduled.isEmpty();
   }
 
+  /**
+   * Schedules {@code next} once every range of {@code foregroundReads} is read. Nothing is
+   * scheduled if a read fails, or if the stream has closed or reached that row group by then.
+   */
+  private void scheduleOnceRead(
+      List<GcsObjectRange> foregroundReads,
+      RowGroupPrefetch next,
+      VectoredSeekableByteChannel source) {
+    CompletableFuture<?>[] reads =
+        foregroundReads.stream()
+            .map(GcsObjectRange::getByteBufferFuture)
+            .toArray(CompletableFuture<?>[]::new);
+    CompletableFuture<Void> unused =
+        CompletableFuture.allOf(reads)
+            .thenRun(() -> runBestEffort(() -> scheduleUnlessReached(next, source)));
+  }
+
+  /** Runs on the thread that finished the vectored read. */
+  private void scheduleUnlessReached(RowGroupPrefetch next, VectoredSeekableByteChannel source) {
+    ParquetRowGroup rowGroup = next.getRowGroup();
+    if (tracker.hasReached(rowGroup.getIndex())) {
+      return;
+    }
+    ImmutableList<Range<Long>> scheduled = scheduler.schedule(source, next.getRanges(), fileSize);
+    // The stream thread may have discarded this row group before its ranges were in the cache.
+    if (tracker.hasPassed(rowGroup.getIndex())) {
+      scheduler.discardRangesStartingBefore(rowGroup.getEndOffset());
+      return;
+    }
+    scheduledNextRowGroups.add(RowGroupPrefetch.create(rowGroup, scheduled));
+  }
+
+  private void discardRangesStartingBefore(long offset) {
+    // Ranges scheduled earlier in this call must not be expected again after the discard.
+    expectNewlyScheduledRanges();
+    scheduler.discardRangesStartingBefore(offset);
+    expectedCachedRanges.remove(Range.lessThan(offset));
+  }
+
   private void expectNewlyScheduledRanges() {
     expectedCachedRanges.addAll(newlyScheduledRanges);
     newlyScheduledRanges.clear();
+  }
+
+  private void expectScheduledNextRowGroups() {
+    RowGroupPrefetch scheduled = scheduledNextRowGroups.poll();
+    while (scheduled != null) {
+      if (!tracker.hasReached(scheduled.getRowGroup().getIndex())) {
+        expectedCachedRanges.addAll(scheduled.getRanges());
+      }
+      scheduled = scheduledNextRowGroups.poll();
+    }
   }
 
   private boolean expectsCachedByteAt(long position) {

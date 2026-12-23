@@ -19,6 +19,7 @@ package com.google.cloud.gcs.analyticscore.core.prefetch;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.util.OptionalInt;
 import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -69,6 +70,15 @@ class RowGroupReadStateTest {
     Set<String> columns = tracker.getDictionaryColumnsRead(0);
 
     assertThrows(UnsupportedOperationException.class, () -> columns.add("value"));
+  }
+
+  @Test
+  void findNextRowGroupWithDictionaryRead_skipsRowGroupsWithoutDictionaryReads() {
+    tracker.recordDictionaryRead(3, "category");
+    tracker.recordDictionaryRead(0, "category");
+
+    assertThat(tracker.findNextRowGroupWithDictionaryRead(0)).isEqualTo(OptionalInt.of(3));
+    assertThat(tracker.findNextRowGroupWithDictionaryRead(3)).isEqualTo(OptionalInt.empty());
   }
 
   @Test

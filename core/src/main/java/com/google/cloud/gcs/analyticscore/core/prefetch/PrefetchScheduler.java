@@ -70,8 +70,8 @@ final class PrefetchScheduler implements AutoCloseable {
   private final long maxMergeBytes;
   // The fetches that no reader waits on yet. Futures compare by identity, so two fetches of the
   // same bytes are two entries.
-  private final ConcurrentHashMap.KeySetView<CompletableFuture<ByteBuffer>, Boolean>
-      cancellableFetches = ConcurrentHashMap.newKeySet();
+  private final ConcurrentHashMap.KeySetView<GcsObjectRange, Boolean> cancellableFetches =
+      ConcurrentHashMap.newKeySet();
 
   /**
    * @param registeredStream the stream's handle on the cache, which {@link #close()} closes
@@ -219,7 +219,7 @@ final class PrefetchScheduler implements AutoCloseable {
     // Clear the channel reference once promotion or completion happens so shared cache entries do
     // not keep closed channels in memory.
     AtomicReference<VectoredSeekableByteChannel> sourceRef = new AtomicReference<>(source);
-    Runnable stopTracking = () -> cancellableFetches.remove(fetchFuture);
+    Runnable stopTracking = () -> cancellableFetches.remove(fetch);
     // The fetch is tracked before the cache can hand the range to a reader. A reader that starts
     // waiting on the fetch stops cancellation tracking and promotes the background read.
     Runnable onReaderWait =
@@ -232,7 +232,7 @@ final class PrefetchScheduler implements AutoCloseable {
             }
           }
         };
-    cancellableFetches.add(fetchFuture);
+    cancellableFetches.add(fetch);
     CompletableFuture<ByteBuffer> unused =
         fetchFuture.whenComplete(
             (data, error) -> {
@@ -288,12 +288,27 @@ final class PrefetchScheduler implements AutoCloseable {
    * dropped.
    */
   void cancelAll() {
-    for (CompletableFuture<ByteBuffer> fetchFuture : cancellableFetches) {
-      // Only the thread that removes the fetch cancels it; a reader promoting it after removal
-      // sees a cancelled future and falls back to reading from the object.
-      if (cancellableFetches.remove(fetchFuture)) {
-        fetchFuture.cancel(/* mayInterruptIfRunning= */ false);
+    cancellableFetches.forEach(this::cancelUnlessReaderWaits);
+  }
+
+  /**
+   * Drops the ranges this scheduler fetched that start before {@code offset}. Requests that no
+   * reader waits on are cancelled, and cached bytes are evicted.
+   */
+  void discardRangesStartingBefore(long offset) {
+    for (GcsObjectRange fetch : cancellableFetches) {
+      if (fetch.getOffset() < offset) {
+        cancelUnlessReaderWaits(fetch);
       }
+    }
+    registeredStream.evictRangesStartingBefore(offset);
+  }
+
+  private void cancelUnlessReaderWaits(GcsObjectRange fetch) {
+    // Only the thread that removes the fetch cancels it; a reader promoting it after removal
+    // sees a cancelled future and falls back to reading from the object.
+    if (cancellableFetches.remove(fetch)) {
+      fetch.getByteBufferFuture().cancel(/* mayInterruptIfRunning= */ false);
     }
   }
 

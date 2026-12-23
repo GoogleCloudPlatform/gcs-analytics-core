@@ -432,6 +432,40 @@ class PrefetchSchedulerTest {
   }
 
   @Test
+  void discardRangesStartingBefore_pendingFetches_cancelsOnlyThoseBeforeTheOffset() {
+    long laterOffset = RANGE_OFFSET + 2 * RANGE_LENGTH;
+    channel.deferCompletion();
+    schedule(RANGE_OFFSET, laterOffset);
+
+    scheduler.discardRangesStartingBefore(laterOffset);
+
+    assertThat(channel.ranges.get(0).getByteBufferFuture().isCancelled()).isTrue();
+    assertThat(channel.ranges.get(1).getByteBufferFuture().isDone()).isFalse();
+    assertThat(bufferCache.isCovered(ITEM_ID, RANGE_OFFSET, 1)).isFalse();
+    assertThat(bufferCache.isCovered(ITEM_ID, laterOffset, 1)).isTrue();
+  }
+
+  @Test
+  void discardRangesStartingBefore_downloadedRange_evictsIt() {
+    schedule(RANGE_OFFSET);
+
+    scheduler.discardRangesStartingBefore(RANGE_OFFSET + RANGE_LENGTH);
+
+    assertThat(bufferCache.isCovered(ITEM_ID, RANGE_OFFSET, 1)).isFalse();
+  }
+
+  @Test
+  void discardRangesStartingBefore_readerWaitsOnFetch_keepsTheFetch() {
+    channel.deferCompletion();
+    schedule(RANGE_OFFSET);
+    startWaitingOn(RANGE_OFFSET);
+
+    scheduler.discardRangesStartingBefore(RANGE_OFFSET + RANGE_LENGTH);
+
+    assertThat(cancelledFetchCount()).isEqualTo(0);
+  }
+
+  @Test
   void close_pendingFetch_cancelsIt() {
     channel.deferCompletion();
     schedule(RANGE_OFFSET);

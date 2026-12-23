@@ -47,6 +47,9 @@ public interface VectoredSeekableByteChannel extends SeekableByteChannel {
    * later. When this method throws, some futures may be left incomplete, and the caller must
    * complete them.
    *
+   * <p>Implementations must be thread-safe. This method can run on another thread while the channel
+   * is being read or closed.
+   *
    * @param ranges speculative ranges to fetch in the background
    * @param allocate function to allocate each range's {@link ByteBuffer}
    * @throws IOException on any IO failure

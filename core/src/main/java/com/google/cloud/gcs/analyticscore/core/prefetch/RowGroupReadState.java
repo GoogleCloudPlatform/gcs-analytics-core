@@ -19,10 +19,10 @@ package com.google.cloud.gcs.analyticscore.core.prefetch;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Map;
+import java.util.OptionalInt;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Tracks which dictionary pages and data pages of each row group a single Parquet stream has read.
@@ -30,8 +30,10 @@ import java.util.Set;
 final class RowGroupReadState {
 
   private final Set<Integer> dataTouchedIndices = new HashSet<>();
-  private final Map<Integer, Set<String>> dictionaryColumnsByRowGroup = new HashMap<>();
-  private int highestDataReadIndex = -1;
+  private final TreeMap<Integer, Set<String>> dictionaryColumnsByRowGroup = new TreeMap<>();
+  // Written by the stream thread only. Volatile, because a prefetch callback reads it on another
+  // thread.
+  private volatile int highestDataReadIndex = -1;
 
   /**
    * Records that a dictionary page in {@code rowGroupIndex} was read for {@code columnPath}, unless
@@ -71,7 +73,19 @@ final class RowGroupReadState {
     return !dictionaryColumnsByRowGroup.isEmpty();
   }
 
-  /** Returns the highest row group index whose data pages have been read, or {@code -1}. */
+  /**
+   * Returns the first row group after {@code rowGroupIndex} that has had a dictionary page read. A
+   * reader checks the dictionaries of only the row groups that can still match its filter.
+   */
+  OptionalInt findNextRowGroupWithDictionaryRead(int rowGroupIndex) {
+    Integer nextIndex = dictionaryColumnsByRowGroup.higherKey(rowGroupIndex);
+    return nextIndex == null ? OptionalInt.empty() : OptionalInt.of(nextIndex);
+  }
+
+  /**
+   * Returns the highest row group index whose data pages have been read, or {@code -1}. Safe to
+   * call from any thread.
+   */
   int getHighestDataReadIndex() {
     return highestDataReadIndex;
   }

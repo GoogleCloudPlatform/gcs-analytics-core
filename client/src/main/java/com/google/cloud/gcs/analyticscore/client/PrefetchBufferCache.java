@@ -361,7 +361,7 @@ public final class PrefetchBufferCache {
       int copied = entry.range.copyInto(currentPosition, dst);
       if (copied > 0) {
         entry.lastUsedNanos = nanoClock.getAsLong();
-        recordConsumption(state, entry, currentPosition, copied);
+        recordBytesConsumed(consume(state, entry, currentPosition, copied));
         totalCopied += copied;
       } else if (Thread.currentThread().isInterrupted()) {
         break;
@@ -372,16 +372,12 @@ public final class PrefetchBufferCache {
     return totalCopied;
   }
 
-  private void recordConsumption(ItemState state, Entry served, long offset, int length) {
+  /**
+   * Marks the bytes as consumed on every range that holds them, evicts the ranges this finishes,
+   * and returns how many bytes of {@code served} had not been consumed before.
+   */
+  private int consume(ItemState state, Entry served, long offset, int length) {
     int newlyConsumed = served.range.recordBytesConsumed(offset, length);
-    if (newlyConsumed > 0) {
-      // Best effort: threads that read the same bytes through different ranges at the same time
-      // can each count them.
-      telemetry.recordMetric(
-          GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_BYTES_CONSUMED,
-          newlyConsumed,
-          Collections.emptyMap());
-    }
     evictIfFullyConsumed(served);
     for (Entry entry : entriesStartingAtOrBefore(state, offset + length - 1)) {
       if (entry.key.getStartOffset() < earliestStartReaching(state, offset)) {
@@ -392,6 +388,18 @@ public final class PrefetchBufferCache {
       }
       int unused = entry.range.recordBytesConsumed(offset, length);
       evictIfFullyConsumed(entry);
+    }
+    return newlyConsumed;
+  }
+
+  private void recordBytesConsumed(int newlyConsumed) {
+    if (newlyConsumed > 0) {
+      // Best effort: threads that read the same bytes through different ranges at the same time
+      // can each count them.
+      telemetry.recordMetric(
+          GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_BYTES_CONSUMED,
+          newlyConsumed,
+          Collections.emptyMap());
     }
   }
 
@@ -474,9 +482,26 @@ public final class PrefetchBufferCache {
       List<CompletableFuture<ByteBuffer>> slices,
       IntFunction<ByteBuffer> allocate) {
     ByteBuffer buffer = copyToAllocated(slices, range.getLength(), allocate);
-    if (range.getByteBufferFuture().complete(buffer)) {
-      recordVectoredHit(state, segments);
+    if (range.getByteBufferFuture().isDone()) {
+      return;
     }
+    // Completing the future runs its callbacks, and those may register new ranges. The bytes are
+    // released first, so they do not take up room that the new ranges need.
+    int newlyConsumed = consumeSegments(state, segments);
+    if (range.getByteBufferFuture().complete(buffer)) {
+      recordBytesConsumed(newlyConsumed);
+      telemetry.recordMetric(
+          GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_CACHE_HIT, 1L, Collections.emptyMap());
+    }
+  }
+
+  private int consumeSegments(ItemState state, List<Segment> segments) {
+    int newlyConsumed = 0;
+    for (Segment segment : segments) {
+      segment.entry.lastUsedNanos = nanoClock.getAsLong();
+      newlyConsumed += consume(state, segment.entry, segment.offset, segment.length);
+    }
+    return newlyConsumed;
   }
 
   private void evictFailedDownloads(
@@ -519,15 +544,6 @@ public final class PrefetchBufferCache {
     target.limit(target.position());
     target.position(startPosition);
     return target;
-  }
-
-  private void recordVectoredHit(ItemState state, List<Segment> segments) {
-    for (Segment segment : segments) {
-      segment.entry.lastUsedNanos = nanoClock.getAsLong();
-      recordConsumption(state, segment.entry, segment.offset, segment.length);
-    }
-    telemetry.recordMetric(
-        GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_CACHE_HIT, 1L, Collections.emptyMap());
   }
 
   @Nullable
@@ -707,7 +723,24 @@ public final class PrefetchBufferCache {
           length);
       CachedRange range =
           CachedRange.create(startOffset, startOffset + length, future, promotionAction);
-      return offer(new Entry(cacheKey, range, nanoClock.getAsLong()), closed);
+      return offer(new Entry(cacheKey, this, range, nanoClock.getAsLong()), closed);
+    }
+
+    /**
+     * Evicts the ranges that this stream registered and that start before {@code offset}. Ranges
+     * registered by other streams stay cached. A read that already waits on an evicted range is
+     * still served.
+     */
+    public void evictRangesStartingBefore(long offset) {
+      ItemState state = itemStates.get(cacheKey);
+      if (state == null) {
+        return;
+      }
+      for (Entry entry : state.index.headMap(RangeKey.create(offset, 0)).values()) {
+        if (entry.owner == this) {
+          evict(entry);
+        }
+      }
     }
 
     @Override
@@ -729,12 +762,14 @@ public final class PrefetchBufferCache {
   private static final class Entry {
 
     private final Object cacheKey;
+    private final RegisteredStream owner;
     private final RangeKey key;
     private final CachedRange range;
     private volatile long lastUsedNanos;
 
-    private Entry(Object cacheKey, CachedRange range, long lastUsedNanos) {
+    private Entry(Object cacheKey, RegisteredStream owner, CachedRange range, long lastUsedNanos) {
       this.cacheKey = cacheKey;
+      this.owner = owner;
       this.key = RangeKey.create(range.getStartOffset(), range.getEndOffset());
       this.range = range;
       this.lastUsedNanos = lastUsedNanos;
