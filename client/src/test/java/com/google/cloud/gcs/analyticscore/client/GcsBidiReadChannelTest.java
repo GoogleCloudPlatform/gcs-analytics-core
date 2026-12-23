@@ -19,6 +19,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
@@ -40,6 +41,7 @@ import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.ZeroCopySupport.DisposableByteString;
 import com.google.common.base.Supplier;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.protobuf.ByteString;
 import java.io.EOFException;
 import java.io.FileNotFoundException;
@@ -48,9 +50,14 @@ import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntFunction;
 import org.junit.jupiter.api.BeforeEach;
@@ -82,6 +89,7 @@ class GcsBidiReadChannelTest {
     executorServiceSupplier = () -> directExecutor;
 
     when(storage.blobReadSession(any(BlobId.class))).thenReturn(sessionFuture);
+    when(sessionFuture.isDone()).thenReturn(true);
     when(sessionFuture.get(anyLong(), any())).thenReturn(blobReadSession);
 
     GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
@@ -191,6 +199,267 @@ class GcsBidiReadChannelTest {
     reader.prefetchVectored(Arrays.asList(range), ByteBuffer::allocate);
 
     verifyNoInteractions(sessionFuture, blobReadSession);
+  }
+
+  @Test
+  void prefetchVectored_sessionNotReady_throwsIoExceptionWithoutBlockingAndFailsRanges()
+      throws Exception {
+    SettableApiFuture<BlobReadSession> pendingSession = SettableApiFuture.create();
+    Storage pendingStorage = mock(Storage.class);
+    when(pendingStorage.blobReadSession(any(BlobId.class))).thenReturn(pendingSession);
+    @SuppressWarnings("unchecked")
+    Supplier<ExecutorService> unusedExecutorSupplier = mock(Supplier.class);
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(60).build();
+    GcsObjectRange first = newRange(/* offset= */ 0, /* length= */ 4);
+    GcsObjectRange second = newRange(/* offset= */ 8, /* length= */ 4);
+
+    try (GcsBidiReadChannel pendingReader =
+        new GcsBidiReadChannel(
+            pendingStorage, itemId, readOptions, unusedExecutorSupplier, telemetry)) {
+      IOException thrown =
+          assertThrows(
+              IOException.class,
+              () ->
+                  pendingReader.prefetchVectored(
+                      Arrays.asList(first, second), ByteBuffer::allocate));
+
+      assertThat(thrown).isNotInstanceOf(ClosedChannelException.class);
+      ExecutionException firstFailure =
+          assertThrows(ExecutionException.class, () -> first.getByteBufferFuture().get());
+      ExecutionException secondFailure =
+          assertThrows(ExecutionException.class, () -> second.getByteBufferFuture().get());
+      assertThat(firstFailure).hasCauseThat().isSameInstanceAs(thrown);
+      assertThat(secondFailure).hasCauseThat().isSameInstanceAs(thrown);
+      pendingSession.set(blobReadSession);
+      verifyNoInteractions(blobReadSession, unusedExecutorSupplier);
+    }
+  }
+
+  @Test
+  void prefetchVectored_sessionNotReady_readsOnceSessionResolves() throws Exception {
+    SettableApiFuture<BlobReadSession> pendingSession = SettableApiFuture.create();
+    Storage pendingStorage = mock(Storage.class);
+    when(pendingStorage.blobReadSession(any(BlobId.class))).thenReturn(pendingSession);
+    when(blobReadSession.readAs(any()))
+        .thenReturn(ApiFutures.immediateFuture(disposableByteString));
+    when(disposableByteString.byteString()).thenReturn(sequentialBytes(0, 4));
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(60).build();
+    GcsObjectRange skipped = newRange(/* offset= */ 0, /* length= */ 4);
+    GcsObjectRange later = newRange(/* offset= */ 0, /* length= */ 4);
+
+    try (GcsBidiReadChannel pendingReader =
+        new GcsBidiReadChannel(
+            pendingStorage, itemId, readOptions, executorServiceSupplier, telemetry)) {
+      assertThrows(
+          IOException.class,
+          () -> pendingReader.prefetchVectored(Arrays.asList(skipped), ByteBuffer::allocate));
+
+      pendingSession.set(blobReadSession);
+      pendingReader.prefetchVectored(Arrays.asList(later), ByteBuffer::allocate);
+
+      assertThat(toByteArray(later.getByteBufferFuture().get())).isEqualTo(new byte[] {0, 1, 2, 3});
+    }
+  }
+
+  @Test
+  void prefetchVectored_concurrentCloseDuringReadAs_waitsBeforeClosingSession() throws Exception {
+    GcsObjectRange warmup = newRange(/* offset= */ 0, /* length= */ 4);
+    GcsObjectRange range = newRange(/* offset= */ 4, /* length= */ 4);
+    CountDownLatch enteredReadAs = new CountDownLatch(1);
+    CountDownLatch releaseReadAs = new CountDownLatch(1);
+    AtomicBoolean sessionClosed = new AtomicBoolean();
+    AtomicBoolean readAsSawClosedSession = new AtomicBoolean();
+    when(disposableByteString.byteString()).thenReturn(sequentialBytes(0, 4));
+    when(blobReadSession.readAs(any()))
+        .thenReturn(ApiFutures.immediateFuture(disposableByteString))
+        .thenAnswer(
+            invocation -> {
+              enteredReadAs.countDown();
+              boolean unused =
+                  Uninterruptibles.awaitUninterruptibly(releaseReadAs, 5, TimeUnit.SECONDS);
+              readAsSawClosedSession.set(sessionClosed.get());
+              return ApiFutures.immediateFuture(disposableByteString);
+            });
+    doAnswer(
+            invocation -> {
+              sessionClosed.set(true);
+              return null;
+            })
+        .when(blobReadSession)
+        .close();
+    reader.readVectored(Arrays.asList(warmup), ByteBuffer::allocate);
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      Future<?> prefetch =
+          pool.submit(
+              () -> {
+                reader.prefetchVectored(Arrays.asList(range), ByteBuffer::allocate);
+                return null;
+              });
+      assertThat(enteredReadAs.await(5, TimeUnit.SECONDS)).isTrue();
+      Future<?> closing =
+          pool.submit(
+              () -> {
+                reader.close();
+                return null;
+              });
+      assertThrows(TimeoutException.class, () -> closing.get(50, TimeUnit.MILLISECONDS));
+      assertThat(sessionClosed.get()).isFalse();
+
+      releaseReadAs.countDown();
+      prefetch.get(5, TimeUnit.SECONDS);
+      closing.get(5, TimeUnit.SECONDS);
+
+      assertThat(readAsSawClosedSession.get()).isFalse();
+      assertThat(sessionClosed.get()).isTrue();
+      assertThat(reader.isOpen()).isFalse();
+    } finally {
+      releaseReadAs.countDown();
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  void close_whileSessionFuturePending_doesNotBlockAndClosesResolvedSession() throws Exception {
+    CountDownLatch waitingOnSession = new CountDownLatch(1);
+    CountDownLatch releaseSession = new CountDownLatch(1);
+    AtomicBoolean releasedInTime = new AtomicBoolean();
+    @SuppressWarnings("unchecked")
+    ApiFuture<BlobReadSession> blockingSessionFuture = mock(ApiFuture.class);
+    when(blockingSessionFuture.get(anyLong(), any()))
+        .thenAnswer(
+            invocation -> {
+              waitingOnSession.countDown();
+              releasedInTime.set(
+                  Uninterruptibles.awaitUninterruptibly(releaseSession, 5, TimeUnit.SECONDS));
+              return blobReadSession;
+            });
+    Storage pendingStorage = mock(Storage.class);
+    when(pendingStorage.blobReadSession(any(BlobId.class))).thenReturn(blockingSessionFuture);
+    GcsReadChannel.ItemInfoProvider itemInfoProvider = mock(GcsReadChannel.ItemInfoProvider.class);
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(60).build();
+    GcsBidiReadChannel pendingReader =
+        new GcsBidiReadChannel(
+            pendingStorage,
+            itemId,
+            readOptions,
+            executorServiceSupplier,
+            telemetry,
+            itemInfoProvider);
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      Future<?> read = pool.submit(() -> pendingReader.read(ByteBuffer.allocate(4)));
+      assertThat(waitingOnSession.await(5, TimeUnit.SECONDS)).isTrue();
+
+      Future<?> closing =
+          pool.submit(
+              () -> {
+                pendingReader.close();
+                return null;
+              });
+      closing.get(5, TimeUnit.SECONDS);
+      assertThat(pendingReader.isOpen()).isFalse();
+
+      releaseSession.countDown();
+      ExecutionException failure =
+          assertThrows(ExecutionException.class, () -> read.get(5, TimeUnit.SECONDS));
+      assertThat(releasedInTime.get()).isTrue();
+      assertThat(failure).hasCauseThat().isInstanceOf(ClosedChannelException.class);
+      verify(blobReadSession, times(1)).close();
+      verifyNoInteractions(itemInfoProvider);
+    } finally {
+      releaseSession.countDown();
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  void close_twoConcurrentSessionWaiters_closesResolvedSessionOnce() throws Exception {
+    CountDownLatch bothWaiting = new CountDownLatch(2);
+    CountDownLatch releaseSession = new CountDownLatch(1);
+    @SuppressWarnings("unchecked")
+    ApiFuture<BlobReadSession> blockingSessionFuture = mock(ApiFuture.class);
+    when(blockingSessionFuture.get(anyLong(), any()))
+        .thenAnswer(
+            invocation -> {
+              bothWaiting.countDown();
+              boolean unused =
+                  Uninterruptibles.awaitUninterruptibly(releaseSession, 5, TimeUnit.SECONDS);
+              return blobReadSession;
+            });
+    Storage pendingStorage = mock(Storage.class);
+    when(pendingStorage.blobReadSession(any(BlobId.class))).thenReturn(blockingSessionFuture);
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(60).build();
+    GcsBidiReadChannel pendingReader =
+        new GcsBidiReadChannel(
+            pendingStorage, itemId, readOptions, executorServiceSupplier, telemetry);
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      Future<?> firstRead = pool.submit(() -> pendingReader.read(ByteBuffer.allocate(4)));
+      Future<?> secondRead = pool.submit(() -> pendingReader.read(ByteBuffer.allocate(4)));
+      assertThat(bothWaiting.await(5, TimeUnit.SECONDS)).isTrue();
+
+      pendingReader.close();
+      releaseSession.countDown();
+
+      ExecutionException firstFailure =
+          assertThrows(ExecutionException.class, () -> firstRead.get(5, TimeUnit.SECONDS));
+      ExecutionException secondFailure =
+          assertThrows(ExecutionException.class, () -> secondRead.get(5, TimeUnit.SECONDS));
+      assertThat(firstFailure).hasCauseThat().isInstanceOf(ClosedChannelException.class);
+      assertThat(secondFailure).hasCauseThat().isInstanceOf(ClosedChannelException.class);
+      verify(blobReadSession, times(1)).close();
+    } finally {
+      releaseSession.countDown();
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  void prefetchVectored_closedAfterSessionLookup_throwsClosedWithoutCallingReadAs()
+      throws Exception {
+    GcsObjectRange range = newRange(/* offset= */ 0, /* length= */ 10);
+    reset(sessionFuture);
+    when(sessionFuture.isDone()).thenReturn(true);
+    when(sessionFuture.get(anyLong(), any()))
+        .thenAnswer(
+            invocation -> {
+              reader.close();
+              return blobReadSession;
+            });
+
+    assertThrows(
+        ClosedChannelException.class,
+        () -> reader.prefetchVectored(Arrays.asList(range), ByteBuffer::allocate));
+
+    ExecutionException failure =
+        assertThrows(ExecutionException.class, () -> range.getByteBufferFuture().get());
+    assertThat(failure).hasCauseThat().isInstanceOf(ClosedChannelException.class);
+    verify(blobReadSession, never()).readAs(any());
+    verify(blobReadSession, times(1)).close();
+  }
+
+  @Test
+  void prefetchVectored_closedMidLoop_failsRemainingRangesWithClosedChannelException()
+      throws Exception {
+    GcsObjectRange first = newRange(/* offset= */ 0, /* length= */ 4);
+    GcsObjectRange second = newRange(/* offset= */ 8, /* length= */ 4);
+    when(disposableByteString.byteString()).thenReturn(sequentialBytes(0, 4));
+    when(blobReadSession.readAs(any()))
+        .thenAnswer(
+            invocation -> {
+              reader.close();
+              return ApiFutures.immediateFuture(disposableByteString);
+            });
+
+    assertThrows(
+        ClosedChannelException.class,
+        () -> reader.prefetchVectored(Arrays.asList(first, second), ByteBuffer::allocate));
+
+    ExecutionException failure =
+        assertThrows(ExecutionException.class, () -> second.getByteBufferFuture().get());
+    assertThat(failure).hasCauseThat().isInstanceOf(ClosedChannelException.class);
+    verify(blobReadSession, times(1)).readAs(any());
   }
 
   @Test

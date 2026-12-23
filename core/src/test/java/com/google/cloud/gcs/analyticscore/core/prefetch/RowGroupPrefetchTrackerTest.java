@@ -30,6 +30,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Range;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
@@ -43,6 +44,7 @@ class RowGroupPrefetchTrackerTest {
   private SchemaAccessHistory accessHistory;
   private ParquetFileLayout twoRowGroupLayout;
   private List<Range<Long>> scheduled;
+  private List<Range<Long>> discarded;
   private RowGroupPrefetchTracker tracker;
 
   @BeforeEach
@@ -61,6 +63,7 @@ class RowGroupPrefetchTrackerTest {
                 dictionaryEncodedColumnChunk("category", 350, 50, 370),
                 dictionaryEncodedColumnChunk("value", 400, 50, 420)));
     scheduled = new ArrayList<>();
+    discarded = new ArrayList<>();
     tracker = newTracker(twoRowGroupLayout, collectInto(scheduled));
   }
 
@@ -76,7 +79,8 @@ class RowGroupPrefetchTrackerTest {
                 ITEM_ID,
                 accessHistory,
                 RowGroupPrefetchTrackerTest::alwaysCovered,
-                RowGroupPrefetchTrackerTest::acceptAll));
+                RowGroupPrefetchTrackerTest::acceptAll,
+                RowGroupPrefetchTrackerTest::ignoreDiscard));
     assertThrows(
         NullPointerException.class,
         () ->
@@ -85,7 +89,8 @@ class RowGroupPrefetchTrackerTest {
                 null,
                 accessHistory,
                 RowGroupPrefetchTrackerTest::alwaysCovered,
-                RowGroupPrefetchTrackerTest::acceptAll));
+                RowGroupPrefetchTrackerTest::acceptAll,
+                RowGroupPrefetchTrackerTest::ignoreDiscard));
     assertThrows(
         NullPointerException.class,
         () ->
@@ -94,12 +99,18 @@ class RowGroupPrefetchTrackerTest {
                 ITEM_ID,
                 null,
                 RowGroupPrefetchTrackerTest::alwaysCovered,
-                RowGroupPrefetchTrackerTest::acceptAll));
+                RowGroupPrefetchTrackerTest::acceptAll,
+                RowGroupPrefetchTrackerTest::ignoreDiscard));
     assertThrows(
         NullPointerException.class,
         () ->
             new RowGroupPrefetchTracker(
-                fileLayout, ITEM_ID, accessHistory, null, RowGroupPrefetchTrackerTest::acceptAll));
+                fileLayout,
+                ITEM_ID,
+                accessHistory,
+                null,
+                RowGroupPrefetchTrackerTest::acceptAll,
+                RowGroupPrefetchTrackerTest::ignoreDiscard));
     assertThrows(
         NullPointerException.class,
         () ->
@@ -108,6 +119,17 @@ class RowGroupPrefetchTrackerTest {
                 ITEM_ID,
                 accessHistory,
                 RowGroupPrefetchTrackerTest::alwaysCovered,
+                null,
+                RowGroupPrefetchTrackerTest::ignoreDiscard));
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            new RowGroupPrefetchTracker(
+                fileLayout,
+                ITEM_ID,
+                accessHistory,
+                RowGroupPrefetchTrackerTest::alwaysCovered,
+                RowGroupPrefetchTrackerTest::acceptAll,
                 null));
   }
 
@@ -1021,6 +1043,222 @@ class RowGroupPrefetchTrackerTest {
     assertThat(accessHistory.getDictionaryColumns(SCHEMA_FINGERPRINT)).isEmpty();
   }
 
+  @Test
+  void onSingleRead_firstDataReadOfRowGroup_prefetchesNextRowGroupWhoseDictionaryWasRead() {
+    tracker = warmThreeRowGroupTracker();
+    readDictionariesOf(0, 2);
+    scheduled.clear();
+
+    tracker.onSingleRead(100, 16);
+
+    assertThat(scheduled).containsExactly(Range.closedOpen(500L, 550L));
+  }
+
+  @Test
+  void onSingleRead_moreReadsInTheSameRowGroup_prefetchNextRowGroupOnlyOnce() {
+    tracker = warmThreeRowGroupTracker();
+    readDictionariesOf(0, 1, 2);
+    tracker.onSingleRead(100, 16);
+    scheduled.clear();
+
+    tracker.onSingleRead(116, 34);
+    tracker.onSingleRead(170, 30);
+
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onSingleRead_filterRejectedPrefetchedRowGroup_discardsItAndPrefetchesNext() {
+    tracker = warmThreeRowGroupTracker();
+    readDictionariesOf(0, 1, 2);
+    assertThat(scheduled).contains(Range.closedOpen(100L, 150L));
+    scheduled.clear();
+
+    tracker.onSingleRead(300, 16);
+
+    assertThat(discarded).containsExactly(Range.closedOpen(100L, 300L));
+    assertThat(scheduled).containsExactly(Range.closedOpen(500L, 550L));
+  }
+
+  @Test
+  void onSingleRead_dataReadOfLastCheckedRowGroup_prefetchesNothing() {
+    tracker = warmThreeRowGroupTracker();
+    readDictionariesOf(0, 1);
+    tracker.onSingleRead(100, 16);
+    scheduled.clear();
+
+    tracker.onSingleRead(300, 16);
+
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onSingleRead_dataReadWithoutDictionaryReads_prefetchesNothing() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+
+    tracker.onSingleRead(100, 16);
+
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onSingleRead_nextRowGroupRefusedByCacheBefore_triesItAgain() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    List<Range<Long>> refused = new ArrayList<>();
+    tracker =
+        newTracker(
+            twoRowGroupLayout,
+            ranges -> {
+              refused.addAll(ranges);
+              return false;
+            });
+    readDictionariesOf(0, 1);
+    refused.clear();
+
+    tracker.onSingleRead(100, 16);
+
+    assertThat(refused).containsExactly(Range.closedOpen(300L, 350L));
+  }
+
+  @Test
+  void onVectoredRead_dataRead_returnsNextRowGroupWithoutSchedulingIt() {
+    tracker = warmThreeRowGroupTracker();
+    readDictionariesOf(0, 1, 2);
+    scheduled.clear();
+
+    Optional<RowGroupPrefetch> next = tracker.onVectoredRead(ImmutableList.of(range(100, 50)));
+
+    assertThat(next.orElseThrow().getRanges()).containsExactly(Range.closedOpen(300L, 350L));
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onVectoredRead_nextRowGroupAlreadyReturned_doesNotReturnItAgain() {
+    tracker = warmThreeRowGroupTracker();
+    readDictionariesOf(0, 1, 2);
+    Optional<RowGroupPrefetch> unused = tracker.onVectoredRead(ImmutableList.of(range(100, 50)));
+
+    Optional<RowGroupPrefetch> next = tracker.onVectoredRead(ImmutableList.of(range(170, 30)));
+
+    assertThat(next.isPresent()).isFalse();
+  }
+
+  @Test
+  void onVectoredRead_dataReadOfLastCheckedRowGroup_returnsNothing() {
+    tracker = warmThreeRowGroupTracker();
+    readDictionariesOf(0);
+
+    Optional<RowGroupPrefetch> next = tracker.onVectoredRead(ImmutableList.of(range(100, 50)));
+
+    assertThat(next.isPresent()).isFalse();
+  }
+
+  @Test
+  void onSingleRead_dictionaryReadOfReturnedRowGroup_doesNotPrefetchItTwice() {
+    tracker = warmThreeRowGroupTracker();
+    readDictionariesOf(0, 1);
+    Optional<RowGroupPrefetch> unused = tracker.onVectoredRead(ImmutableList.of(range(100, 50)));
+    scheduled.clear();
+
+    readDictionariesOf(1);
+
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onVectoredRead_historyClearedMidStream_stillDiscardsPassedRowGroups() {
+    tracker = warmThreeRowGroupTracker();
+    readDictionariesOf(0, 1);
+    // Settles the last dictionary read, so the next read does not learn the column again.
+    tracker.onSingleRead(900, 16);
+    accessHistory.invalidateAll();
+
+    Optional<RowGroupPrefetch> unused = tracker.onVectoredRead(ImmutableList.of(range(300, 50)));
+
+    assertThat(discarded).containsExactly(Range.closedOpen(100L, 300L));
+  }
+
+  @Test
+  void onSingleRead_startsAtLaterRowGroup_doesNotDiscardEarlierUntouchedRowGroups() {
+    tracker = warmThreeRowGroupTracker();
+
+    tracker.onSingleRead(500, 16);
+
+    assertThat(discarded).isEmpty();
+  }
+
+  @Test
+  void onSingleRead_dictionaryGateClosed_discardsPassedButSkipsNextRowGroup() {
+    tracker = warmThreeRowGroupTracker();
+    readDictionariesOf(0, 1, 2);
+    closeDictionaryGate();
+    scheduled.clear();
+
+    tracker.onSingleRead(300, 16);
+
+    assertThat(discarded).containsExactly(Range.closedOpen(100L, 300L));
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onVectoredRead_dictionaryGateClosed_discardsPassedButReturnsEmpty() {
+    tracker = warmThreeRowGroupTracker();
+    readDictionariesOf(0, 1, 2);
+    closeDictionaryGate();
+    scheduled.clear();
+
+    Optional<RowGroupPrefetch> next = tracker.onVectoredRead(ImmutableList.of(range(300, 50)));
+
+    assertThat(discarded).containsExactly(Range.closedOpen(100L, 300L));
+    assertThat(next.isPresent()).isFalse();
+    assertThat(scheduled).isEmpty();
+  }
+
+  @Test
+  void onVectoredRead_dataAndLaterDictionaryInOneCall_defersLaterRowGroupDataPrefetch() {
+    tracker = warmThreeRowGroupTracker();
+    // Prime dictionary tracking so row group 1's dictionary page is already attempted.
+    readDictionariesOf(0);
+    scheduled.clear();
+
+    Optional<RowGroupPrefetch> next =
+        tracker.onVectoredRead(ImmutableList.of(range(100, 50), range(350, 20)));
+
+    assertThat(scheduled).isEmpty();
+    assertThat(next.orElseThrow().getRowGroup().getIndex()).isEqualTo(1);
+    assertThat(next.orElseThrow().getRanges()).containsExactly(Range.closedOpen(300L, 350L));
+  }
+
+  /**
+   * Returns a tracker for three row groups that knows {@code id} is read and filtered by category.
+   */
+  private RowGroupPrefetchTracker warmThreeRowGroupTracker() {
+    accessHistory.recordDataAccess(SCHEMA_FINGERPRINT, "id");
+    accessHistory.recordDictionaryAccess(SCHEMA_FINGERPRINT, "category");
+    ParquetFileLayout fileLayout =
+        layout(
+            rowGroup(
+                0,
+                columnChunk("id", 100, 50),
+                dictionaryEncodedColumnChunk("category", 150, 50, 170)),
+            rowGroup(
+                1,
+                columnChunk("id", 300, 50),
+                dictionaryEncodedColumnChunk("category", 350, 50, 370)),
+            rowGroup(
+                2,
+                columnChunk("id", 500, 50),
+                dictionaryEncodedColumnChunk("category", 550, 50, 570)));
+    return newTracker(fileLayout, collectInto(scheduled));
+  }
+
+  private void readDictionariesOf(int... rowGroupIndices) {
+    for (int rowGroupIndex : rowGroupIndices) {
+      tracker.onSingleRead(150 + 200L * rowGroupIndex, 20);
+    }
+  }
+
   private RowGroupPrefetchTracker newTracker(
       ParquetFileLayout fileLayout, RowGroupPrefetchTracker.RangeScheduler scheduler) {
     return newTracker(fileLayout, RowGroupPrefetchTrackerTest::alwaysCovered, scheduler);
@@ -1031,7 +1269,12 @@ class RowGroupPrefetchTrackerTest {
       RowGroupPrefetchTracker.RangeCoverageChecker coverageChecker,
       RowGroupPrefetchTracker.RangeScheduler scheduler) {
     return new RowGroupPrefetchTracker(
-        fileLayout, ITEM_ID, accessHistory, coverageChecker, scheduler);
+        fileLayout,
+        ITEM_ID,
+        accessHistory,
+        coverageChecker,
+        scheduler,
+        (start, end) -> discarded.add(Range.closedOpen(start, end)));
   }
 
   private void closeFooterGate() {
@@ -1067,6 +1310,8 @@ class RowGroupPrefetchTrackerTest {
   private static boolean neverCovered(long offset, int length) {
     return false;
   }
+
+  private static void ignoreDiscard(long startOffset, long endOffset) {}
 
   private static boolean acceptAll(ImmutableList<Range<Long>> ranges) {
     return true;

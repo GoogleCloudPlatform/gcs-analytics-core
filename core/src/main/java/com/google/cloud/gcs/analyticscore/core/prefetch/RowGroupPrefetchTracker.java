@@ -32,12 +32,14 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import javax.annotation.Nullable;
 
 /**
  * Tracks reads on a single Parquet stream, records touched columns and the file's filter outcome in
- * {@link SchemaAccessHistory}, and schedules speculative ranges on footer and dictionary reads.
+ * {@link SchemaAccessHistory}, and schedules speculative ranges on footer, dictionary and data
+ * reads.
  *
  * <p>A column is recorded as a dictionary column when a read takes bytes of its dictionary page
  * only, and the next read does not go on into the rest of that column chunk. A reader that filters
@@ -48,9 +50,13 @@ import javax.annotation.Nullable;
  *
  * <p>During an upfront dictionary sweep across multiple row groups (as in parquet-mr and Iceberg),
  * data prefetching is capped to one pending row group ahead of the highest data-read row group so
- * unverified row groups do not flood the shared cache. Only a dictionary read triggers it, and the
- * sweep has none left once data is read, so such a reader gets the data of only the first row group
- * it checks, even if the filter then rejects that row group.
+ * unverified row groups do not flood the shared cache. The sweep therefore prefetches the data of
+ * only the first row group it checks. The first data read of each row group then prefetches the
+ * next row group whose dictionary was read (when the dictionary gate is open), and discards this
+ * stream's prefetches between the lowest row group it read and the current row group, dictionary
+ * pages included. Earlier untouched row groups stay cached for other splits sharing the file. The
+ * tracker does not see whether a dictionary matched, so the next row group may still be one that
+ * the filter rejected.
  *
  * <p>The first single-buffer read that reaches the footer counts as a footer read, even if it also
  * holds data pages. Some readers fetch a fixed-size tail of the file to get the footer, and that
@@ -78,6 +84,12 @@ final class RowGroupPrefetchTracker {
     boolean schedule(ImmutableList<Range<Long>> ranges);
   }
 
+  /** Discards the prefetched ranges that start inside {@code [startOffset, endOffset)}. */
+  @FunctionalInterface
+  interface RangeDiscarder {
+    void discard(long startOffset, long endOffset);
+  }
+
   private static final Comparator<GcsObjectRange> BY_OFFSET =
       Comparator.comparingLong(GcsObjectRange::getOffset);
 
@@ -86,9 +98,12 @@ final class RowGroupPrefetchTracker {
   private final SchemaAccessHistory accessHistory;
   private final RangeCoverageChecker rangeCoverageChecker;
   private final RangeScheduler rangeScheduler;
+  private final RangeDiscarder rangeDiscarder;
   private final RowGroupReadState readState = new RowGroupReadState();
   private final Set<Integer> attemptedRowGroups = new HashSet<>();
-  private final Set<Integer> scheduledRowGroups = new HashSet<>();
+  // Row groups that already have a confirmed prefetch (single-buffer path) or are claimed for
+  // deferred prefetching after a vectored read finishes (even if that read fails or is refused).
+  private final Set<Integer> claimedRowGroups = new HashSet<>();
   private ImmutableSet<String> attemptedDictionaryColumns = ImmutableSet.of();
   private boolean footerPrefetchEvaluated;
   private boolean outcomeRecorded;
@@ -104,13 +119,15 @@ final class RowGroupPrefetchTracker {
       GcsItemId itemId,
       SchemaAccessHistory accessHistory,
       RangeCoverageChecker rangeCoverageChecker,
-      RangeScheduler rangeScheduler) {
+      RangeScheduler rangeScheduler,
+      RangeDiscarder rangeDiscarder) {
     this.layout = checkNotNull(layout, "layout cannot be null");
     this.itemId = checkNotNull(itemId, "itemId cannot be null");
     this.accessHistory = checkNotNull(accessHistory, "accessHistory cannot be null");
     this.rangeCoverageChecker =
         checkNotNull(rangeCoverageChecker, "rangeCoverageChecker cannot be null");
     this.rangeScheduler = checkNotNull(rangeScheduler, "rangeScheduler cannot be null");
+    this.rangeDiscarder = checkNotNull(rangeDiscarder, "rangeDiscarder cannot be null");
   }
 
   /**
@@ -149,8 +166,12 @@ final class RowGroupPrefetchTracker {
   }
 
   /**
-   * Observes a completed single-buffer read and schedules any triggered footer or dictionary
-   * prefetches.
+   * Observes a completed single-buffer read and schedules any prefetches it triggers.
+   *
+   * <p>Unlike {@link #onVectoredRead}, advancing to a new row group schedules the next row group
+   * synchronously on the first data read. It therefore competes with the rest of the current row
+   * group's reads, does not retry after a cache refusal, and on a cold schema prefetches only the
+   * data columns observed so far.
    */
   void onSingleRead(long position, int length) {
     if (isWithinLastDataPageRange(position, length)) {
@@ -161,6 +182,7 @@ final class RowGroupPrefetchTracker {
       evaluateFooterTrigger();
       return;
     }
+    int previousDataReadIndex = readState.getHighestDataReadIndex();
     ImmutableList<ParquetRowGroup> rowGroups = observeRange(position, endOffset);
     if (rowGroups.isEmpty()) {
       return;
@@ -170,14 +192,52 @@ final class RowGroupPrefetchTracker {
       triggerForKnownDictionaryReadAtPageEnd(firstRowGroup, position, endOffset);
     }
     lastObservedDataPageRange = firstRowGroup.findDataPageRangeAt(position).orElse(null);
+    int currentDataReadIndex = readState.getHighestDataReadIndex();
+    if (currentDataReadIndex != previousDataReadIndex) {
+      discardPassedRowGroups(currentDataReadIndex);
+      nextRowGroupToPrefetch(currentDataReadIndex).ifPresent(this::prefetchRowGroup);
+    }
   }
 
-  /** Records the columns touched by a vectored read and fires any dictionary-only triggers. */
-  void onVectoredRead(List<GcsObjectRange> ranges) {
+  /**
+   * Records the columns touched by a vectored read and fires any dictionary-only triggers.
+   *
+   * @return the data ranges of the next row group, which the caller schedules once the vectored
+   *     read has finished, so they do not compete with it. The row group counts as claimed from now
+   *     on, even if that read fails or the cache refuses it. Empty if there is nothing to prefetch.
+   */
+  Optional<RowGroupPrefetch> onVectoredRead(List<GcsObjectRange> ranges) {
+    int previousDataReadIndex = readState.getHighestDataReadIndex();
     List<GcsObjectRange> rangesInByteOrder = nonEmptyRangesInByteOrder(ranges);
     for (GcsObjectRange range : rangesInByteOrder) {
       ImmutableList<ParquetRowGroup> unused = observeRange(range.getOffset(), endOffsetOf(range));
     }
+    int currentDataReadIndex = readState.getHighestDataReadIndex();
+    boolean dataReadAdvanced = currentDataReadIndex != previousDataReadIndex;
+    if (dataReadAdvanced) {
+      discardPassedRowGroups(currentDataReadIndex);
+    }
+    triggerForKnownDictionaryReads(
+        rangesInByteOrder, currentDataReadIndex, /* allowDataPrefetch= */ !dataReadAdvanced);
+    if (!dataReadAdvanced) {
+      return Optional.empty();
+    }
+    OptionalInt nextRowGroup = nextRowGroupToPrefetch(currentDataReadIndex);
+    if (!nextRowGroup.isPresent()) {
+      return Optional.empty();
+    }
+    int nextIndex = nextRowGroup.getAsInt();
+    ImmutableList<Range<Long>> nextRanges = learnedDataRanges(nextIndex);
+    if (nextRanges.isEmpty()) {
+      return Optional.empty();
+    }
+    attemptedRowGroups.add(nextIndex);
+    claimedRowGroups.add(nextIndex);
+    return Optional.of(RowGroupPrefetch.create(layout.getRowGroups().get(nextIndex), nextRanges));
+  }
+
+  private void triggerForKnownDictionaryReads(
+      List<GcsObjectRange> rangesInByteOrder, int highestDataReadIndex, boolean allowDataPrefetch) {
     Set<String> knownDictionaryColumns =
         accessHistory.getDictionaryColumns(layout.getSchemaFingerprint());
     if (knownDictionaryColumns.isEmpty()) {
@@ -197,15 +257,54 @@ final class RowGroupPrefetchTracker {
       if (knownChunk.isPresent()) {
         int rowGroupIndex = rowGroup.get().getIndex();
         readState.recordDictionaryRead(rowGroupIndex, knownChunk.get().getColumnPath());
-        if (readsToDictionaryPageEnd(endOffsetOf(range), knownChunk.get())) {
+        if (rowGroupIndex > highestDataReadIndex
+            && readsToDictionaryPageEnd(endOffsetOf(range), knownChunk.get())) {
           triggeredRowGroups.add(rowGroupIndex);
         }
       }
     }
     for (int rowGroupIndex : triggeredRowGroups) {
-      prefetchAfterDictionaryRead(
-          rowGroupIndex, knownDictionaryColumns, /* columnsBeingRead= */ ImmutableSet.of());
+      if (allowDataPrefetch) {
+        prefetchAfterDictionaryRead(
+            rowGroupIndex, knownDictionaryColumns, /* columnsBeingRead= */ ImmutableSet.of());
+      } else {
+        speculateDictionaryPagesFrom(
+            rowGroupIndex, knownDictionaryColumns, /* columnsBeingRead= */ ImmutableSet.of());
+      }
     }
+  }
+
+  /**
+   * Returns whether the reader has read data of this row group or a later one. Safe to call from
+   * any thread.
+   */
+  boolean hasReached(int rowGroupIndex) {
+    return readState.getHighestDataReadIndex() >= rowGroupIndex;
+  }
+
+  /** Returns whether the reader has read data of a later row group. Safe on any thread. */
+  boolean hasPassed(int rowGroupIndex) {
+    return readState.getHighestDataReadIndex() > rowGroupIndex;
+  }
+
+  private void discardPassedRowGroups(int currentIndex) {
+    int lowestTouchedIndex = readState.getLowestTouchedIndex();
+    if (lowestTouchedIndex < 0 || lowestTouchedIndex >= currentIndex) {
+      return;
+    }
+    long startOffset = layout.getRowGroups().get(lowestTouchedIndex).getStartOffset();
+    long endOffset = layout.getRowGroups().get(currentIndex).getStartOffset();
+    rangeDiscarder.discard(startOffset, endOffset);
+  }
+
+  private OptionalInt nextRowGroupToPrefetch(int currentIndex) {
+    if (!accessHistory.shouldSpeculateOnDictionary(layout.getSchemaFingerprint())) {
+      return OptionalInt.empty();
+    }
+    OptionalInt nextIndex = readState.findNextRowGroupWithDictionaryRead(currentIndex);
+    boolean alreadyClaimed =
+        nextIndex.isPresent() && claimedRowGroups.contains(nextIndex.getAsInt());
+    return alreadyClaimed ? OptionalInt.empty() : nextIndex;
   }
 
   private static List<GcsObjectRange> nonEmptyRangesInByteOrder(List<GcsObjectRange> ranges) {
@@ -380,8 +479,8 @@ final class RowGroupPrefetchTracker {
 
   private boolean hasPendingDataPrefetchBefore(int rowGroupIndex) {
     int highestDataReadIndex = readState.getHighestDataReadIndex();
-    for (int scheduledIndex : scheduledRowGroups) {
-      if (scheduledIndex > highestDataReadIndex && scheduledIndex < rowGroupIndex) {
+    for (int claimedIndex : claimedRowGroups) {
+      if (claimedIndex > highestDataReadIndex && claimedIndex < rowGroupIndex) {
         return true;
       }
     }
@@ -415,16 +514,19 @@ final class RowGroupPrefetchTracker {
   }
 
   private void prefetchRowGroup(int rowGroupIndex) {
-    Set<String> dataColumns = accessHistory.getDataColumns(layout.getSchemaFingerprint());
-    ImmutableList<Range<Long>> ranges =
-        layout.getRowGroups().get(rowGroupIndex).getColumnChunkRanges(dataColumns);
+    ImmutableList<Range<Long>> ranges = learnedDataRanges(rowGroupIndex);
     if (ranges.isEmpty()) {
       return;
     }
     attemptedRowGroups.add(rowGroupIndex);
     if (rangeScheduler.schedule(ranges)) {
-      scheduledRowGroups.add(rowGroupIndex);
+      claimedRowGroups.add(rowGroupIndex);
     }
+  }
+
+  private ImmutableList<Range<Long>> learnedDataRanges(int rowGroupIndex) {
+    Set<String> dataColumns = accessHistory.getDataColumns(layout.getSchemaFingerprint());
+    return layout.getRowGroups().get(rowGroupIndex).getColumnChunkRanges(dataColumns);
   }
 
   private boolean isWithinLastDataPageRange(long position, int length) {

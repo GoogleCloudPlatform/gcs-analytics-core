@@ -19,6 +19,7 @@ package com.google.cloud.gcs.analyticscore.core.prefetch;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.util.OptionalInt;
 import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,6 +36,7 @@ class RowGroupReadStateTest {
   @Test
   void initialState_hasNoDictionaryReadsAndNegativeOneHighestDataReadIndex() {
     assertThat(tracker.hasDictionaryReads()).isFalse();
+    assertThat(tracker.getLowestTouchedIndex()).isEqualTo(-1);
     assertThat(tracker.getHighestDataReadIndex()).isEqualTo(-1);
     assertThat(tracker.hasDataRead(0)).isFalse();
     assertThat(tracker.getDictionaryColumnsRead(0)).isEmpty();
@@ -72,13 +74,32 @@ class RowGroupReadStateTest {
   }
 
   @Test
+  void findNextRowGroupWithDictionaryRead_skipsRowGroupsWithoutDictionaryReads() {
+    tracker.recordDictionaryRead(3, "category");
+    tracker.recordDictionaryRead(0, "category");
+
+    assertThat(tracker.findNextRowGroupWithDictionaryRead(0)).isEqualTo(OptionalInt.of(3));
+    assertThat(tracker.findNextRowGroupWithDictionaryRead(3)).isEqualTo(OptionalInt.empty());
+  }
+
+  @Test
   void recordDataRead_tracksHighestIndexEvenOutOfOrder() {
     tracker.recordDataRead(2);
     tracker.recordDataRead(0);
 
     assertThat(tracker.getHighestDataReadIndex()).isEqualTo(2);
+    assertThat(tracker.getLowestTouchedIndex()).isEqualTo(0);
     assertThat(tracker.hasDataRead(0)).isTrue();
     assertThat(tracker.hasDataRead(2)).isTrue();
     assertThat(tracker.hasDataRead(1)).isFalse();
+  }
+
+  @Test
+  void getLowestTouchedIndex_tracksLowestAcrossDictionaryAndDataReads() {
+    tracker.recordDataRead(3);
+    tracker.recordDictionaryRead(1, "category");
+    tracker.recordDataRead(2);
+
+    assertThat(tracker.getLowestTouchedIndex()).isEqualTo(1);
   }
 }
