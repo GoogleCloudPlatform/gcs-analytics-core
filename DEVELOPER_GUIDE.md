@@ -205,7 +205,10 @@ try (GoogleCloudStorageInputStream stream = GoogleCloudStorageInputStream.create
 }
 
 // Alternative (Best for performance): If your engine (like Iceberg) already knows the file size,
-// pass GcsFileInfo directly to avoid the redundant metadata network call entirely:
+// pass GcsFileInfo directly to avoid the redundant metadata network call entirely.
+// Set a positive contentGeneration on GcsItemId to share small-object cache entries across
+// streams; generation-less GcsFileInfo opens buffer small objects locally on each read channel
+// (not shared across separate positional readFully/readTail calls):
 // GoogleCloudStorageInputStream stream = GoogleCloudStorageInputStream.create(gcsFileSystem, myGcsFileInfo);
 ```
 
