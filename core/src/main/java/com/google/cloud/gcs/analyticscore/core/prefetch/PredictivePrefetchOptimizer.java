@@ -52,6 +52,10 @@ import org.slf4j.LoggerFactory;
  * <p>Footer I/O is owned by {@code GcsFooterOptimizer}; this optimizer reads the stream-local
  * footer when available and falls back to {@link AnalyticsCacheManager}.
  *
+ * <p>Two-stream and positional-footer predictive prefetch require a positive {@code
+ * contentGeneration} on the opened {@link GcsItemId}. Streams opened without one keep prefetching
+ * single-stream local and do not record filter outcomes in {@link SchemaAccessHistory}.
+ *
  * <p>This class is for internal use by the library and can change without notice. Instances are
  * bound to a single stream and are not thread-safe.
  */
@@ -232,7 +236,10 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
 
   /**
    * Loads the layout from the stream-local footer buffer first, falling back to the shared footer
-   * cache only when the resolved {@link GcsItemId} carries a positive content generation. The
+   * cache only when the resolved {@link GcsItemId} carries a positive content generation.
+   * Two-stream and positional-footer predictive prefetch require a positive {@code
+   * contentGeneration} on the opened {@link GcsItemId}; streams opened without one keep prefetching
+   * single-stream local and do not record filter outcomes in {@link SchemaAccessHistory}. The
    * lookup runs after each single-buffer read and on each vectored read. It stops when the footer
    * is found, or after the first single-buffer read of the file trailer, whether or not a footer
    * was available by then: every Parquet reader reads the trailer, and the footer optimizer loads
@@ -265,7 +272,8 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
               resolvedItemId,
               accessHistory,
               cacheStream::isCovered,
-              ranges -> scheduleRanges(source, ranges));
+              ranges -> scheduleRanges(source, ranges),
+              GcsFooterOptimizer.hasPinnedGeneration(this.itemId));
     }
   }
 

@@ -1592,6 +1592,262 @@ class PredictivePrefetchOptimizerTest {
     }
   }
 
+  @Test
+  void onClose_unpinnedFileInfoFooterOnlyStreams_doNotCloseFooterGateForPinnedStream()
+      throws IOException {
+    ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
+    long fingerprint = singleRowGroupLayout.getSchemaFingerprint();
+    accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.ID_COLUMN);
+
+    for (int i = 1; i <= 3; i++) {
+      GcsItemId unpinnedId = unpinnedItemId("unpinned-fileinfo-" + i + ".parquet");
+      GcsFileInfo fileInfo = unpinnedFileInfo(unpinnedId, singleRowGroupBytes.length);
+      FakeChannel unpinnedChannel = new FakeChannel(singleRowGroupBytes);
+      unpinnedChannel.setItemInfo(fileInfo.getItemInfo());
+      try (SmartReadChannel smartChannel =
+          openSmartChannelWithFileInfo(unpinnedChannel, unpinnedId, fileInfo)) {
+        smartChannel.position(singleRowGroupBytes.length - 8L);
+        smartChannel.read(ByteBuffer.allocate(8));
+      }
+    }
+
+    assertThat(accessHistory.shouldSpeculateAtFooter(fingerprint)).isTrue();
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
+    optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
+    assertThat(channel.prefetchedRanges()).containsExactly(idChunk.getByteRange());
+  }
+
+  @Test
+  void
+      onClose_itemIdOnlyFooterOnlyStreamsWithResolvedGeneration_doNotCloseFooterGateForPinnedStream()
+          throws IOException {
+    ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
+    long fingerprint = singleRowGroupLayout.getSchemaFingerprint();
+    accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.ID_COLUMN);
+
+    for (int i = 1; i <= 3; i++) {
+      String objectName = "unpinned-itemid-" + i + ".parquet";
+      GcsItemId openedId = unpinnedItemId(objectName);
+      GcsItemId resolvedId = pinnedItemId(objectName, 100L + i);
+      FakeChannel unpinnedChannel = new FakeChannel(singleRowGroupBytes);
+      unpinnedChannel.setItemInfo(
+          GcsItemInfo.builder()
+              .setItemId(resolvedId)
+              .setSize(singleRowGroupBytes.length)
+              .setContentGeneration(100L + i)
+              .build());
+      try (SmartReadChannel smartChannel = openSmartChannelWithItemId(unpinnedChannel, openedId)) {
+        smartChannel.position(singleRowGroupBytes.length - 8L);
+        smartChannel.read(ByteBuffer.allocate(8));
+      }
+    }
+
+    assertThat(accessHistory.shouldSpeculateAtFooter(fingerprint)).isTrue();
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
+    optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
+    assertThat(channel.prefetchedRanges()).containsExactly(idChunk.getByteRange());
+  }
+
+  @Test
+  void onClose_unpinnedDataAndDictionaryStreams_doNotReopenClosedFooterGate() throws IOException {
+    ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
+    Range<Long> categoryDict = ParquetGoldenFiles.SINGLE_ROW_GROUP_CATEGORY_DICTIONARY_PAGE;
+    int dictLen = (int) (categoryDict.upperEndpoint() - categoryDict.lowerEndpoint());
+    long fingerprint = singleRowGroupLayout.getSchemaFingerprint();
+    accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.ID_COLUMN);
+    accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
+    closeFooterGate(fingerprint);
+    assertThat(accessHistory.shouldSpeculateAtFooter(fingerprint)).isFalse();
+
+    // Unpinned generation-less GcsFileInfo streams reading data (SURVIVED) and dictionary
+    // (DICT_REJECTED).
+    GcsItemId unpinnedDataFileId = unpinnedItemId("unpinned-fileinfo-survived.parquet");
+    GcsFileInfo unpinnedDataFileInfo =
+        unpinnedFileInfo(unpinnedDataFileId, singleRowGroupBytes.length);
+    FakeChannel unpinnedDataFileChannel = new FakeChannel(singleRowGroupBytes);
+    unpinnedDataFileChannel.setItemInfo(unpinnedDataFileInfo.getItemInfo());
+    try (SmartReadChannel smartChannel =
+        openSmartChannelWithFileInfo(
+            unpinnedDataFileChannel, unpinnedDataFileId, unpinnedDataFileInfo)) {
+      smartChannel.position(singleRowGroupBytes.length - 8L);
+      smartChannel.read(ByteBuffer.allocate(8));
+      smartChannel.position(idChunk.getDataPageOffset());
+      smartChannel.read(ByteBuffer.allocate(16));
+    }
+
+    GcsItemId unpinnedDictFileId = unpinnedItemId("unpinned-fileinfo-dict.parquet");
+    GcsFileInfo unpinnedDictFileInfo =
+        unpinnedFileInfo(unpinnedDictFileId, singleRowGroupBytes.length);
+    FakeChannel unpinnedDictFileChannel = new FakeChannel(singleRowGroupBytes);
+    unpinnedDictFileChannel.setItemInfo(unpinnedDictFileInfo.getItemInfo());
+    try (SmartReadChannel smartChannel =
+        openSmartChannelWithFileInfo(
+            unpinnedDictFileChannel, unpinnedDictFileId, unpinnedDictFileInfo)) {
+      smartChannel.position(singleRowGroupBytes.length - 8L);
+      smartChannel.read(ByteBuffer.allocate(8));
+      smartChannel.position(categoryDict.lowerEndpoint());
+      smartChannel.read(ByteBuffer.allocate(dictLen));
+    }
+
+    // Unpinned GcsItemId-only streams whose source resolves a positive generation.
+    GcsItemId unpinnedDataItemId = unpinnedItemId("unpinned-itemid-survived.parquet");
+    FakeChannel unpinnedDataItemChannel = new FakeChannel(singleRowGroupBytes);
+    unpinnedDataItemChannel.setItemInfo(
+        GcsItemInfo.builder()
+            .setItemId(pinnedItemId("unpinned-itemid-survived.parquet", 201L))
+            .setSize(singleRowGroupBytes.length)
+            .setContentGeneration(201L)
+            .build());
+    try (SmartReadChannel smartChannel =
+        openSmartChannelWithItemId(unpinnedDataItemChannel, unpinnedDataItemId)) {
+      smartChannel.position(singleRowGroupBytes.length - 8L);
+      smartChannel.read(ByteBuffer.allocate(8));
+      smartChannel.position(idChunk.getDataPageOffset());
+      smartChannel.read(ByteBuffer.allocate(16));
+    }
+
+    GcsItemId unpinnedDictItemId = unpinnedItemId("unpinned-itemid-dict.parquet");
+    FakeChannel unpinnedDictItemChannel = new FakeChannel(singleRowGroupBytes);
+    unpinnedDictItemChannel.setItemInfo(
+        GcsItemInfo.builder()
+            .setItemId(pinnedItemId("unpinned-itemid-dict.parquet", 202L))
+            .setSize(singleRowGroupBytes.length)
+            .setContentGeneration(202L)
+            .build());
+    try (SmartReadChannel smartChannel =
+        openSmartChannelWithItemId(unpinnedDictItemChannel, unpinnedDictItemId)) {
+      smartChannel.position(singleRowGroupBytes.length - 8L);
+      smartChannel.read(ByteBuffer.allocate(8));
+      smartChannel.position(categoryDict.lowerEndpoint());
+      smartChannel.read(ByteBuffer.allocate(dictLen));
+    }
+
+    assertThat(accessHistory.shouldSpeculateAtFooter(fingerprint)).isFalse();
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
+    optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
+    assertThat(channel.prefetchedRanges()).isEmpty();
+  }
+
+  @Test
+  void onClose_unpinnedDataStreams_doNotReopenClosedDictionaryGate() throws IOException {
+    ParquetColumnChunk idChunk = columnChunk(singleRowGroupLayout, ParquetGoldenFiles.ID_COLUMN);
+    Range<Long> categoryDict = ParquetGoldenFiles.SINGLE_ROW_GROUP_CATEGORY_DICTIONARY_PAGE;
+    int dictLen = (int) (categoryDict.upperEndpoint() - categoryDict.lowerEndpoint());
+    long fingerprint = singleRowGroupLayout.getSchemaFingerprint();
+    accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.ID_COLUMN);
+    accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
+    accessHistory.recordFileOutcome(
+        fingerprint,
+        SECOND_GENERATION_ITEM_ID,
+        SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+    accessHistory.recordFileOutcome(
+        fingerprint, THIRD_GENERATION_ITEM_ID, SchemaAccessHistory.FileFilterOutcome.DICT_REJECTED);
+    assertThat(accessHistory.shouldSpeculateOnDictionary(fingerprint)).isFalse();
+
+    // Unpinned generation-less GcsFileInfo stream reading data (SURVIVED).
+    GcsItemId unpinnedFileId = unpinnedItemId("unpinned-fileinfo-dict-gate.parquet");
+    GcsFileInfo unpinnedFileInfo = unpinnedFileInfo(unpinnedFileId, singleRowGroupBytes.length);
+    FakeChannel unpinnedFileChannel = new FakeChannel(singleRowGroupBytes);
+    unpinnedFileChannel.setItemInfo(unpinnedFileInfo.getItemInfo());
+    try (SmartReadChannel smartChannel =
+        openSmartChannelWithFileInfo(unpinnedFileChannel, unpinnedFileId, unpinnedFileInfo)) {
+      smartChannel.position(singleRowGroupBytes.length - 8L);
+      smartChannel.read(ByteBuffer.allocate(8));
+      smartChannel.position(idChunk.getDataPageOffset());
+      smartChannel.read(ByteBuffer.allocate(16));
+    }
+
+    // Unpinned GcsItemId-only stream whose source resolves a positive generation reading data.
+    GcsItemId unpinnedItemId = unpinnedItemId("unpinned-itemid-dict-gate.parquet");
+    FakeChannel unpinnedItemChannel = new FakeChannel(singleRowGroupBytes);
+    unpinnedItemChannel.setItemInfo(
+        GcsItemInfo.builder()
+            .setItemId(pinnedItemId("unpinned-itemid-dict-gate.parquet", 301L))
+            .setSize(singleRowGroupBytes.length)
+            .setContentGeneration(301L)
+            .build());
+    try (SmartReadChannel smartChannel =
+        openSmartChannelWithItemId(unpinnedItemChannel, unpinnedItemId)) {
+      smartChannel.position(singleRowGroupBytes.length - 8L);
+      smartChannel.read(ByteBuffer.allocate(8));
+      smartChannel.position(idChunk.getDataPageOffset());
+      smartChannel.read(ByteBuffer.allocate(16));
+    }
+
+    assertThat(accessHistory.shouldSpeculateOnDictionary(fingerprint)).isFalse();
+    cacheFooter(GENERATION_ITEM_ID, singleRowGroupBytes);
+    optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
+    optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
+    assertThat(channel.prefetchedRanges()).containsExactly(categoryDict);
+    optimizer.read(categoryDict.lowerEndpoint(), ByteBuffer.allocate(dictLen), channel);
+    assertThat(channel.prefetchedRanges()).containsExactly(categoryDict);
+  }
+
+  private SmartReadChannel openSmartChannelWithFileInfo(
+      FakeChannel delegateChannel, GcsItemId unpinnedId, GcsFileInfo fileInfo) throws IOException {
+    GcsFooterOptimizer footerOptimizer =
+        new GcsFooterOptimizer(singleRowGroupFooterReadOptions(), telemetry);
+    PredictivePrefetchOptimizer wiredOptimizer =
+        new PredictivePrefetchOptimizer(
+            bufferCache, accessHistory, MAX_MERGE_BYTES, footerOptimizer::getLocalFooterBuffer);
+    return SmartReadChannel.builder()
+        .setDelegate(delegateChannel)
+        .setItemId(unpinnedId)
+        .setFileInfo(fileInfo)
+        .setCacheManager(cacheManager)
+        .addOptimizer(footerOptimizer)
+        .addOptimizer(wiredOptimizer)
+        .build();
+  }
+
+  private SmartReadChannel openSmartChannelWithItemId(
+      FakeChannel delegateChannel, GcsItemId openedId) throws IOException {
+    GcsFooterOptimizer footerOptimizer =
+        new GcsFooterOptimizer(singleRowGroupFooterReadOptions(), telemetry);
+    PredictivePrefetchOptimizer wiredOptimizer =
+        new PredictivePrefetchOptimizer(
+            bufferCache, accessHistory, MAX_MERGE_BYTES, footerOptimizer::getLocalFooterBuffer);
+    return SmartReadChannel.builder()
+        .setDelegate(delegateChannel)
+        .setItemId(openedId)
+        .setCacheManager(cacheManager)
+        .addOptimizer(footerOptimizer)
+        .addOptimizer(wiredOptimizer)
+        .build();
+  }
+
+  private GcsReadOptions singleRowGroupFooterReadOptions() {
+    return GcsReadOptions.builder()
+        .setFooterPrefetchEnabled(true)
+        .setFooterPrefetchSizeSmallFile(
+            Math.toIntExact(
+                singleRowGroupBytes.length - singleRowGroupLayout.getFooterStartOffset()))
+        .build();
+  }
+
+  private static GcsItemId unpinnedItemId(String objectName) {
+    return GcsItemId.builder().setBucketName("bucket").setObjectName(objectName).build();
+  }
+
+  private static GcsItemId pinnedItemId(String objectName, long generation) {
+    return GcsItemId.builder()
+        .setBucketName("bucket")
+        .setObjectName(objectName)
+        .setContentGeneration(generation)
+        .build();
+  }
+
+  private static GcsFileInfo unpinnedFileInfo(GcsItemId unpinnedId, long size) {
+    return GcsFileInfo.builder()
+        .setItemInfo(GcsItemInfo.builder().setItemId(unpinnedId).setSize(size).build())
+        .setUri(URI.create("gs://bucket/" + unpinnedId.getObjectName().orElseThrow()))
+        .setAttributes(ImmutableMap.of())
+        .build();
+  }
+
   private Range<Long> learnCategoryAsDictionaryAndDataColumn() {
     long fingerprint = singleRowGroupLayout.getSchemaFingerprint();
     accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);

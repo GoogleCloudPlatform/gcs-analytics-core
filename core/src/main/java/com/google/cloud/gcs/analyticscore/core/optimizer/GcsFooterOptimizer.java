@@ -112,7 +112,7 @@ public class GcsFooterOptimizer implements FormatOptimizer {
    * <p>This method is for internal use by the library and can change without notice.
    */
   public static boolean hasPinnedGeneration(GcsItemId itemId) {
-    return itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent();
+    return itemId != null && itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent();
   }
 
   @Override
