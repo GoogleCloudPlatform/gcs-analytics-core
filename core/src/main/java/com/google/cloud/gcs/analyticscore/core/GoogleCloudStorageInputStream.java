@@ -355,7 +355,8 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
   }
 
   private static boolean hasPinnedGeneration(GcsItemId itemId) {
-    return itemId != null && itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent();
+    Optional<Long> generation = itemId.getContentGeneration();
+    return generation.isPresent() && generation.get() > 0L;
   }
 
   private static VectoredSeekableByteChannel openReadChannel(

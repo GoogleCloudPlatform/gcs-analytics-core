@@ -22,7 +22,6 @@ import com.google.cloud.gcs.analyticscore.client.AnalyticsCacheManager;
 import com.google.cloud.gcs.analyticscore.client.GcsCacheOptions;
 import com.google.cloud.gcs.analyticscore.client.GcsFileInfo;
 import com.google.cloud.gcs.analyticscore.client.GcsItemId;
-import com.google.cloud.gcs.analyticscore.client.GcsItemInfo;
 import com.google.cloud.gcs.analyticscore.client.GcsObjectRange;
 import com.google.cloud.gcs.analyticscore.client.GcsReadOptions;
 import com.google.cloud.gcs.analyticscore.client.VectoredSeekableByteChannel;
@@ -34,6 +33,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntFunction;
 
@@ -58,7 +58,8 @@ public class SmallObjectOptimizer implements FormatOptimizer {
   private GcsItemId currentItemId;
   private long fileSize = -1;
   private ByteBuffer localCachedBuffer;
-  private boolean cacheBypassed;
+  private boolean pinnedGeneration;
+  private boolean enabledForStream;
 
   public SmallObjectOptimizer(
       GcsCacheOptions cacheOptions, GcsReadOptions readOptions, Telemetry telemetry) {
@@ -85,7 +86,8 @@ public class SmallObjectOptimizer implements FormatOptimizer {
   }
 
   private static boolean hasPinnedGeneration(GcsItemId itemId) {
-    return itemId != null && itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent();
+    Optional<Long> generation = itemId.getContentGeneration();
+    return generation.isPresent() && generation.get() > 0L;
   }
 
   @Override
@@ -94,7 +96,8 @@ public class SmallObjectOptimizer implements FormatOptimizer {
     this.cacheManager = cacheManager;
     this.fileSize = -1;
     this.localCachedBuffer = null;
-    this.cacheBypassed = false;
+    this.pinnedGeneration = false;
+    this.enabledForStream = false;
   }
 
   @Override
@@ -103,18 +106,15 @@ public class SmallObjectOptimizer implements FormatOptimizer {
     this.cacheManager = cacheManager;
     this.fileSize = fileInfo.getItemInfo().getSize();
     this.localCachedBuffer = null;
-    this.cacheBypassed = false;
-  }
-
-  private boolean isDisabledForStream() {
-    int threshold = readOptions.getSmallObjectCacheThresholdBytes();
-    return cacheBypassed || threshold <= 0 || fileSize < 0 || fileSize > threshold;
+    this.pinnedGeneration = hasPinnedGeneration(this.currentItemId);
+    this.enabledForStream =
+        this.fileSize >= 0 && this.fileSize <= readOptions.getSmallObjectCacheThresholdBytes();
   }
 
   @Override
   public int read(long position, ByteBuffer dst, VectoredSeekableByteChannel source)
       throws IOException {
-    if (isDisabledForStream()) {
+    if (!enabledForStream) {
       return 0;
     }
 
@@ -123,33 +123,20 @@ public class SmallObjectOptimizer implements FormatOptimizer {
     }
 
     if (localCachedBuffer == null) {
-      if (!hasPinnedGeneration(currentItemId)) {
-        ByteBuffer candidate;
-        try {
-          candidate = ensureCached(source, /* requirePinnedSourceMatch= */ false);
-        } catch (SourceMetadataMismatchException e) {
-          cacheBypassed = true;
-          return 0;
-        }
+      if (!pinnedGeneration) {
+        ByteBuffer candidate = ensureCached(source);
         localCachedBuffer = candidate.asReadOnlyBuffer();
-        telemetry.recordMetric(Metric.SMALL_OBJECT_CACHE_MISS, 1L, Collections.emptyMap());
       } else {
         AtomicBoolean isMiss = new AtomicBoolean(false);
-        ByteBuffer candidate;
-        try {
-          candidate =
-              cacheManager.getSmallObject(
-                  currentItemId,
-                  itemId -> {
-                    isMiss.set(true);
-                    return ensureCached(source, /* requirePinnedSourceMatch= */ true);
-                  });
-        } catch (SourceMetadataMismatchException e) {
-          cacheBypassed = true;
-          return 0;
-        }
+        ByteBuffer candidate =
+            cacheManager.getSmallObject(
+                currentItemId,
+                itemId -> {
+                  isMiss.set(true);
+                  return ensureCached(source);
+                });
         if (candidate.limit() != fileSize) {
-          cacheBypassed = true;
+          enabledForStream = false;
           return 0;
         }
         localCachedBuffer = candidate;
@@ -166,14 +153,13 @@ public class SmallObjectOptimizer implements FormatOptimizer {
   @Override
   public List<GcsObjectRange> readVectored(
       List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate) throws IOException {
-    if (isDisabledForStream()) {
+    if (!enabledForStream) {
       return ranges;
     }
 
-    boolean pinned = hasPinnedGeneration(currentItemId);
     ByteBuffer cachedBuffer = localCachedBuffer;
     if (cachedBuffer == null) {
-      if (!pinned) {
+      if (!pinnedGeneration) {
         return ranges;
       }
       try {
@@ -187,13 +173,13 @@ public class SmallObjectOptimizer implements FormatOptimizer {
         return ranges; // Cannot satisfy yet
       }
       if (cachedBuffer.limit() != fileSize) {
-        cacheBypassed = true;
+        enabledForStream = false;
         return ranges;
       }
       localCachedBuffer = cachedBuffer;
     }
 
-    if (pinned) {
+    if (pinnedGeneration) {
       telemetry.recordMetric(Metric.SMALL_OBJECT_CACHE_HIT, ranges.size(), Collections.emptyMap());
     }
     for (GcsObjectRange range : ranges) {
@@ -221,9 +207,7 @@ public class SmallObjectOptimizer implements FormatOptimizer {
     return Collections.emptyList();
   }
 
-  private ByteBuffer ensureCached(
-      VectoredSeekableByteChannel source, boolean requirePinnedSourceMatch) throws IOException {
-    validateSourceMetadata(source, requirePinnedSourceMatch);
+  private ByteBuffer ensureCached(VectoredSeekableByteChannel source) throws IOException {
     ByteBuffer buffer = ByteBuffer.allocate(Math.toIntExact(fileSize));
     long originalPosition = source.position();
     try {
@@ -240,37 +224,8 @@ public class SmallObjectOptimizer implements FormatOptimizer {
     }
   }
 
-  private void validateSourceMetadata(
-      VectoredSeekableByteChannel source, boolean requirePinnedSourceMatch)
-      throws SourceMetadataMismatchException {
-    GcsItemInfo sourceInfo = source.getItemInfo();
-    if (requirePinnedSourceMatch) {
-      if (sourceInfo == null
-          || !currentItemId.equals(sourceInfo.getItemId())
-          || (sourceInfo.getContentGeneration().isPresent()
-              && !currentItemId.getContentGeneration().equals(sourceInfo.getContentGeneration()))
-          || sourceInfo.getSize() != fileSize) {
-        throw new SourceMetadataMismatchException(
-            String.format(
-                "Source metadata mismatch for %s (expected size=%d, got itemInfo=%s)",
-                currentItemId, fileSize, sourceInfo));
-      }
-      return;
-    }
-    if (sourceInfo != null) {
-      if ((sourceInfo.getSize() >= 0 && sourceInfo.getSize() != fileSize)
-          || !currentItemId.getBucketName().equals(sourceInfo.getItemId().getBucketName())
-          || !currentItemId.getObjectName().equals(sourceInfo.getItemId().getObjectName())) {
-        throw new SourceMetadataMismatchException(
-            String.format(
-                "Source metadata mismatch for %s (expected size=%d, got itemInfo=%s)",
-                currentItemId, fileSize, sourceInfo));
-      }
-    }
-  }
-
   private int serveFromCache(long currPosition, ByteBuffer buffer, ByteBuffer cachedBuffer) {
-    if (currPosition < 0 || currPosition >= fileSize || currPosition >= cachedBuffer.limit()) {
+    if (currPosition >= fileSize) {
       return -1;
     }
     ByteBuffer cacheView = cachedBuffer.duplicate();
@@ -279,11 +234,5 @@ public class SmallObjectOptimizer implements FormatOptimizer {
     cacheView.limit(cacheView.position() + bytesToRead);
     buffer.put(cacheView);
     return bytesToRead;
-  }
-
-  private static final class SourceMetadataMismatchException extends IOException {
-    SourceMetadataMismatchException(String message) {
-      super(message);
-    }
   }
 }
