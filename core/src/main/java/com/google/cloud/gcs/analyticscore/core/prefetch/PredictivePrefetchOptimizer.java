@@ -27,6 +27,7 @@ import com.google.cloud.gcs.analyticscore.client.PrefetchBufferCache;
 import com.google.cloud.gcs.analyticscore.client.SchemaAccessHistory;
 import com.google.cloud.gcs.analyticscore.client.VectoredSeekableByteChannel;
 import com.google.cloud.gcs.analyticscore.core.optimizer.FormatOptimizer;
+import com.google.cloud.gcs.analyticscore.core.optimizer.GcsFooterOptimizer;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableRangeSet;
 import com.google.common.collect.Range;
@@ -244,7 +245,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     }
     GcsItemId resolvedItemId = resolveItemId(source);
     Optional<ByteBuffer> footer = localFooterSupplier.get();
-    if (!footer.isPresent() && hasPinnedGeneration(resolvedItemId)) {
+    if (!footer.isPresent() && GcsFooterOptimizer.hasPinnedGeneration(resolvedItemId)) {
       footer = cacheManager.getFooter(resolvedItemId);
     }
     if (!footer.isPresent()) {
@@ -284,7 +285,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     }
     GcsItemId resolvedItemId = resolveItemId(source);
     cacheStream =
-        hasPinnedGeneration(resolvedItemId)
+        GcsFooterOptimizer.hasPinnedGeneration(resolvedItemId)
             ? bufferCache.registerStream(resolvedItemId)
             : bufferCache.registerPrivateStream();
     scheduler = new PrefetchScheduler(cacheStream, bufferCache.getMaxSizeBytes(), maxMergeBytes);
@@ -294,14 +295,10 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
   /** Returns the id that names the generation this stream reads, or the opened id if unknown. */
   private GcsItemId resolveItemId(VectoredSeekableByteChannel source) {
     GcsItemInfo itemInfo = source.getItemInfo();
-    if (itemInfo != null && hasPinnedGeneration(itemInfo.getItemId())) {
+    if (itemInfo != null && GcsFooterOptimizer.hasPinnedGeneration(itemInfo.getItemId())) {
       return itemInfo.getItemId();
     }
     return itemId;
-  }
-
-  private static boolean hasPinnedGeneration(GcsItemId id) {
-    return id.getContentGeneration().filter(gen -> gen > 0L).isPresent();
   }
 
   private long resolveFileSize(VectoredSeekableByteChannel source) {

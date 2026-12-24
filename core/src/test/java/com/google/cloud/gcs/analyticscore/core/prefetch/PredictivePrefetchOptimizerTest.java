@@ -77,8 +77,6 @@ class PredictivePrefetchOptimizerTest {
       GcsItemId.builder().setBucketName("bucket").setObjectName("data.parquet").build();
   private static final GcsItemId SECOND_ITEM_ID =
       GcsItemId.builder().setBucketName("bucket").setObjectName("data2.parquet").build();
-  private static final GcsItemId THIRD_ITEM_ID =
-      GcsItemId.builder().setBucketName("bucket").setObjectName("data3.parquet").build();
   private static final GcsItemId GENERATION_ITEM_ID =
       GcsItemId.builder()
           .setBucketName("bucket")
@@ -996,6 +994,7 @@ class PredictivePrefetchOptimizerTest {
             () -> Optional.of(ByteBuffer.wrap(overwrittenBytes)));
     optimizer.onOpen(zeroGenId, countingCacheManager);
     optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
+    assertThat(channel.prefetchedRanges()).isEmpty();
     firstZeroOpt.onOpen(zeroGenId, countingCacheManager);
     secondZeroOpt.onOpen(zeroGenId, countingCacheManager);
     try {
@@ -1011,6 +1010,21 @@ class PredictivePrefetchOptimizerTest {
       firstZeroOpt.onClose();
       secondZeroOpt.onClose();
     }
+  }
+
+  @Test
+  void afterRead_absentGenerationWithEmptyLocalFooter_bypassesSharedFooterCache()
+      throws IOException {
+    accessHistory.recordDataAccess(
+        singleRowGroupLayout.getSchemaFingerprint(), ParquetGoldenFiles.ID_COLUMN);
+    cacheFooter(ITEM_ID, singleRowGroupBytes);
+    AnalyticsCacheManager countingCacheManager = spy(cacheManager);
+    optimizer.onOpen(ITEM_ID, countingCacheManager);
+
+    optimizer.afterRead(singleRowGroupBytes.length - 8L, 8, channel);
+
+    assertThat(channel.prefetchedRanges()).isEmpty();
+    verify(countingCacheManager, never()).getFooter(any(GcsItemId.class));
   }
 
   @Test

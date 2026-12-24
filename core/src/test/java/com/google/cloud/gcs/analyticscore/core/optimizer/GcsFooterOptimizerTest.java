@@ -1018,95 +1018,35 @@ class GcsFooterOptimizerTest {
   }
 
   @Test
-  void read_pinnedCachedFooterLargerThanFileSize_doesNotAdopt() throws IOException {
-    GcsItemInfo smallPinnedInfo =
+  void getLocalFooterBuffer_nonCanonicalSpeculativeTail_returnsEmptyUntilCanonicalFooterLoaded()
+      throws IOException {
+    long largeSize = 2 * GB;
+    GcsItemInfo largeItemInfo =
         GcsItemInfo.builder()
             .setItemId(PINNED_ITEM_ID)
-            .setSize(50)
+            .setSize(largeSize)
             .setContentGeneration(7L)
             .build();
-    optimizer.onOpen(
-        PINNED_FILE_INFO.toBuilder().setItemInfo(smallPinnedInfo).build(), mockCacheManager);
-    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
-        .thenReturn(ByteBuffer.allocate(100));
-
-    int bytesRead = optimizer.read(40, ByteBuffer.allocate(10), realSource);
-
-    assertThat(bytesRead).isEqualTo(0);
-    assertThat(optimizer.getLocalFooterBuffer()).isEmpty();
-    verify(telemetry, never()).recordMetric(eq(Metric.FOOTER_CACHE_HIT), anyLong(), any());
-  }
-
-  @Test
-  void read_pinnedIdWithConflictingResolvedGeneration_throwsIOException() throws IOException {
     optimizer.onOpen(PINNED_ITEM_ID, mockCacheManager);
-    GcsItemId conflictingId =
-        GcsItemId.builder()
-            .setBucketName("b")
-            .setObjectName("test.parquet")
-            .setContentGeneration(9L)
-            .build();
-    GcsItemInfo conflictingInfo =
-        GcsItemInfo.builder()
-            .setItemId(conflictingId)
-            .setSize(-1L)
-            .setContentGeneration(9L)
-            .build();
-    VectoredSeekableByteChannel mockSource = mock(VectoredSeekableByteChannel.class);
-    when(mockSource.getItemInfo()).thenReturn(conflictingInfo);
+    when(mockCacheManager.getFooter(eq(PINNED_ITEM_ID), any()))
+        .thenAnswer(
+            invocation ->
+                invocation
+                    .getArgument(1, AnalyticsCacheManager.FooterLoader.class)
+                    .load(PINNED_ITEM_ID));
+    VectoredSeekableByteChannel mockSource =
+        fakeChannel(largeSize, new AtomicInteger(0), largeItemInfo);
 
-    assertThrows(IOException.class, () -> optimizer.read(992, ByteBuffer.allocate(8), mockSource));
-    verify(mockCacheManager, never()).getFooter(any(), any());
-  }
+    int tailBytesRead = optimizer.read(largeSize - 8, ByteBuffer.allocate(8), mockSource);
 
-  @Test
-  void read_knownFileSizeWithConflictingSourceGeneration_throwsWithoutTouchingCache()
-      throws IOException {
-    optimizer.onOpen(PINNED_FILE_INFO, mockCacheManager);
-    GcsItemId conflictingId =
-        GcsItemId.builder()
-            .setBucketName("b")
-            .setObjectName("test.parquet")
-            .setContentGeneration(9L)
-            .build();
-    // Conflict on itemId generation only (itemInfo contentGeneration unset).
-    GcsItemInfo conflictingInfo =
-        GcsItemInfo.builder().setItemId(conflictingId).setSize(1000).build();
-    VectoredSeekableByteChannel mockSource = mock(VectoredSeekableByteChannel.class);
-    when(mockSource.getItemInfo()).thenReturn(conflictingInfo);
+    assertThat(tailBytesRead).isEqualTo(8);
+    assertThat(optimizer.getLocalFooterBuffer()).isEmpty();
 
-    assertThrows(IOException.class, () -> optimizer.read(992, ByteBuffer.allocate(8), mockSource));
-    verify(mockCacheManager, never()).getFooter(any(), any());
-  }
+    int canonicalBytesRead = optimizer.read(largeSize - 500, ByteBuffer.allocate(16), mockSource);
 
-  @Test
-  void read_knownFileSizeWithLazyConflictingGenerationAfterLoad_throwsWithoutCaching()
-      throws IOException {
-    AnalyticsCacheManager realCacheManager =
-        new AnalyticsCacheManager(GcsCacheOptions.builder().setFooterCacheEnabled(true).build());
-    optimizer.onOpen(PINNED_FILE_INFO, realCacheManager);
-    // Conflict on itemInfo contentGeneration only (itemId generation unset).
-    GcsItemInfo conflictingInfo =
-        GcsItemInfo.builder().setItemId(ITEM_ID).setSize(1000).setContentGeneration(9L).build();
-    VectoredSeekableByteChannel lazyConflictingSource =
-        fakeChannel(testData.length, new AtomicInteger(0), conflictingInfo);
-
-    assertThrows(
-        IOException.class,
-        () -> optimizer.read(992, ByteBuffer.allocate(8), lazyConflictingSource));
-    assertThat(realCacheManager.getFooter(PINNED_ITEM_ID)).isEmpty();
-  }
-
-  @Test
-  void read_negativeSourceSizeAfterSpeculativeRead_returnsZero() throws IOException {
-    optimizer.onOpen(ITEM_ID, mockCacheManager);
-    VectoredSeekableByteChannel mockSource = mock(VectoredSeekableByteChannel.class);
-    when(mockSource.getItemInfo()).thenReturn(null);
-    when(mockSource.read(any(ByteBuffer.class))).thenReturn(-1);
-    when(mockSource.size()).thenReturn(-1L);
-
-    assertThat(optimizer.read(992, ByteBuffer.allocate(8), mockSource)).isEqualTo(0);
-    assertThat(optimizer.read(992, ByteBuffer.allocate(8), mockSource)).isEqualTo(0);
+    assertThat(canonicalBytesRead).isEqualTo(16);
+    assertThat(optimizer.getLocalFooterBuffer()).isPresent();
+    assertThat(optimizer.getLocalFooterBuffer().get().remaining()).isEqualTo(500);
   }
 
   private VectoredSeekableByteChannel lazyMetadataChannel(AtomicInteger dataReadCount)
