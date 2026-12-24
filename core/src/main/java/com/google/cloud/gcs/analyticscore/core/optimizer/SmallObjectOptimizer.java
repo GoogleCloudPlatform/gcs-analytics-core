@@ -131,10 +131,6 @@ public class SmallObjectOptimizer implements FormatOptimizer {
           cacheBypassed = true;
           return 0;
         }
-        if (candidate.limit() != fileSize) {
-          cacheBypassed = true;
-          return 0;
-        }
         localCachedBuffer = candidate.asReadOnlyBuffer();
         telemetry.recordMetric(Metric.SMALL_OBJECT_CACHE_MISS, 1L, Collections.emptyMap());
       } else {
@@ -152,7 +148,7 @@ public class SmallObjectOptimizer implements FormatOptimizer {
           cacheBypassed = true;
           return 0;
         }
-        if (candidate == null || candidate.limit() != fileSize) {
+        if (candidate.limit() != fileSize) {
           cacheBypassed = true;
           return 0;
         }
@@ -190,7 +186,7 @@ public class SmallObjectOptimizer implements FormatOptimizer {
       } catch (IOException e) {
         return ranges; // Cannot satisfy yet
       }
-      if (cachedBuffer == null || cachedBuffer.limit() != fileSize) {
+      if (cachedBuffer.limit() != fileSize) {
         cacheBypassed = true;
         return ranges;
       }

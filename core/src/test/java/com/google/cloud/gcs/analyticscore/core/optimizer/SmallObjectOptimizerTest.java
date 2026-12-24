@@ -344,6 +344,7 @@ class SmallObjectOptimizerTest {
     optimizer.onOpen(FILE_INFO, cacheManager);
     ByteBuffer dst = ByteBuffer.allocate(10);
 
+    assertThat(optimizer.read(-1, dst, realSource)).isEqualTo(-1);
     int bytesReadEof = optimizer.read(100, dst, realSource);
 
     assertThat(bytesReadEof).isEqualTo(-1);
@@ -533,6 +534,49 @@ class SmallObjectOptimizerTest {
 
       assertThat(bytesRead).isEqualTo(10);
       assertThat(dst.array()).isEqualTo(new byte[] {15, 16, 17, 18, 19, 20, 21, 22, 23, 24});
+      assertThat(recordedMetrics)
+          .contains(GcsAnalyticsCoreTelemetryConstants.Metric.SMALL_OBJECT_CACHE_HIT);
+      assertThat(recordedMetrics)
+          .doesNotContain(GcsAnalyticsCoreTelemetryConstants.Metric.SMALL_OBJECT_CACHE_MISS);
+    }
+  }
+
+  @Test
+  void readVectored_warmSharedCache_servesWithoutPriorRead() throws Exception {
+    optimizer.onOpen(FILE_INFO, cacheManager);
+    optimizer.read(0, ByteBuffer.allocate(10), realSource);
+    FakeGcsClientImpl.storage.delete(ITEM_ID.getBucketName(), ITEM_ID.getObjectName().get());
+
+    List<Metric> recordedMetrics = new ArrayList<>();
+    OperationListener listener =
+        new OperationListener() {
+          @Override
+          public void onOperationStart(Operation operation) {}
+
+          @Override
+          public void onOperationEnd(Operation operation, Map<MetricKey, Long> metrics) {
+            for (MetricKey key : metrics.keySet()) {
+              recordedMetrics.add(key.getMetric());
+            }
+          }
+        };
+
+    try (Telemetry hitTelemetry = new Telemetry(ImmutableList.of(listener))) {
+      SmallObjectOptimizer warmOptimizer =
+          new SmallObjectOptimizer(cacheOptions, readOptions, hitTelemetry);
+      warmOptimizer.onOpen(FILE_INFO, cacheManager);
+
+      GcsObjectRange range =
+          GcsObjectRange.builder()
+              .setOffset(15)
+              .setLength(10)
+              .setByteBufferFuture(new CompletableFuture<>())
+              .build();
+      assertThat(warmOptimizer.readVectored(List.of(range), ByteBuffer::allocate)).isEmpty();
+      ByteBuffer result = range.getByteBufferFuture().get();
+      byte[] actual = new byte[10];
+      result.get(actual);
+      assertThat(actual).isEqualTo(new byte[] {15, 16, 17, 18, 19, 20, 21, 22, 23, 24});
       assertThat(recordedMetrics)
           .contains(GcsAnalyticsCoreTelemetryConstants.Metric.SMALL_OBJECT_CACHE_HIT);
       assertThat(recordedMetrics)
@@ -733,8 +777,43 @@ class SmallObjectOptimizerTest {
             .build();
     List<GcsObjectRange> ranges = List.of(range);
     assertThat(optimizer.readVectored(ranges, ByteBuffer::allocate)).isSameInstanceAs(ranges);
-    verify(spyCache, times(2)).getSmallObject(any(), any()); // 1 seed + 1 read mismatch check.
+
+    // Fresh pinned optimizer hitting readVectored first must also bypass on size mismatch.
+    SmallObjectOptimizer vectoredOptimizer =
+        new SmallObjectOptimizer(cacheOptions, readOptions, telemetry);
+    vectoredOptimizer.onOpen(FILE_INFO, spyCache);
+    assertThat(vectoredOptimizer.readVectored(ranges, ByteBuffer::allocate))
+        .isSameInstanceAs(ranges);
+    assertThat(vectoredOptimizer.read(0, ByteBuffer.allocate(10), realSource)).isEqualTo(0);
+
+    verify(spyCache, times(3))
+        .getSmallObject(any(), any()); // 1 seed + 1 read + 1 readVectored mismatch check.
     verify(spyCache, never()).invalidateSmallObject(any());
+  }
+
+  @Test
+  void read_unpinnedSourceMetadataMismatch_bypassesLocally() throws IOException {
+    GcsItemId unpinnedId =
+        GcsItemId.builder().setBucketName("b").setObjectName("test.parquet").build();
+    GcsItemInfo unpinnedInfo = GcsItemInfo.builder().setItemId(unpinnedId).setSize(100).build();
+    GcsFileInfo unpinnedFile = FILE_INFO.toBuilder().setItemInfo(unpinnedInfo).build();
+    GcsItemInfo wrongNameInfo =
+        GcsItemInfo.builder()
+            .setItemId(
+                GcsItemId.builder().setBucketName("b").setObjectName("other.parquet").build())
+            .setSize(100)
+            .build();
+    VectoredSeekableByteChannel mismatchedChannel = inMemoryChannel(wrongNameInfo, new byte[100]);
+    AnalyticsCacheManager spyCache = spy(cacheManager);
+
+    optimizer.onOpen(unpinnedFile, spyCache);
+    assertThat(optimizer.read(0, ByteBuffer.allocate(10), mismatchedChannel)).isEqualTo(0);
+    // Subsequent read must short-circuit via cacheBypassed without reading source.
+    assertThat(
+            optimizer.read(
+                0, ByteBuffer.allocate(10), inMemoryChannel(unpinnedInfo, new byte[100])))
+        .isEqualTo(0);
+    verify(spyCache, never()).getSmallObject(any(), any());
   }
 
   @Test
@@ -753,7 +832,18 @@ class SmallObjectOptimizerTest {
     optimizer.onOpen(FILE_INFO, freshCache);
     assertThat(optimizer.read(0, ByteBuffer.allocate(10), mismatchedChannel)).isEqualTo(0);
 
-    // Cache entry must remain unpopulated after the mismatch.
+    // Same ITEM_ID with mismatched source size must also bypass without populating shared cache.
+    GcsItemInfo wrongSizeInfo =
+        GcsItemInfo.builder().setItemId(ITEM_ID).setSize(50).setContentGeneration(1L).build();
+    SmallObjectOptimizer sizeMismatchOptimizer =
+        new SmallObjectOptimizer(cacheOptions, readOptions, telemetry);
+    sizeMismatchOptimizer.onOpen(FILE_INFO, freshCache);
+    assertThat(
+            sizeMismatchOptimizer.read(
+                0, ByteBuffer.allocate(10), inMemoryChannel(wrongSizeInfo, new byte[50])))
+        .isEqualTo(0);
+
+    // Cache entry must remain unpopulated after both mismatches.
     AtomicInteger loaderCalls = new AtomicInteger(0);
     freshCache.getSmallObject(
         ITEM_ID,
