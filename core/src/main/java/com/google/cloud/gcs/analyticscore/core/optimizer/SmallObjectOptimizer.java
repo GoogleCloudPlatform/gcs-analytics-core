@@ -197,30 +197,6 @@ public class SmallObjectOptimizer implements FormatOptimizer {
       telemetry.recordMetric(Metric.SMALL_OBJECT_CACHE_HIT, ranges.size(), Collections.emptyMap());
     }
     for (GcsObjectRange range : ranges) {
-      if (range.getOffset() < 0) {
-        range
-            .getByteBufferFuture()
-            .completeExceptionally(
-                new EOFException(
-                    String.format(
-                        "Invalid seek offset: position value (%d) must be >= 0 for '%s'",
-                        range.getOffset(), currentItemId)));
-        continue;
-      }
-      if (range.getLength() < 0) {
-        range
-            .getByteBufferFuture()
-            .completeExceptionally(
-                new IllegalArgumentException(
-                    String.format(
-                        "Invalid range length: length value (%d) must be >= 0 for '%s'",
-                        range.getLength(), currentItemId)));
-        continue;
-      }
-      if (range.getLength() == 0) {
-        range.getByteBufferFuture().complete(ByteBuffer.allocate(0));
-        continue;
-      }
       ByteBuffer dest = allocate.apply(range.getLength());
       if (dest == null) {
         range
@@ -230,19 +206,6 @@ public class SmallObjectOptimizer implements FormatOptimizer {
                     String.format("Buffer allocation returned null for range: %s", range)));
         continue;
       }
-      if (dest.remaining() < range.getLength()) {
-        range
-            .getByteBufferFuture()
-            .completeExceptionally(
-                new IllegalArgumentException(
-                    String.format(
-                        "Allocated buffer has %d bytes remaining, but %d bytes are required for"
-                            + " range: %s",
-                        dest.remaining(), range.getLength(), range)));
-        continue;
-      }
-      int startPosition = dest.position();
-      dest.limit(startPosition + range.getLength());
       int bytesRead = serveFromCache(range.getOffset(), dest, cachedBuffer);
       if (bytesRead < range.getLength()) {
         range
@@ -251,8 +214,7 @@ public class SmallObjectOptimizer implements FormatOptimizer {
                 new EOFException(
                     String.format("Error while populating range: %s, unexpected EOF", range)));
       } else {
-        dest.limit(startPosition + bytesRead);
-        dest.position(startPosition);
+        dest.flip();
         range.getByteBufferFuture().complete(dest);
       }
     }

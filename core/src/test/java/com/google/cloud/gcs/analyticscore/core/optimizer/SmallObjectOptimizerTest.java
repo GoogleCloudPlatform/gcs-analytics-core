@@ -47,7 +47,6 @@ import com.google.cloud.gcs.analyticscore.common.telemetry.Telemetry;
 import com.google.cloud.storage.BlobInfo;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import java.io.EOFException;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -885,106 +884,6 @@ class SmallObjectOptimizerTest {
             });
     assertThat(loaderCalls.get()).isEqualTo(0);
     assertThat(cached.limit()).isEqualTo(100);
-  }
-
-  @Test
-  void readVectored_degenerateRangesOnWarmCache_completesEachRangeCleanly() throws Exception {
-    optimizer.onOpen(FILE_INFO, cacheManager);
-    optimizer.read(0, ByteBuffer.allocate(10), realSource);
-
-    GcsObjectRange negOffset =
-        GcsObjectRange.builder()
-            .setOffset(-1)
-            .setLength(10)
-            .setByteBufferFuture(new CompletableFuture<>())
-            .build();
-    GcsObjectRange negLength =
-        GcsObjectRange.builder()
-            .setOffset(0)
-            .setLength(-5)
-            .setByteBufferFuture(new CompletableFuture<>())
-            .build();
-    GcsObjectRange zeroLengthAtEof =
-        GcsObjectRange.builder()
-            .setOffset(100)
-            .setLength(0)
-            .setByteBufferFuture(new CompletableFuture<>())
-            .build();
-    GcsObjectRange validRange =
-        GcsObjectRange.builder()
-            .setOffset(10)
-            .setLength(4)
-            .setByteBufferFuture(new CompletableFuture<>())
-            .build();
-
-    AtomicInteger allocatorCalls = new AtomicInteger(0);
-    assertThat(
-            optimizer.readVectored(
-                List.of(negOffset, negLength, zeroLengthAtEof, validRange),
-                size -> {
-                  allocatorCalls.incrementAndGet();
-                  return ByteBuffer.allocate(size);
-                }))
-        .isEmpty();
-
-    assertThat(allocatorCalls.get()).isEqualTo(1); // Only validRange invokes allocator.
-    assertThat(
-            assertThrows(ExecutionException.class, () -> negOffset.getByteBufferFuture().get())
-                .getCause())
-        .isInstanceOf(EOFException.class);
-    assertThat(
-            assertThrows(ExecutionException.class, () -> negLength.getByteBufferFuture().get())
-                .getCause())
-        .isInstanceOf(IllegalArgumentException.class);
-    assertThat(zeroLengthAtEof.getByteBufferFuture().get().remaining()).isEqualTo(0);
-    byte[] validBytes = new byte[4];
-    validRange.getByteBufferFuture().get().get(validBytes);
-    assertThat(validBytes).isEqualTo(new byte[] {10, 11, 12, 13});
-  }
-
-  @Test
-  void readVectored_pooledBufferWithNonZeroPositionAndOversizedLimit_preservesBounds()
-      throws Exception {
-    optimizer.onOpen(FILE_INFO, cacheManager);
-    optimizer.read(0, ByteBuffer.allocate(10), realSource);
-
-    GcsObjectRange range =
-        GcsObjectRange.builder()
-            .setOffset(10)
-            .setLength(4)
-            .setByteBufferFuture(new CompletableFuture<>())
-            .build();
-    byte[] backing = new byte[16];
-    Arrays.fill(backing, (byte) 0x55);
-    ByteBuffer pooled = ByteBuffer.wrap(backing);
-    pooled.position(2);
-    pooled.limit(10);
-
-    assertThat(optimizer.readVectored(List.of(range), size -> pooled)).isEmpty();
-
-    ByteBuffer result = range.getByteBufferFuture().get();
-    assertThat(result).isSameInstanceAs(pooled);
-    assertThat(result.position()).isEqualTo(2);
-    assertThat(result.limit()).isEqualTo(6);
-    byte[] read = new byte[4];
-    result.get(read);
-    assertThat(read).isEqualTo(new byte[] {10, 11, 12, 13});
-    assertThat(backing[0]).isEqualTo((byte) 0x55);
-    assertThat(backing[1]).isEqualTo((byte) 0x55);
-    assertThat(backing[6]).isEqualTo((byte) 0x55);
-
-    GcsObjectRange undersizedRange =
-        GcsObjectRange.builder()
-            .setOffset(10)
-            .setLength(4)
-            .setByteBufferFuture(new CompletableFuture<>())
-            .build();
-    assertThat(
-            optimizer.readVectored(List.of(undersizedRange), size -> ByteBuffer.allocate(size - 1)))
-        .isEmpty();
-    ExecutionException undersizedEx =
-        assertThrows(ExecutionException.class, () -> undersizedRange.getByteBufferFuture().get());
-    assertThat(undersizedEx.getCause()).isInstanceOf(IllegalArgumentException.class);
   }
 
   private static VectoredSeekableByteChannel inMemoryChannel(GcsItemInfo info, byte[] data)
