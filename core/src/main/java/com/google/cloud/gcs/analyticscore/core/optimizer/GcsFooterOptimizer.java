@@ -31,10 +31,19 @@ import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 
-/** A {@link FormatOptimizer} that caches and serves GCS object footers (e.g., for Parquet). */
+/**
+ * A {@link FormatOptimizer} that prefetches and serves GCS object footers (e.g., for Parquet).
+ *
+ * <p>Cross-stream caching in {@link AnalyticsCacheManager} requires a positive {@link
+ * GcsItemId#getContentGeneration()} pinned when the stream is opened. Streams opened without a
+ * positive content generation keep their prefetched footer local to the stream.
+ *
+ * <p>This class is for internal use by the library and can change without notice.
+ */
 public class GcsFooterOptimizer implements FormatOptimizer {
 
   private static final int LARGE_FILE_SIZE_THRESHOLD = 1024 * 1024 * 1024; // 1 GB
@@ -82,6 +91,30 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     this.prefetchSize = calculatePrefetchSize(fileSize, readOptions);
   }
 
+  /**
+   * Returns a read-only view of the canonical footer buffer buffered by this stream, anchored at
+   * the end of the object, or empty if no canonical footer buffer has been loaded yet.
+   *
+   * <p>This method is for internal use by the library and can change without notice.
+   */
+  public Optional<ByteBuffer> getLocalFooterBuffer() {
+    if (localFooterBuffer == null || localFooterBuffer.limit() < prefetchSize) {
+      return Optional.empty();
+    }
+    ByteBuffer view = localFooterBuffer.asReadOnlyBuffer();
+    view.position(0);
+    return Optional.of(view);
+  }
+
+  /**
+   * Returns whether {@code itemId} carries a positive pinned content generation.
+   *
+   * <p>This method is for internal use by the library and can change without notice.
+   */
+  public static boolean hasPinnedGeneration(GcsItemId itemId) {
+    return itemId != null && itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent();
+  }
+
   @Override
   public int read(long position, ByteBuffer dst, VectoredSeekableByteChannel source)
       throws IOException {
@@ -107,6 +140,11 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     if (bufferCovers(position)) {
       // If we already fetched it locally for this stream, it's a guaranteed hit
       telemetry.recordMetric(Metric.FOOTER_PREFETCH_HIT, 1L, Collections.emptyMap());
+      return serveFromBuffer(position, dst);
+    }
+
+    if (!hasPinnedGeneration(gcsItemId)) {
+      adoptFooterBuffer(loadFooter(source));
       return serveFromBuffer(position, dst);
     }
 
@@ -185,9 +223,9 @@ public class GcsFooterOptimizer implements FormatOptimizer {
   }
 
   private ByteBuffer shareFooterIfGenerationKnown(ByteBuffer canonicalFooter) throws IOException {
-    // Without a generation the cache key is the bare object name and could serve a stale footer
-    // to a later generation of the same object, so keep the footer local to this stream.
-    if (gcsItemId.getContentGeneration().isEmpty()) {
+    // Without a pinned positive generation, the cache key is unversioned and could serve a stale
+    // footer after the object is replaced, so keep the footer local to this stream.
+    if (!hasPinnedGeneration(gcsItemId)) {
       return canonicalFooter;
     }
     return cacheManager.getFooter(gcsItemId, itemId -> canonicalFooter);
@@ -316,9 +354,9 @@ public class GcsFooterOptimizer implements FormatOptimizer {
     }
     fileSize = itemInfo.getSize();
     prefetchSize = calculatePrefetchSize(fileSize, readOptions);
-    if (itemInfo.getItemId().getContentGeneration().isPresent()) {
-      this.gcsItemId = itemInfo.getItemId();
-    }
+    // Keep gcsItemId as opened (unlike PredictivePrefetchOptimizer.resolveItemId) so bytes from
+    // an earlier speculative read are not cached under a generation learned later from
+    // source.size() or a fallback metadata lookup.
   }
 
   @VisibleForTesting

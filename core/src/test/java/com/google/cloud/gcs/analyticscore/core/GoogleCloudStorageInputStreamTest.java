@@ -912,6 +912,62 @@ class GoogleCloudStorageInputStreamTest {
   }
 
   @Test
+  void read_warmParquetFileWithUnpinnedFileInfo_prefetchesWithoutSharingFooterCache()
+      throws IOException {
+    byte[] firstFileBytes = readResource("/parquet/single_row_group.parquet");
+    byte[] secondFileBytes = readResource("/parquet/dictionary_fallback.parquet");
+    GcsItemId firstFileId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("first.parquet").build();
+    GcsItemId secondFileId =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("second.parquet").build();
+    GcsFileInfo firstUnpinnedInfo =
+        GcsFileInfo.builder()
+            .setItemInfo(
+                GcsItemInfo.builder().setItemId(firstFileId).setSize(firstFileBytes.length).build())
+            .setUri(URI.create("gs://test-bucket/first.parquet"))
+            .setAttributes(ImmutableMap.of())
+            .build();
+    GcsFileInfo secondUnpinnedInfo =
+        GcsFileInfo.builder()
+            .setItemInfo(
+                GcsItemInfo.builder()
+                    .setItemId(secondFileId)
+                    .setSize(secondFileBytes.length)
+                    .build())
+            .setUri(URI.create("gs://test-bucket/second.parquet"))
+            .setAttributes(ImmutableMap.of())
+            .build();
+    RecordingOperationListener listener = new RecordingOperationListener();
+
+    try (GcsFileSystem prefetchFs =
+        HermeticGcsFileSystem.create(
+            ImmutableMap.of(firstFileId, firstFileBytes, secondFileId, secondFileBytes),
+            prefetchEnabledOptions(listener))) {
+      try (GoogleCloudStorageInputStream firstStream =
+          GoogleCloudStorageInputStream.create(prefetchFs, firstUnpinnedInfo)) {
+        readFooterThenColumns(firstStream, firstFileBytes.length);
+      }
+      byte[] secondReadBytes;
+      try (GoogleCloudStorageInputStream secondStream =
+          GoogleCloudStorageInputStream.create(prefetchFs, secondUnpinnedInfo)) {
+        secondReadBytes = readFooterThenColumns(secondStream, secondFileBytes.length);
+      }
+
+      assertThat(secondReadBytes)
+          .isEqualTo(
+              Arrays.copyOfRange(
+                  secondFileBytes,
+                  PARQUET_MAGIC_BYTES,
+                  secondFileBytes.length - PARQUET_TRAILER_BYTES));
+      assertThat(prefetchFs.getCacheManager().getFooter(firstFileId)).isEmpty();
+      assertThat(prefetchFs.getCacheManager().getFooter(secondFileId)).isEmpty();
+    }
+
+    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.PREFETCH_CACHE_HIT))
+        .isGreaterThan(0L);
+  }
+
+  @Test
   void readFully_withinDictionaryPageOnWarmParquetFile_doesNotDisablePrefetchForSchema()
       throws IOException {
     byte[] firstFileBytes = readResource("/parquet/single_row_group.parquet");
