@@ -50,6 +50,7 @@ public abstract class GcsClientOptions {
   private static final String UNIVERSE_DOMAIN_KEY = "universe-domain";
   private static final String USER_AGENT_KEY = "user-agent";
   static final String PROJECT_ID_KEY = "project-id";
+  static final String USER_PROJECT_KEY = "user-project";
   private static final String CLIENT_PROTOCOL_KEY = "client.protocol";
 
   private static final String UPLOAD_CHUNK_SIZE_KEY = "channel.write.chunk-size-bytes";
@@ -108,6 +109,22 @@ public abstract class GcsClientOptions {
   }
 
   public abstract Optional<String> getProjectId();
+
+  /**
+   * Returns the project that Cloud Storage bills for requests to Requester Pays buckets and charges
+   * for request quota.
+   *
+   * <p>The client sets this project as the quota project of the Cloud Storage client and adds it as
+   * the {@code userProject} of client-level requests (object and bucket metadata lookups, bucket
+   * creation and deletion, listings, moves, and object deletes). It replaces a quota project that
+   * the credentials carry.
+   *
+   * <p>A user project set on {@link GcsReadOptions} or {@link GcsWriteOptions} applies only to read
+   * or write channels (and to {@link GcsClient#createEmptyObject(GcsItemId)} writes via write
+   * options) and takes precedence over this project on those channels. It is not used for listing,
+   * move, delete, or standalone metadata requests.
+   */
+  public abstract Optional<String> getUserProject();
 
   public abstract Optional<String> getClientLibToken();
 
@@ -206,6 +223,8 @@ public abstract class GcsClientOptions {
     if (analyticsCoreOptions.containsKey(prefix + PROJECT_ID_KEY)) {
       optionsBuilder.setProjectId(analyticsCoreOptions.get(prefix + PROJECT_ID_KEY));
     }
+    ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + USER_PROJECT_KEY)
+        .ifPresent(optionsBuilder::setUserProject);
     if (analyticsCoreOptions.containsKey(prefix + CLIENT_LIB_TOKEN_KEY)) {
       optionsBuilder.setClientLibToken(analyticsCoreOptions.get(prefix + CLIENT_LIB_TOKEN_KEY));
     }
@@ -255,10 +274,16 @@ public abstract class GcsClientOptions {
         .map(val -> ConfigurationUtil.safeParseInteger(prefix + MAX_REQUESTS_PER_BATCH_KEY, val))
         .ifPresent(optionsBuilder::setMaxRequestsPerBatch);
 
+    // The user-project key sets the client-level project, which GcsClientImpl applies to each
+    // request. The read and write options hold a user project only when a caller sets one in code.
     optionsBuilder.setGcsReadOptions(
-        GcsReadOptions.createFromOptions(analyticsCoreOptions, prefix));
+        GcsReadOptions.createFromOptions(analyticsCoreOptions, prefix).toBuilder()
+            .setUserProjectId(Optional.empty())
+            .build());
     optionsBuilder.setGcsWriteOptions(
-        GcsWriteOptions.createFromOptions(analyticsCoreOptions, prefix));
+        GcsWriteOptions.createFromOptions(analyticsCoreOptions, prefix).toBuilder()
+            .setUserProject(Optional.empty())
+            .build());
     optionsBuilder.setGcsRetryOptions(
         GcsRetryOptions.createFromOptions(analyticsCoreOptions, prefix));
 
@@ -270,6 +295,16 @@ public abstract class GcsClientOptions {
   public abstract static class Builder {
 
     public abstract Builder setProjectId(String projectId);
+
+    /**
+     * Sets the project that Cloud Storage bills for requests to Requester Pays buckets and charges
+     * for request quota. See {@link GcsClientOptions#getUserProject()}.
+     *
+     * <p>{@link #build()} trims surrounding whitespace and treats a blank value as unset.
+     */
+    public abstract Builder setUserProject(String userProject);
+
+    abstract Builder setUserProject(Optional<String> userProject);
 
     public abstract Builder setClientLibToken(String clientLibToken);
 
@@ -324,6 +359,11 @@ public abstract class GcsClientOptions {
 
     public GcsClientOptions build() {
       GcsClientOptions options = autoBuild();
+      Optional<String> userProject =
+          ConfigurationUtil.trimToOptional(options.getUserProject().orElse(null));
+      if (!userProject.equals(options.getUserProject())) {
+        options = options.toBuilder().setUserProject(userProject).autoBuild();
+      }
       checkArgument(
           !options.getGcsWriteOptions().isBidiWriteEnabled()
               || options.getProtocol() == Protocol.BIDI,

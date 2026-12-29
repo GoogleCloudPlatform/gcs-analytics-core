@@ -142,7 +142,15 @@ public abstract class GcsWriteOptions {
 
     public abstract Builder setKmsKeyName(String key);
 
+    /**
+     * Sets the project billed for Requester Pays writes on this channel.
+     *
+     * <p>Surrounding whitespace is trimmed and a blank value is treated as unset by {@link
+     * #build()}.
+     */
     public abstract Builder setUserProject(String project);
+
+    abstract Builder setUserProject(Optional<String> project);
 
     public abstract Builder setEncryptionKey(String key);
 
@@ -164,6 +172,11 @@ public abstract class GcsWriteOptions {
 
     public GcsWriteOptions build() {
       GcsWriteOptions options = autoBuild();
+      Optional<String> userProject =
+          ConfigurationUtil.trimToOptional(options.getUserProject().orElse(null));
+      if (!userProject.equals(options.getUserProject())) {
+        options = options.toBuilder().setUserProject(userProject).autoBuild();
+      }
       if (!options.getMetadata().isEmpty()) {
         boolean hasContentEncoding =
             options.getMetadata().keySet().stream()
