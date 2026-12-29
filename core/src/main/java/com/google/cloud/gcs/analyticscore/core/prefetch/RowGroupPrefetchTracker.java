@@ -62,10 +62,13 @@ import javax.annotation.Nullable;
  * holds data pages. Some readers fetch a fixed-size tail of the file to get the footer, and that
  * does not show which columns they need.
  *
- * <p>A reader may open one stream for the footer and another for the data of the same file. The
- * footer-only stream records a footer rejection, and the data stream replaces it on its first data
- * read. Until then the file counts as rejected, so many footer-only streams at the same time can
- * still close the footer gate for a while.
+ * <p>A reader may open one stream for the footer and another for the data of the same file. Both
+ * two-stream footer sharing and filter-outcome tracking in {@link SchemaAccessHistory} require a
+ * positive {@code contentGeneration} on the opened stream: the footer-only stream records a footer
+ * rejection, and the data stream replaces it on its first data read. Until then the file counts as
+ * rejected, so many footer-only streams at the same time can still close the footer gate for a
+ * while. Streams opened without a positive {@code contentGeneration} do not record filter outcomes
+ * in {@link SchemaAccessHistory}, so they neither close nor reopen either gate.
  */
 final class RowGroupPrefetchTracker {
 
@@ -99,6 +102,7 @@ final class RowGroupPrefetchTracker {
   private final RangeCoverageChecker rangeCoverageChecker;
   private final RangeScheduler rangeScheduler;
   private final RangeDiscarder rangeDiscarder;
+  private final boolean recordOutcomes;
   private final RowGroupReadState readState = new RowGroupReadState();
   private final Set<Integer> attemptedRowGroups = new HashSet<>();
   // Row groups that already have a confirmed prefetch (single-buffer path) or are claimed for
@@ -121,6 +125,24 @@ final class RowGroupPrefetchTracker {
       RangeCoverageChecker rangeCoverageChecker,
       RangeScheduler rangeScheduler,
       RangeDiscarder rangeDiscarder) {
+    this(
+        layout,
+        itemId,
+        accessHistory,
+        rangeCoverageChecker,
+        rangeScheduler,
+        rangeDiscarder,
+        /* recordOutcomes= */ true);
+  }
+
+  RowGroupPrefetchTracker(
+      ParquetFileLayout layout,
+      GcsItemId itemId,
+      SchemaAccessHistory accessHistory,
+      RangeCoverageChecker rangeCoverageChecker,
+      RangeScheduler rangeScheduler,
+      RangeDiscarder rangeDiscarder,
+      boolean recordOutcomes) {
     this.layout = checkNotNull(layout, "layout cannot be null");
     this.itemId = checkNotNull(itemId, "itemId cannot be null");
     this.accessHistory = checkNotNull(accessHistory, "accessHistory cannot be null");
@@ -128,6 +150,7 @@ final class RowGroupPrefetchTracker {
         checkNotNull(rangeCoverageChecker, "rangeCoverageChecker cannot be null");
     this.rangeScheduler = checkNotNull(rangeScheduler, "rangeScheduler cannot be null");
     this.rangeDiscarder = checkNotNull(rangeDiscarder, "rangeDiscarder cannot be null");
+    this.recordOutcomes = recordOutcomes;
   }
 
   /**
@@ -400,7 +423,7 @@ final class RowGroupPrefetchTracker {
   }
 
   private void recordOutcomeOnce(SchemaAccessHistory.FileFilterOutcome outcome) {
-    if (outcomeRecorded) {
+    if (!recordOutcomes || outcomeRecorded) {
       return;
     }
     outcomeRecorded = true;

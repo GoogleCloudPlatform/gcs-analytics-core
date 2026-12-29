@@ -27,6 +27,7 @@ import com.google.cloud.gcs.analyticscore.client.PrefetchBufferCache;
 import com.google.cloud.gcs.analyticscore.client.SchemaAccessHistory;
 import com.google.cloud.gcs.analyticscore.client.VectoredSeekableByteChannel;
 import com.google.cloud.gcs.analyticscore.core.optimizer.FormatOptimizer;
+import com.google.cloud.gcs.analyticscore.core.optimizer.GcsFooterOptimizer;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableRangeSet;
 import com.google.common.collect.Range;
@@ -42,6 +43,7 @@ import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.IntFunction;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -50,8 +52,12 @@ import org.slf4j.LoggerFactory;
  * A {@link FormatOptimizer} that learns read columns per Parquet schema and prefetches dictionary
  * and data ranges on footer, dictionary and data reads.
  *
- * <p>Footer I/O is owned by {@code GcsFooterOptimizer}; this optimizer reads the cached footer from
- * {@link AnalyticsCacheManager}.
+ * <p>Footer I/O is owned by {@code GcsFooterOptimizer}; this optimizer reads the stream-local
+ * footer when available and falls back to {@link AnalyticsCacheManager}.
+ *
+ * <p>Two-stream and positional-footer predictive prefetch require a positive {@code
+ * contentGeneration} on the opened {@link GcsItemId}. Streams opened without one keep prefetching
+ * single-stream local and do not record filter outcomes in {@link SchemaAccessHistory}.
  *
  * <p>This class is for internal use by the library and can change without notice. Instances are
  * bound to a single stream and are not thread-safe. Two callbacks can also run on another thread:
@@ -68,6 +74,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
   private final PrefetchBufferCache bufferCache;
   private final SchemaAccessHistory accessHistory;
   private final long maxMergeBytes;
+  private final Supplier<Optional<ByteBuffer>> localFooterSupplier;
 
   private GcsItemId itemId;
   private AnalyticsCacheManager cacheManager;
@@ -98,9 +105,23 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
    */
   public PredictivePrefetchOptimizer(
       PrefetchBufferCache bufferCache, SchemaAccessHistory accessHistory, long maxMergeBytes) {
+    this(bufferCache, accessHistory, maxMergeBytes, Optional::empty);
+  }
+
+  /**
+   * Creates an optimizer that checks {@code localFooterSupplier} for the current stream's footer
+   * before falling back to {@link AnalyticsCacheManager}.
+   */
+  public PredictivePrefetchOptimizer(
+      PrefetchBufferCache bufferCache,
+      SchemaAccessHistory accessHistory,
+      long maxMergeBytes,
+      Supplier<Optional<ByteBuffer>> localFooterSupplier) {
     this.bufferCache = checkNotNull(bufferCache, "bufferCache cannot be null");
     this.accessHistory = checkNotNull(accessHistory, "accessHistory cannot be null");
     this.maxMergeBytes = maxMergeBytes;
+    this.localFooterSupplier =
+        checkNotNull(localFooterSupplier, "localFooterSupplier cannot be null");
   }
 
   @Override
@@ -230,19 +251,26 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
   }
 
   /**
-   * Loads the layout from the cached footer, if one is cached by now. The lookup runs after each
-   * single-buffer read and on each vectored read. It stops when the footer is found, or after the
-   * first single-buffer read of the file trailer, whether or not a footer was cached by then: every
-   * Parquet reader reads the trailer, and the footer optimizer caches the footer no later than on
-   * that read. A vectored read does not go through the footer optimizer, so it never stops the
-   * lookup.
+   * Loads the layout from the stream-local footer buffer first, falling back to the shared footer
+   * cache only when the resolved {@link GcsItemId} carries a positive content generation.
+   * Two-stream and positional-footer predictive prefetch require a positive {@code
+   * contentGeneration} on the opened {@link GcsItemId}; streams opened without one keep prefetching
+   * single-stream local and do not record filter outcomes in {@link SchemaAccessHistory}. The
+   * lookup runs after each single-buffer read and on each vectored read. It stops when the footer
+   * is found, or after the first single-buffer read of the file trailer, whether or not a footer
+   * was available by then: every Parquet reader reads the trailer, and the footer optimizer loads
+   * the footer no later than on that read. A vectored read does not go through the footer
+   * optimizer, so it never stops the lookup.
    */
   private void ensureTrackerLoaded(VectoredSeekableByteChannel source, boolean readsFileTrailer) {
     if (footerLookupDone) {
       return;
     }
     GcsItemId resolvedItemId = resolveItemId(source);
-    Optional<ByteBuffer> footer = cacheManager.getFooter(resolvedItemId);
+    Optional<ByteBuffer> footer = localFooterSupplier.get();
+    if (!footer.isPresent() && GcsFooterOptimizer.hasPinnedGeneration(resolvedItemId)) {
+      footer = cacheManager.getFooter(resolvedItemId);
+    }
     if (!footer.isPresent()) {
       footerLookupDone = readsFileTrailer;
       return;
@@ -261,7 +289,8 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
               accessHistory,
               cacheStream::isCovered,
               ranges -> scheduleRanges(source, ranges),
-              this::discardRangesStartingIn);
+              this::discardRangesStartingIn,
+              GcsFooterOptimizer.hasPinnedGeneration(this.itemId));
     }
   }
 
@@ -281,7 +310,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
     }
     GcsItemId resolvedItemId = resolveItemId(source);
     cacheStream =
-        resolvedItemId.getContentGeneration().isPresent()
+        GcsFooterOptimizer.hasPinnedGeneration(resolvedItemId)
             ? bufferCache.registerStream(resolvedItemId)
             : bufferCache.registerPrivateStream();
     scheduler = new PrefetchScheduler(cacheStream, bufferCache.getMaxSizeBytes(), maxMergeBytes);
@@ -291,7 +320,7 @@ public final class PredictivePrefetchOptimizer implements FormatOptimizer {
   /** Returns the id that names the generation this stream reads, or the opened id if unknown. */
   private GcsItemId resolveItemId(VectoredSeekableByteChannel source) {
     GcsItemInfo itemInfo = source.getItemInfo();
-    if (itemInfo != null && itemInfo.getItemId().getContentGeneration().isPresent()) {
+    if (itemInfo != null && GcsFooterOptimizer.hasPinnedGeneration(itemInfo.getItemId())) {
       return itemInfo.getItemId();
     }
     return itemId;

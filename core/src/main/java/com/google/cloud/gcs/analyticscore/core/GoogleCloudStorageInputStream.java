@@ -35,6 +35,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.IntFunction;
+import java.util.function.Supplier;
 import javax.annotation.Nonnull;
 
 /** This is a seekable input stream for GCS objects. It is backed by a GcsFileSystem instance. */
@@ -320,9 +321,8 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
       throws IOException {
     GcsReadOptions readOptions =
         gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions();
-    Optional<PredictivePrefetchOptimizer> prefetchOptimizer =
-        createPrefetchOptimizer(gcsFileSystem.getCacheManager(), readOptions);
-    return openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, prefetchOptimizer);
+    return openReadChannel(
+        gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, /* enablePrefetch= */ true);
   }
 
   /**
@@ -335,7 +335,8 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
       throws IOException {
     GcsReadOptions readOptions =
         gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions();
-    return openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, Optional.empty());
+    return openReadChannel(
+        gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, /* enablePrefetch= */ false);
   }
 
   private static VectoredSeekableByteChannel openReadChannel(
@@ -343,7 +344,7 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
       GcsItemId gcsItemId,
       GcsFileInfo gcsFileInfo,
       GcsReadOptions readOptions,
-      Optional<PredictivePrefetchOptimizer> prefetchOptimizer)
+      boolean enablePrefetch)
       throws IOException {
     return gcsFileSystem
         .getTelemetry()
@@ -352,6 +353,8 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
             Metric.OPEN_DURATION,
             COMMON_ATTRIBUTES,
             recorder -> {
+              GcsFooterOptimizer footerOptimizer =
+                  new GcsFooterOptimizer(readOptions, gcsFileSystem.getTelemetry());
               SmartReadChannel.Builder channelBuilder =
                   SmartReadChannel.builder()
                       .setItemId(gcsItemId)
@@ -362,10 +365,15 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
                               gcsFileSystem.getFileSystemOptions().getGcsCacheOptions(),
                               readOptions,
                               gcsFileSystem.getTelemetry()))
-                      .addOptimizer(
-                          new GcsFooterOptimizer(readOptions, gcsFileSystem.getTelemetry()));
+                      .addOptimizer(footerOptimizer);
               // Runs after the footer optimizer, so footer reads it serves are not prefetch misses.
-              prefetchOptimizer.ifPresent(channelBuilder::addOptimizer);
+              if (enablePrefetch) {
+                createPrefetchOptimizer(
+                        gcsFileSystem.getCacheManager(),
+                        readOptions,
+                        footerOptimizer::getLocalFooterBuffer)
+                    .ifPresent(channelBuilder::addOptimizer);
+              }
               VectoredSeekableByteChannel rawChannel =
                   gcsFileInfo != null
                       ? gcsFileSystem.open(gcsFileInfo, readOptions)
@@ -375,7 +383,9 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
   }
 
   private static Optional<PredictivePrefetchOptimizer> createPrefetchOptimizer(
-      AnalyticsCacheManager cacheManager, GcsReadOptions readOptions) {
+      AnalyticsCacheManager cacheManager,
+      GcsReadOptions readOptions,
+      Supplier<Optional<ByteBuffer>> localFooterSupplier) {
     long maxMergeBytes = readOptions.getGcsVectoredReadOptions().getMaxMergeSize();
     return cacheManager
         .getPrefetchBufferCache()
@@ -386,6 +396,6 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
                     .map(
                         accessHistory ->
                             new PredictivePrefetchOptimizer(
-                                bufferCache, accessHistory, maxMergeBytes)));
+                                bufferCache, accessHistory, maxMergeBytes, localFooterSupplier)));
   }
 }
