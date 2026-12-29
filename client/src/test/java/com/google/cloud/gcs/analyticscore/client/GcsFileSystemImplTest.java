@@ -52,6 +52,7 @@ import com.google.cloud.gcs.analyticscore.common.RedactedString;
 import com.google.cloud.gcs.analyticscore.common.telemetry.CustomTelemetryOptions;
 import com.google.cloud.gcs.analyticscore.common.telemetry.LoggingTelemetryOptions;
 import com.google.cloud.gcs.analyticscore.common.telemetry.LoggingTelemetryReporter;
+import com.google.cloud.gcs.analyticscore.common.telemetry.MetricKey;
 import com.google.cloud.gcs.analyticscore.common.telemetry.OpenTelemetryOptions;
 import com.google.cloud.gcs.analyticscore.common.telemetry.OpenTelemetryReporter;
 import com.google.cloud.gcs.analyticscore.common.telemetry.Operation;
@@ -97,9 +98,11 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -1888,6 +1891,46 @@ class GcsFileSystemImplTest {
     order.verify(failingCacheManager).invalidateAll();
     order.verify(failingCloseClient).close();
     order.verify(failingTelemetry).close();
+  }
+
+  @Test
+  void constructor_whenListenerStartErrorsAndCloseThrows_suppressesCloseFailure() {
+    AssertionError startFailure = new AssertionError("listener start failed");
+    IllegalStateException closeFailure = new IllegalStateException("telemetry close failed");
+    ThrowingOperationListener listener = new ThrowingOperationListener(startFailure, closeFailure);
+    GcsFileSystemOptions options =
+        testOptionsBuilder()
+            .setAnalyticsCoreTelemetryOptions(customTelemetryOptions(listener))
+            .build();
+
+    AssertionError thrown =
+        assertThrows(
+            AssertionError.class,
+            () -> new GcsFileSystemImpl(NoCredentials.getInstance(), options));
+
+    assertThat(thrown).isSameInstanceAs(startFailure);
+    assertThat(thrown.getSuppressed()).asList().containsExactly(closeFailure);
+    assertThat(listener.closeCalls.get()).isEqualTo(1);
+  }
+
+  @Test
+  void close_whenClientAndTelemetryThrowSameInstance_rethrowsItWithoutSelfSuppression() {
+    IllegalStateException sharedFailure = new IllegalStateException("shared close failed");
+    ThrowingOperationListener listener = new ThrowingOperationListener(null, sharedFailure);
+    GcsFileSystemOptions options =
+        testOptionsBuilder()
+            .setAnalyticsCoreTelemetryOptions(customTelemetryOptions(listener))
+            .build();
+    GcsClient failingCloseClient = mock(GcsClient.class);
+    doThrow(sharedFailure).when(failingCloseClient).close();
+    GcsFileSystemImpl fileSystem = new GcsFileSystemImpl(failingCloseClient, options);
+
+    IllegalStateException thrown = assertThrows(IllegalStateException.class, fileSystem::close);
+
+    assertThat(thrown).isSameInstanceAs(sharedFailure);
+    assertThat(thrown.getSuppressed()).isEmpty();
+    assertThat(listener.closeCalls.get()).isEqualTo(1);
+    verify(failingCloseClient).close();
   }
 
   @Test
@@ -4456,5 +4499,42 @@ class GcsFileSystemImplTest {
         .setLength(length)
         .setByteBufferFuture(new CompletableFuture<>())
         .build();
+  }
+
+  private static TelemetryOptions customTelemetryOptions(OperationListener listener) {
+    return TelemetryOptions.builder()
+        .setCustomTelemetryOptions(
+            CustomTelemetryOptions.builder()
+                .setOperationListeners(ImmutableList.of(listener))
+                .build())
+        .build();
+  }
+
+  private static final class ThrowingOperationListener implements OperationListener {
+    @Nullable private final AssertionError startFailure;
+    private final RuntimeException closeFailure;
+    private final AtomicInteger closeCalls = new AtomicInteger();
+
+    private ThrowingOperationListener(
+        @Nullable AssertionError startFailure, RuntimeException closeFailure) {
+      this.startFailure = startFailure;
+      this.closeFailure = closeFailure;
+    }
+
+    @Override
+    public void onOperationStart(Operation operation) {
+      if (startFailure != null) {
+        throw startFailure;
+      }
+    }
+
+    @Override
+    public void onOperationEnd(Operation operation, Map<MetricKey, Long> metrics) {}
+
+    @Override
+    public void close() {
+      closeCalls.incrementAndGet();
+      throw closeFailure;
+    }
   }
 }
