@@ -308,6 +308,11 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
   @Override
   public void prefetchVectored(List<GcsObjectRange> ranges, IntFunction<ByteBuffer> allocate)
       throws IOException {
+    if (!isOpen()) {
+      ClosedChannelException closedException = new ClosedChannelException();
+      completeRangesExceptionally(ranges, closedException);
+      throw closedException;
+    }
     submitVectoredRanges(ranges, allocate, /* prefetch= */ true);
   }
 
@@ -344,7 +349,8 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
         buildCombinedRanges(pendingRanges, prefetch, vectoredReadOptions);
 
     for (GcsObjectCombinedRange combinedRange : combinedRanges) {
-      CombinedRangeReadTask task = new CombinedRangeReadTask(combinedRange, allocate, operation);
+      CombinedRangeReadTask task =
+          new CombinedRangeReadTask(combinedRange, allocate, operation, prefetch);
       try {
         submitCombinedRangeTask(executorService, task, combinedRange, prefetch);
       } catch (RejectedExecutionException e) {
@@ -487,6 +493,12 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     }
   }
 
+  static void completeRangesExceptionally(List<GcsObjectRange> ranges, Throwable failure) {
+    for (GcsObjectRange range : ranges) {
+      range.getByteBufferFuture().completeExceptionally(failure);
+    }
+  }
+
   private void completeWithException(GcsObjectCombinedRange combinedObjectRange, Throwable e) {
     for (GcsObjectRange child : combinedObjectRange.getUnderlyingRanges()) {
       if (child.getByteBufferFuture().isDone()) {
@@ -608,18 +620,26 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
     private final GcsObjectCombinedRange combinedRange;
     private final IntFunction<ByteBuffer> allocate;
     private final Operation operation;
+    private final boolean prefetch;
 
     CombinedRangeReadTask(
         GcsObjectCombinedRange combinedRange,
         IntFunction<ByteBuffer> allocate,
-        Operation operation) {
+        Operation operation,
+        boolean prefetch) {
       this.combinedRange = combinedRange;
       this.allocate = allocate;
       this.operation = operation;
+      this.prefetch = prefetch;
     }
 
     @Override
     public void run() {
+      // Do not open a ReadChannel after close; any waiting sibling falls back to its own channel.
+      if (prefetch && !isOpen()) {
+        abort(new ClosedChannelException());
+        return;
+      }
       try {
         readCombinedRange(combinedRange, allocate, operation);
       } catch (Throwable t) {
