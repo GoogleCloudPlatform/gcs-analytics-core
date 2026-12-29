@@ -22,6 +22,7 @@ import com.google.api.core.ApiFuture;
 import com.google.api.gax.core.FixedCredentialsProvider;
 import com.google.api.gax.longrunning.OperationFuture;
 import com.google.api.gax.longrunning.OperationSnapshot;
+import com.google.api.gax.longrunning.OperationTimedPollAlgorithm;
 import com.google.api.gax.paging.Page;
 import com.google.api.gax.retrying.RetrySettings;
 import com.google.api.gax.retrying.RetryingFuture;
@@ -560,6 +561,11 @@ class GcsClientImpl implements GcsClient {
         FixedHeaderProvider.create(ImmutableMap.of("User-Agent", getUserAgent())));
     credentials.ifPresent(c -> builder.setCredentialsProvider(FixedCredentialsProvider.create(c)));
     universeDomain.ifPresent(builder::setUniverseDomain);
+    OperationTimedPollAlgorithm polling =
+        OperationTimedPollAlgorithm.create(
+            clientOptions.getGcsFolderPollingOptions().toRetrySettings());
+    builder.renameFolderOperationSettings().setPollingAlgorithm(polling);
+    builder.deleteFolderRecursiveOperationSettings().setPollingAlgorithm(polling);
     return StorageControlClient.create(builder.build());
   }
 
@@ -1311,12 +1317,6 @@ class GcsClientImpl implements GcsClient {
       BiFunction<Throwable, String, IOException> pollingFailureTranslator)
       throws IOException, ExecutionException {
     try {
-      // TODO(https://github.com/GoogleCloudPlatform/gcs-analytics-core/issues/520): Set polling
-      // settings for long-running folder operations once their polling policy is decided. Until
-      // then the client library defaults apply, as for folder renames in hadoop-connectors: the
-      // first poll is sent up to 5 seconds after the request, and the polling schedule targets up
-      // to 5 minutes (transient GetOperation retries can extend waiting, and defaults may change
-      // across client library versions).
       future.get();
     } catch (InterruptedException e) {
       // Stops waiting: cancels local polling, or the initial request if it is still in flight.

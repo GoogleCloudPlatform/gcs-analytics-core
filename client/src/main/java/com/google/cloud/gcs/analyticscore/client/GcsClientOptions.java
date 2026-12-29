@@ -141,6 +141,9 @@ public abstract class GcsClientOptions {
   /** Returns the retry settings applied to the underlying Cloud Storage client. */
   public abstract GcsRetryOptions getGcsRetryOptions();
 
+  /** Returns the polling policy for folder renames and recursive folder deletes. */
+  public abstract GcsFolderPollingOptions getGcsFolderPollingOptions();
+
   // Upload Session configurations
   public abstract int getUploadChunkSize();
 
@@ -189,6 +192,7 @@ public abstract class GcsClientOptions {
         .setGcsReadOptions(GcsReadOptions.builder().build())
         .setGcsWriteOptions(GcsWriteOptions.builder().build())
         .setGcsRetryOptions(GcsRetryOptions.builder().build())
+        .setGcsFolderPollingOptions(GcsFolderPollingOptions.builder().build())
         .setUploadChunkSize(24 * MB)
         .setUploadType(UploadType.CHUNK_UPLOAD)
         .setPcuBufferCount(1)
@@ -261,6 +265,8 @@ public abstract class GcsClientOptions {
         GcsWriteOptions.createFromOptions(analyticsCoreOptions, prefix));
     optionsBuilder.setGcsRetryOptions(
         GcsRetryOptions.createFromOptions(analyticsCoreOptions, prefix));
+    optionsBuilder.setGcsFolderPollingOptions(
+        GcsFolderPollingOptions.createFromOptions(analyticsCoreOptions, prefix));
 
     return optionsBuilder.build();
   }
@@ -286,6 +292,9 @@ public abstract class GcsClientOptions {
     public abstract Builder setGcsWriteOptions(GcsWriteOptions writeOptions);
 
     public abstract Builder setGcsRetryOptions(GcsRetryOptions retryOptions);
+
+    /** Sets the polling policy for folder renames and recursive folder deletes. */
+    public abstract Builder setGcsFolderPollingOptions(GcsFolderPollingOptions pollingOptions);
 
     public abstract Builder setUploadChunkSize(int size);
 

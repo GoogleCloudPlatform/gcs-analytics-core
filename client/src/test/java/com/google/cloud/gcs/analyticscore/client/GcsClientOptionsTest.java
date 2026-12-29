@@ -401,6 +401,39 @@ class GcsClientOptionsTest {
   }
 
   @Test
+  void createFromOptions_partialFolderPollingOverrides_preservesDefaultsAndPrefix() {
+    GcsClientOptions options =
+        GcsClientOptions.createFromOptions(
+            ImmutableMap.of(
+                "analytics-core.folder-polling.max-delay-ms", "12000",
+                "fs.gs.analytics-core.folder-polling.initial-delay-ms", "   ",
+                "fs.gs.analytics-core.folder-polling.total-timeout-ms", " 300000 "),
+            "fs.gs.");
+
+    assertThat(options.getGcsFolderPollingOptions())
+        .isEqualTo(
+            GcsFolderPollingOptions.builder().setTotalTimeout(Duration.ofMinutes(5)).build());
+    assertThat(options.getGcsRetryOptions().hasOverrides()).isFalse();
+  }
+
+  @Test
+  void toBuilder_changesFolderPollingWithoutChangingOriginalClientOptions() {
+    GcsClientOptions original = GcsClientOptions.builder().build();
+    GcsFolderPollingOptions polling =
+        original.getGcsFolderPollingOptions().toBuilder()
+            .setInitialDelay(Duration.ofSeconds(1))
+            .setDelayMultiplier(1.0)
+            .setMaxDelay(Duration.ofSeconds(1))
+            .build();
+
+    GcsClientOptions updated = original.toBuilder().setGcsFolderPollingOptions(polling).build();
+
+    assertThat(updated.getGcsFolderPollingOptions()).isEqualTo(polling);
+    assertThat(original.getGcsFolderPollingOptions().getInitialDelay())
+        .isEqualTo(Duration.ofMillis(100));
+  }
+
+  @Test
   void builder_withDefaultValues_hasNoRetryOverrides() {
     GcsClientOptions options = GcsClientOptions.builder().build();
 

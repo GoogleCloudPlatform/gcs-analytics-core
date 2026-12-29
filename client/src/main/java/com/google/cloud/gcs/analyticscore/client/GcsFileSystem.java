@@ -346,11 +346,11 @@ public interface GcsFileSystem extends AutoCloseable {
    * GcsFileSystemOptions#isAutoRepairImplicitDirectoriesEnabled()} is {@code true}.
    *
    * <p>A recursive delete that uses {@link GcsClient#deleteFolderRecursive} blocks until the
-   * long-running operation finishes or the client library stops polling it (about 5 minutes with
-   * the library defaults). When polling stops, or when the calling thread is interrupted, the call
-   * fails without cancelling the operation, which may still finish on the server. A delete that is
-   * retried after that can throw {@link FileNotFoundException} or return normally while the earlier
-   * operation is still removing the subtree.
+   * operation finishes or polling stops under {@link
+   * GcsClientOptions#getGcsFolderPollingOptions()}. If polling times out or the calling thread is
+   * interrupted, the call fails without cancelling the operation, which may still finish on the
+   * server. A delete that is retried after that can throw {@link FileNotFoundException} or return
+   * normally while the earlier operation is still removing the subtree.
    *
    * @throws NullPointerException if {@code itemId} is {@code null}
    * @throws IllegalArgumentException if {@code itemId} is {@link GcsItemId#ROOT} or has an empty
@@ -535,11 +535,11 @@ public interface GcsFileSystem extends AutoCloseable {
    * GcsRenameOptions#isMoveIntoExistingDirectory()} enabled; other file paths with such segments
    * are renamed.
    *
-   * <p>A directory rename on an HNS bucket blocks until the long-running operation finishes or the
-   * client library stops polling it (about 5 minutes with the library defaults). When polling
-   * stops, or when the calling thread is interrupted, the call fails without cancelling the
-   * operation, which may still finish on the server. A rename that is retried after the operation
-   * has finished throws {@link FileNotFoundException}, because {@code src} no longer exists.
+   * <p>A directory rename on an HNS bucket blocks until the operation finishes or polling stops
+   * under {@link GcsClientOptions#getGcsFolderPollingOptions()}. If polling times out or the
+   * calling thread is interrupted, the call fails without cancelling the operation, which may still
+   * finish on the server. A rename that is retried after the operation has finished throws {@link
+   * FileNotFoundException}, because {@code src} no longer exists.
    *
    * <p>The default implementation throws {@link UnsupportedOperationException}; {@link
    * GcsFileSystemImpl} overrides it.
