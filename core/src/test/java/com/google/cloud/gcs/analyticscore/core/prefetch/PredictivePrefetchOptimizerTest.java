@@ -19,8 +19,10 @@ package com.google.cloud.gcs.analyticscore.core.prefetch;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -45,6 +47,7 @@ import com.google.cloud.gcs.analyticscore.core.optimizer.GcsFooterOptimizer;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Range;
+import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
@@ -54,11 +57,14 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
 import javax.annotation.Nullable;
 import org.apache.parquet.format.PageHeader;
@@ -1475,6 +1481,541 @@ class PredictivePrefetchOptimizerTest {
     }
   }
 
+  @Test
+  void readVectored_filteredMultiRowGroup_prefetchesNextRowGroupOnceTheReadFinishes()
+      throws Exception {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    multiChannel.holdPrefetches();
+    readDictionaries(multiChannel, 0, 1);
+    GcsObjectRange firstRead = rangeOf(multiRowGroupChunk(0, ParquetGoldenFiles.ID_COLUMN));
+    Range<Long> nextChunk = multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN);
+
+    assertThat(
+            optimizer.readVectored(ImmutableList.of(firstRead), ByteBuffer::allocate, multiChannel))
+        .isEmpty();
+    assertThat(multiChannel.prefetchedRanges()).doesNotContain(nextChunk);
+    multiChannel.completeHeldPrefetch(multiRowGroupChunk(0, ParquetGoldenFiles.ID_COLUMN));
+
+    assertThat(multiChannel.prefetchedRanges()).contains(nextChunk);
+    multiChannel.completeHeldPrefetch(nextChunk);
+    GcsObjectRange secondRead = rangeOf(nextChunk);
+    assertThat(
+            optimizer.readVectored(
+                ImmutableList.of(secondRead), ByteBuffer::allocate, multiChannel))
+        .isEmpty();
+    assertThat(toBytes(secondRead.getByteBufferFuture().get(5, TimeUnit.SECONDS)))
+        .isEqualTo(slice(multiChannel.content, secondRead.getOffset(), secondRead.getLength()));
+  }
+
+  @Test
+  void readVectored_foregroundReadFails_doesNotPrefetchNextRowGroup() throws IOException {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1);
+    GcsObjectRange uncachedRead = rangeOf(multiRowGroupChunk(0, ParquetGoldenFiles.VALUE_COLUMN));
+
+    assertThat(
+            optimizer.readVectored(
+                ImmutableList.of(uncachedRead), ByteBuffer::allocate, multiChannel))
+        .containsExactly(uncachedRead);
+    uncachedRead.getByteBufferFuture().completeExceptionally(new IOException("read failed"));
+
+    assertThat(multiChannel.prefetchedRanges())
+        .doesNotContain(multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN));
+  }
+
+  @Test
+  void readVectored_streamClosesBeforeTheReadFinishes_doesNotPrefetchNextRowGroup()
+      throws IOException {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1);
+    GcsObjectRange uncachedRead = rangeOf(multiRowGroupChunk(0, ParquetGoldenFiles.VALUE_COLUMN));
+    List<GcsObjectRange> unserved =
+        optimizer.readVectored(ImmutableList.of(uncachedRead), ByteBuffer::allocate, multiChannel);
+
+    optimizer.onClose();
+    multiChannel.readVectored(unserved, ByteBuffer::allocate);
+
+    assertThat(multiChannel.prefetchedRanges())
+        .doesNotContain(multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN));
+  }
+
+  @Test
+  void afterRead_filterRejectedPrefetchedRowGroup_dropsItsBytesAndPrefetchesNext()
+      throws IOException {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1, 2);
+    Range<Long> rejectedChunk = multiRowGroupChunk(0, ParquetGoldenFiles.ID_COLUMN);
+    assertThat(multiChannel.prefetchedRanges()).contains(rejectedChunk);
+
+    optimizer.afterRead(
+        multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN).lowerEndpoint(), 16, multiChannel);
+
+    assertThat(multiChannel.prefetchedRanges())
+        .contains(multiRowGroupChunk(2, ParquetGoldenFiles.ID_COLUMN));
+    assertThat(optimizer.read(rejectedChunk.lowerEndpoint(), ByteBuffer.allocate(16), multiChannel))
+        .isEqualTo(0);
+    assertThat(metricListener.getTotal(Metric.PREFETCH_CACHE_MISS)).isEqualTo(0L);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, 2})
+  void readVectored_readerReachedNextRowGroupBeforeTheReadFinishes_doesNotPrefetchIt(
+      int reachedRowGroup) throws IOException {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1);
+    List<GcsObjectRange> unserved = readUncachedChunkOfFirstRowGroup(multiChannel);
+
+    readDataOf(multiChannel, reachedRowGroup);
+    multiChannel.readVectored(unserved, ByteBuffer::allocate);
+
+    assertThat(multiChannel.prefetchedRanges())
+        .doesNotContain(multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN));
+  }
+
+  @Test
+  void readVectored_readerPassesNextRowGroupWhileItIsScheduled_dropsItsRanges() throws IOException {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1);
+    List<GcsObjectRange> unserved = readUncachedChunkOfFirstRowGroup(multiChannel);
+    Range<Long> passedChunk = multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN);
+    multiChannel.holdPrefetches();
+    multiChannel.onNextPrefetch(() -> readDataOf(multiChannel, 2));
+
+    multiChannel.readVectored(unserved, ByteBuffer::allocate);
+
+    assertThat(multiChannel.prefetchedRanges()).contains(passedChunk);
+    assertThat(multiChannel.isHeld(passedChunk)).isFalse();
+    assertReadIsUncachedButNotAMiss(multiChannel, passedChunk);
+  }
+
+  @Test
+  void readVectored_readerPassesNextRowGroupJustBeforeItIsScheduled_dropsIt() throws Exception {
+    AtomicReference<Runnable> onCoverageCheck = new AtomicReference<>(() -> {});
+    optimizer =
+        new PredictivePrefetchOptimizer(
+            cacheRunningOnCoverageCheck(onCoverageCheck), accessHistory, MAX_MERGE_BYTES);
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1);
+    List<GcsObjectRange> unserved = readUncachedChunkOfFirstRowGroup(multiChannel);
+    Range<Long> passedChunk = multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN);
+    CountDownLatch scheduling = new CountDownLatch(1);
+    CountDownLatch readerPassed = new CountDownLatch(1);
+    multiChannel.holdPrefetches();
+    onCoverageCheck.set(
+        () -> {
+          scheduling.countDown();
+          boolean unused = Uninterruptibles.awaitUninterruptibly(readerPassed, 5, TimeUnit.SECONDS);
+        });
+    ExecutorService readPool = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> foregroundRead =
+          readPool.submit(
+              () -> {
+                multiChannel.readVectored(unserved, ByteBuffer::allocate);
+                return null;
+              });
+      assertThat(scheduling.await(5, TimeUnit.SECONDS)).isTrue();
+
+      readDataOf(multiChannel, 2);
+      readerPassed.countDown();
+      foregroundRead.get(5, TimeUnit.SECONDS);
+    } finally {
+      readPool.shutdownNow();
+    }
+
+    assertThat(multiChannel.prefetchedRanges()).contains(passedChunk);
+    assertThat(multiChannel.isHeld(passedChunk)).isFalse();
+    assertReadIsUncachedButNotAMiss(multiChannel, passedChunk);
+  }
+
+  @Test
+  void afterRead_readerSkipsRowGroupAfterTouchingEarlierOne_dropsMiddleDictionaryPage()
+      throws IOException {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    Range<Long> skippedPage = dictionaryPageOf(multiChannel, 1);
+    optimizer.afterRead(multiChannel.content.length - 8L, 8, multiChannel);
+    assertThat(multiChannel.prefetchedRanges()).contains(skippedPage);
+    readDataOf(multiChannel, 0);
+
+    readDataOf(multiChannel, 2);
+
+    assertReadIsUncachedButNotAMiss(multiChannel, skippedPage);
+  }
+
+  @Test
+  void readVectored_twoSplitsSharingGeneration_laterSplitKeepsEarlierSplitDictionaryPages()
+      throws Exception {
+    byte[] multiBytes = ParquetGoldenFiles.read(ParquetGoldenFiles.MULTI_ROW_GROUP);
+    long fingerprint = parseLayout(multiBytes).getSchemaFingerprint();
+    accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.ID_COLUMN);
+    accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
+    cacheFooter(GENERATION_ITEM_ID, multiBytes);
+    GcsItemInfo generationInfo =
+        GcsItemInfo.builder().setItemId(GENERATION_ITEM_ID).setSize(multiBytes.length).build();
+    FakeChannel earlierChannel = new FakeChannel(multiBytes);
+    earlierChannel.setItemInfo(generationInfo);
+    FakeChannel laterChannel = new FakeChannel(multiBytes);
+    laterChannel.setItemInfo(generationInfo);
+    PredictivePrefetchOptimizer earlierOptimizer =
+        new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
+    PredictivePrefetchOptimizer laterOptimizer =
+        new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
+    earlierOptimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
+    laterOptimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
+    try {
+      // Later split reads footer first and owns the dictionary pages of every row group.
+      laterOptimizer.afterRead(multiBytes.length - 8L, 8, laterChannel);
+      earlierOptimizer.afterRead(multiBytes.length - 8L, 8, earlierChannel);
+      Range<Long> middleDict = dictionaryPageOf(laterChannel, 1);
+      Range<Long> laterDict = dictionaryPageOf(laterChannel, 2);
+      laterOptimizer.afterRead(
+          middleDict.lowerEndpoint(), rangeOf(middleDict).getLength(), laterChannel);
+      laterOptimizer.afterRead(
+          laterDict.lowerEndpoint(), rangeOf(laterDict).getLength(), laterChannel);
+      GcsObjectRange laterData = rangeOf(multiRowGroupChunk(2, ParquetGoldenFiles.ID_COLUMN));
+
+      List<GcsObjectRange> unused =
+          laterOptimizer.readVectored(
+              ImmutableList.of(laterData), ByteBuffer::allocate, laterChannel);
+
+      // Middle row group (inside later split's range) is evicted, while row group 0 stays cached.
+      assertThat(
+              bufferCache.isCovered(
+                  GENERATION_ITEM_ID, middleDict.lowerEndpoint(), rangeOf(middleDict).getLength()))
+          .isFalse();
+      GcsObjectRange earlierDict = rangeOf(dictionaryPageOf(earlierChannel, 0));
+      assertThat(
+              earlierOptimizer.readVectored(
+                  ImmutableList.of(earlierDict), ByteBuffer::allocate, earlierChannel))
+          .isEmpty();
+      assertThat(metricListener.getTotal(Metric.PREFETCH_CACHE_MISS)).isEqualTo(0L);
+    } finally {
+      earlierOptimizer.onClose();
+      laterOptimizer.onClose();
+    }
+  }
+
+  @Test
+  void readVectored_cacheIsFull_nextRowGroupIsNotExpectedInCache() throws IOException {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1);
+    List<GcsObjectRange> unserved = readUncachedChunkOfFirstRowGroup(multiChannel);
+    PrefetchBufferCache.RegisteredStream otherStream =
+        bufferCache.registerStream(GENERATION_ITEM_ID);
+    int offset = 0;
+    for (int length = (int) CACHE_CAPACITY_BYTES; length > 0; length /= 2) {
+      while (otherStream.registerRange(offset, length, new CompletableFuture<>(), () -> {})) {
+        offset += length;
+      }
+    }
+
+    multiChannel.readVectored(unserved, ByteBuffer::allocate);
+
+    Range<Long> refusedChunk = multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN);
+    assertThat(multiChannel.prefetchedRanges()).doesNotContain(refusedChunk);
+    assertReadIsUncachedButNotAMiss(multiChannel, refusedChunk);
+  }
+
+  @Test
+  void readVectored_rowGroupScheduledAndPassedInOneCall_isNotExpectedInCache() throws IOException {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    Range<Long> dictionaryPage = dictionaryPageOf(multiChannel, 0);
+    Range<Long> passedChunk = multiRowGroupChunk(0, ParquetGoldenFiles.ID_COLUMN);
+
+    List<GcsObjectRange> unused =
+        optimizer.readVectored(
+            ImmutableList.of(
+                rangeOf(dictionaryPage),
+                rangeOf(multiRowGroupChunk(2, ParquetGoldenFiles.ID_COLUMN))),
+            ByteBuffer::allocate,
+            multiChannel);
+
+    assertThat(multiChannel.prefetchedRanges()).doesNotContain(passedChunk);
+    assertReadIsUncachedButNotAMiss(multiChannel, passedChunk);
+  }
+
+  @Test
+  void readVectored_allRangesAlreadyCached_schedulesNextRowGroupInlineAndExpectsIt()
+      throws IOException {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1);
+    GcsObjectRange firstRead = rangeOf(multiRowGroupChunk(0, ParquetGoldenFiles.ID_COLUMN));
+    Range<Long> nextChunk = multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN);
+
+    assertThat(
+            optimizer.readVectored(ImmutableList.of(firstRead), ByteBuffer::allocate, multiChannel))
+        .isEmpty();
+    assertThat(multiChannel.prefetchedRanges()).contains(nextChunk);
+    bufferCache.invalidateAll();
+    GcsObjectRange secondRead = rangeOf(nextChunk);
+
+    assertThat(
+            optimizer.readVectored(
+                ImmutableList.of(secondRead), ByteBuffer::allocate, multiChannel))
+        .containsExactly(secondRead);
+    assertThat(metricListener.getTotal(Metric.PREFETCH_CACHE_MISS)).isEqualTo(1L);
+  }
+
+  @Test
+  void readVectored_multipleForegroundRanges_waitsForLastRangeToFinish() throws IOException {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1);
+    GcsObjectRange first = rangeOf(multiRowGroupChunk(0, ParquetGoldenFiles.VALUE_COLUMN));
+    GcsObjectRange second = rangeOf(multiRowGroupChunk(0, ParquetGoldenFiles.CATEGORY_COLUMN));
+    Range<Long> nextChunk = multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN);
+    List<GcsObjectRange> unserved =
+        optimizer.readVectored(ImmutableList.of(first, second), ByteBuffer::allocate, multiChannel);
+    assertThat(unserved).containsExactly(first, second);
+
+    multiChannel.readVectored(ImmutableList.of(first), ByteBuffer::allocate);
+    assertThat(multiChannel.prefetchedRanges().stream().anyMatch(r -> r.encloses(nextChunk)))
+        .isFalse();
+
+    multiChannel.readVectored(ImmutableList.of(second), ByteBuffer::allocate);
+    assertThat(multiChannel.prefetchedRanges().stream().anyMatch(r -> r.encloses(nextChunk)))
+        .isTrue();
+  }
+
+  @Test
+  void readVectored_oneOfMultipleForegroundRangesFails_doesNotPrefetchNextRowGroup()
+      throws IOException {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1);
+    GcsObjectRange first = rangeOf(multiRowGroupChunk(0, ParquetGoldenFiles.VALUE_COLUMN));
+    GcsObjectRange second = rangeOf(multiRowGroupChunk(0, ParquetGoldenFiles.CATEGORY_COLUMN));
+    List<GcsObjectRange> unserved =
+        optimizer.readVectored(ImmutableList.of(first, second), ByteBuffer::allocate, multiChannel);
+    assertThat(unserved).containsExactly(first, second);
+
+    multiChannel.readVectored(ImmutableList.of(first), ByteBuffer::allocate);
+    second.getByteBufferFuture().completeExceptionally(new IOException("read failed"));
+
+    Range<Long> nextChunk = multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN);
+    assertThat(
+            multiChannel.prefetchedRanges().stream()
+                .anyMatch(r -> r.isConnected(nextChunk) && !r.intersection(nextChunk).isEmpty()))
+        .isFalse();
+  }
+
+  @Test
+  void readVectored_tightCacheCapacity_prefetchesNextRowGroupInFreedRoom() throws IOException {
+    byte[] multiBytes = ParquetGoldenFiles.read(ParquetGoldenFiles.MULTI_ROW_GROUP);
+    FakeChannel sizedChannel = new FakeChannel(multiBytes);
+    int rowGroupCount = parseLayout(multiBytes).getRowGroups().size();
+    Range<Long> firstChunk = multiRowGroupChunk(0, ParquetGoldenFiles.ID_COLUMN);
+    Range<Long> nextChunk = multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN);
+    long reservedDictBytes = 0;
+    for (int i = 1; i < rowGroupCount; i++) {
+      reservedDictBytes += rangeOf(dictionaryPageOf(sizedChannel, i)).getLength();
+    }
+    long tightCapacity =
+        reservedDictBytes
+            + Math.max(
+                firstChunk.upperEndpoint() - firstChunk.lowerEndpoint(),
+                nextChunk.upperEndpoint() - nextChunk.lowerEndpoint());
+    bufferCache = new PrefetchBufferCache(tightCapacity, 60, telemetry);
+    optimizer = new PredictivePrefetchOptimizer(bufferCache, accessHistory, MAX_MERGE_BYTES);
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    multiChannel.holdPrefetches();
+    readDictionaries(multiChannel, 0, 1);
+    assertThat(multiChannel.prefetchedRanges()).contains(firstChunk);
+    GcsObjectRange firstRead = rangeOf(firstChunk);
+
+    assertThat(
+            optimizer.readVectored(ImmutableList.of(firstRead), ByteBuffer::allocate, multiChannel))
+        .isEmpty();
+    multiChannel.completeHeldPrefetch(firstChunk);
+
+    assertThat(multiChannel.prefetchedRanges()).contains(nextChunk);
+  }
+
+  @Test
+  void readVectored_readerReachesNextRowGroupWhileQueued_doesNotExpectItInCache()
+      throws IOException {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1);
+    List<GcsObjectRange> unserved = readUncachedChunkOfFirstRowGroup(multiChannel);
+    Range<Long> nextChunk = multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN);
+    multiChannel.holdPrefetches();
+    multiChannel.onNextPrefetch(() -> readDataOf(multiChannel, 1));
+
+    multiChannel.readVectored(unserved, ByteBuffer::allocate);
+    bufferCache.invalidateAll();
+
+    assertReadIsUncachedButNotAMiss(multiChannel, nextChunk);
+  }
+
+  @Test
+  void readVectored_deferredPrefetchThrowsError_leavesForegroundReadIntactAndDropsRange()
+      throws Exception {
+    FakeChannel multiChannel = openFilteredMultiRowGroupFile();
+    readDictionaries(multiChannel, 0, 1);
+    List<GcsObjectRange> unserved = readUncachedChunkOfFirstRowGroup(multiChannel);
+    Range<Long> nextChunk = multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN);
+    multiChannel.holdPrefetches();
+    multiChannel.onNextPrefetch(
+        () -> {
+          throw new AssertionError("boom");
+        });
+
+    multiChannel.readVectored(unserved, ByteBuffer::allocate);
+
+    assertThat(unserved.get(0).getByteBufferFuture().get(5, TimeUnit.SECONDS).remaining())
+        .isEqualTo(unserved.get(0).getLength());
+    assertReadIsUncachedButNotAMiss(multiChannel, nextChunk);
+  }
+
+  @Test
+  void readVectored_passedAndClosedWhileScheduleInProgress_skipsPostCloseEviction()
+      throws IOException {
+    byte[] multiBytes = ParquetGoldenFiles.read(ParquetGoldenFiles.MULTI_ROW_GROUP);
+    long fingerprint = parseLayout(multiBytes).getSchemaFingerprint();
+    accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.ID_COLUMN);
+    accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
+    cacheFooter(GENERATION_ITEM_ID, multiBytes);
+    GcsItemInfo generationInfo =
+        GcsItemInfo.builder().setItemId(GENERATION_ITEM_ID).setSize(multiBytes.length).build();
+    AtomicReference<Runnable> onCoverageCheck = new AtomicReference<>(() -> {});
+    try (PrefetchBufferCache.RegisteredStream sibling =
+        bufferCache.registerStream(GENERATION_ITEM_ID)) {
+      Range<Long> siblingChunk = multiRowGroupChunk(1, ParquetGoldenFiles.VALUE_COLUMN);
+      int siblingLength = (int) (siblingChunk.upperEndpoint() - siblingChunk.lowerEndpoint());
+      sibling.registerRange(
+          siblingChunk.lowerEndpoint(),
+          siblingLength,
+          CompletableFuture.completedFuture(ByteBuffer.allocate(siblingLength)),
+          () -> {});
+      optimizer =
+          new PredictivePrefetchOptimizer(
+              cacheRunningOnCoverageCheck(onCoverageCheck), accessHistory, MAX_MERGE_BYTES);
+      FakeChannel multiChannel = new FakeChannel(multiBytes);
+      multiChannel.setItemInfo(generationInfo);
+      optimizer.onOpen(GENERATION_ITEM_ID, cacheManager);
+      readDictionaries(multiChannel, 0, 1);
+      List<GcsObjectRange> unserved = readUncachedChunkOfFirstRowGroup(multiChannel);
+      Range<Long> nextChunk = multiRowGroupChunk(1, ParquetGoldenFiles.ID_COLUMN);
+      AtomicBoolean advanced = new AtomicBoolean();
+      onCoverageCheck.set(
+          () -> {
+            if (advanced.compareAndSet(false, true)) {
+              readDataOf(multiChannel, 2);
+            }
+          });
+      multiChannel.onNextPrefetch(optimizer::onClose);
+
+      multiChannel.readVectored(unserved, ByteBuffer::allocate);
+
+      assertThat(
+              bufferCache.isCovered(
+                  GENERATION_ITEM_ID,
+                  nextChunk.lowerEndpoint(),
+                  (int) (nextChunk.upperEndpoint() - nextChunk.lowerEndpoint())))
+          .isTrue();
+      assertThat(
+              bufferCache.isCovered(
+                  GENERATION_ITEM_ID, siblingChunk.lowerEndpoint(), siblingLength))
+          .isTrue();
+    }
+  }
+
+  /** Returns a cache whose streams run {@code action} on each check for a cached range. */
+  private PrefetchBufferCache cacheRunningOnCoverageCheck(AtomicReference<Runnable> action) {
+    PrefetchBufferCache cache = spy(bufferCache);
+    doAnswer(
+            registration ->
+                wrapWithCoverageCheck(
+                    (PrefetchBufferCache.RegisteredStream) registration.callRealMethod(), action))
+        .when(cache)
+        .registerPrivateStream();
+    doAnswer(
+            registration ->
+                wrapWithCoverageCheck(
+                    (PrefetchBufferCache.RegisteredStream) registration.callRealMethod(), action))
+        .when(cache)
+        .registerStream(any());
+    return cache;
+  }
+
+  private static PrefetchBufferCache.RegisteredStream wrapWithCoverageCheck(
+      PrefetchBufferCache.RegisteredStream realStream, AtomicReference<Runnable> action) {
+    PrefetchBufferCache.RegisteredStream stream = spy(realStream);
+    doAnswer(
+            check -> {
+              action.get().run();
+              return check.callRealMethod();
+            })
+        .when(stream)
+        .isCovered(anyLong(), anyInt());
+    return stream;
+  }
+
+  private List<GcsObjectRange> readUncachedChunkOfFirstRowGroup(FakeChannel multiChannel)
+      throws IOException {
+    GcsObjectRange uncachedRead = rangeOf(multiRowGroupChunk(0, ParquetGoldenFiles.VALUE_COLUMN));
+    List<GcsObjectRange> unserved =
+        optimizer.readVectored(ImmutableList.of(uncachedRead), ByteBuffer::allocate, multiChannel);
+    assertThat(unserved).containsExactly(uncachedRead);
+    return unserved;
+  }
+
+  private void readDataOf(FakeChannel multiChannel, int rowGroupIndex) {
+    long dataStart =
+        parseLayout(multiChannel.content)
+            .getRowGroups()
+            .get(rowGroupIndex)
+            .getColumnChunk(ParquetGoldenFiles.ID_COLUMN)
+            .orElseThrow()
+            .getDataPageOffset();
+    optimizer.afterRead(dataStart, 16, multiChannel);
+  }
+
+  private void assertReadIsUncachedButNotAMiss(FakeChannel multiChannel, Range<Long> chunk) {
+    assertThat(optimizer.read(chunk.lowerEndpoint(), ByteBuffer.allocate(16), multiChannel))
+        .isEqualTo(0);
+    assertThat(metricListener.getTotal(Metric.PREFETCH_CACHE_MISS)).isEqualTo(0L);
+  }
+
+  /**
+   * Opens the multi-row-group file with {@code id} learned as data and {@code category} as filter.
+   */
+  private FakeChannel openFilteredMultiRowGroupFile() throws IOException {
+    byte[] multiBytes = ParquetGoldenFiles.read(ParquetGoldenFiles.MULTI_ROW_GROUP);
+    long fingerprint = parseLayout(multiBytes).getSchemaFingerprint();
+    accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.ID_COLUMN);
+    accessHistory.recordDictionaryAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
+    cacheFooter(ITEM_ID, multiBytes);
+    optimizer.onOpen(ITEM_ID, cacheManager);
+    return new FakeChannel(multiBytes);
+  }
+
+  private void readDictionaries(FakeChannel multiChannel, int... rowGroupIndices) {
+    for (int rowGroupIndex : rowGroupIndices) {
+      Range<Long> dictionaryPage = dictionaryPageOf(multiChannel, rowGroupIndex);
+      optimizer.afterRead(
+          dictionaryPage.lowerEndpoint(), rangeOf(dictionaryPage).getLength(), multiChannel);
+    }
+  }
+
+  private static Range<Long> dictionaryPageOf(FakeChannel multiChannel, int rowGroupIndex) {
+    return parseLayout(multiChannel.content)
+        .getRowGroups()
+        .get(rowGroupIndex)
+        .getColumnChunk(ParquetGoldenFiles.CATEGORY_COLUMN)
+        .orElseThrow()
+        .getDictionaryPageRange()
+        .orElseThrow();
+  }
+
+  private static Range<Long> multiRowGroupChunk(int rowGroupIndex, String columnPath)
+      throws IOException {
+    return parseLayout(ParquetGoldenFiles.read(ParquetGoldenFiles.MULTI_ROW_GROUP))
+        .getRowGroups()
+        .get(rowGroupIndex)
+        .getColumnChunk(columnPath)
+        .orElseThrow()
+        .getByteRange();
+  }
+
   private Range<Long> learnCategoryAsDictionaryAndDataColumn() {
     long fingerprint = singleRowGroupLayout.getSchemaFingerprint();
     accessHistory.recordDataAccess(fingerprint, ParquetGoldenFiles.CATEGORY_COLUMN);
@@ -1603,6 +2144,7 @@ class PredictivePrefetchOptimizerTest {
     private boolean holdPrefetches;
     private boolean failOnSizeCall;
     @Nullable private IOException readVectoredFailure;
+    @Nullable private Runnable onNextPrefetch;
     @Nullable private GcsItemInfo itemInfo;
     private long position;
     private boolean open = true;
@@ -1614,6 +2156,11 @@ class PredictivePrefetchOptimizerTest {
 
     void holdPrefetches() {
       this.holdPrefetches = true;
+    }
+
+    /** Runs {@code action} once, right after the next prefetch is submitted. */
+    void onNextPrefetch(Runnable action) {
+      this.onNextPrefetch = action;
     }
 
     void failOnSizeCall() {
@@ -1691,6 +2238,11 @@ class PredictivePrefetchOptimizerTest {
         } else {
           completeRange(range, allocate);
         }
+      }
+      if (onNextPrefetch != null) {
+        Runnable action = onNextPrefetch;
+        onNextPrefetch = null;
+        action.run();
       }
     }
 
