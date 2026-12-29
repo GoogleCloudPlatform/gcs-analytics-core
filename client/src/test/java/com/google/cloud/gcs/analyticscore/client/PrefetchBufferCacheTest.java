@@ -1656,6 +1656,76 @@ class PrefetchBufferCacheTest {
   }
 
   @Test
+  void serveVectoredFromCache_callbackOfServedRange_canRegisterRangeInFreedRoom() {
+    PrefetchBufferCache cache = newCache(/* maxSizeBytes= */ 4);
+    RegisteredStream stream = cache.registerStream(itemId("object"));
+    CompletableFuture<ByteBuffer> download = new CompletableFuture<>();
+    stream.registerRange(FIRST_RANGE_OFFSET, 4, download, NO_PROMOTION);
+    GcsObjectRange range = vectoredRange(FIRST_RANGE_OFFSET, 4);
+    AtomicBoolean registered = new AtomicBoolean();
+    serveVectored(cache, range);
+    CompletableFuture<Void> unused =
+        range
+            .getByteBufferFuture()
+            .thenRun(
+                () ->
+                    registered.set(
+                        stream.registerRange(
+                            SECOND_RANGE_OFFSET, 4, new CompletableFuture<>(), NO_PROMOTION)));
+
+    download.complete(bufferOf(FIRST_RANGE));
+
+    assertThat(registered.get()).isTrue();
+  }
+
+  @Test
+  void serveVectoredFromCache_multiSegmentRead_freesRoomBeforeCallbackRuns() {
+    PrefetchBufferCache cache = newCache(/* maxSizeBytes= */ 8);
+    RegisteredStream stream = cache.registerStream(itemId("object"));
+    CompletableFuture<ByteBuffer> firstDownload = new CompletableFuture<>();
+    CompletableFuture<ByteBuffer> secondDownload = new CompletableFuture<>();
+    stream.registerRange(FIRST_RANGE_OFFSET, 4, firstDownload, NO_PROMOTION);
+    stream.registerRange(SECOND_RANGE_OFFSET, 4, secondDownload, NO_PROMOTION);
+    GcsObjectRange range = vectoredRange(FIRST_RANGE_OFFSET, 8);
+    AtomicBoolean registered = new AtomicBoolean();
+    serveVectored(cache, range);
+    CompletableFuture<Void> unused =
+        range
+            .getByteBufferFuture()
+            .thenRun(
+                () ->
+                    registered.set(
+                        stream.registerRange(8, 8, new CompletableFuture<>(), NO_PROMOTION)));
+
+    firstDownload.complete(bufferOf(FIRST_RANGE));
+    secondDownload.complete(bufferOf(SECOND_RANGE));
+
+    assertThat(registered.get()).isTrue();
+  }
+
+  @Test
+  void serveVectoredFromCache_twoRangesSharingMergedEntry_freesRoomBeforeAllOfCallbackRuns() {
+    PrefetchBufferCache cache = newCache(/* maxSizeBytes= */ 8);
+    RegisteredStream stream = cache.registerStream(itemId("object"));
+    CompletableFuture<ByteBuffer> download = new CompletableFuture<>();
+    stream.registerRange(FIRST_RANGE_OFFSET, 8, download, NO_PROMOTION);
+    GcsObjectRange first = vectoredRange(FIRST_RANGE_OFFSET, 4);
+    GcsObjectRange second = vectoredRange(SECOND_RANGE_OFFSET, 4);
+    AtomicBoolean registered = new AtomicBoolean();
+    serveVectored(cache, first, second);
+    CompletableFuture<Void> unused =
+        CompletableFuture.allOf(first.getByteBufferFuture(), second.getByteBufferFuture())
+            .thenRun(
+                () ->
+                    registered.set(
+                        stream.registerRange(8, 8, new CompletableFuture<>(), NO_PROMOTION)));
+
+    download.complete(bufferOf(COMBINED_RANGES));
+
+    assertThat(registered.get()).isTrue();
+  }
+
+  @Test
   void serveVectoredFromCache_readBeforeTtl_extendsIdleTime() {
     PrefetchBufferCache cache = newCacheWithFakeClock(/* maxSizeBytes= */ 4);
     RegisteredStream stream = cache.registerStream(itemId("object"));
@@ -1877,6 +1947,102 @@ class PrefetchBufferCacheTest {
   void signatures_doNotExposeGuavaTypes() {
     ApiSignatureTestUtils.assertNoGuavaTypesInSignatures(
         PrefetchBufferCache.class, RegisteredStream.class);
+  }
+
+  @Test
+  void evictRangesStartingIn_evictsOnlyOwnRangesInsideWindow() {
+    PrefetchBufferCache cache = newCache();
+    RegisteredStream stream = cache.registerStream(itemId("object"));
+    RegisteredStream otherStream = cache.registerStream(itemId("object"));
+    registerCompleted(stream, 0, FIRST_RANGE);
+    registerCompleted(stream, 4, FIRST_RANGE);
+    registerCompleted(otherStream, 8, FIRST_RANGE);
+    registerCompleted(stream, 12, FIRST_RANGE);
+
+    stream.evictRangesStartingIn(4, 12);
+
+    assertThat(cache.isCovered(itemId("object"), 0, 4)).isTrue();
+    assertThat(cache.isCovered(itemId("object"), 4, 4)).isFalse();
+    assertThat(cache.isCovered(itemId("object"), 8, 4)).isTrue();
+    assertThat(cache.isCovered(itemId("object"), 12, 4)).isTrue();
+    assertThat(cache.getReservedBytes()).isEqualTo(12);
+  }
+
+  @Test
+  void evictRangesStartingIn_rangeStraddlingEndOffset_evictsWholeRange() {
+    PrefetchBufferCache cache = newCache();
+    RegisteredStream stream = cache.registerStream(itemId("object"));
+    registerCompleted(stream, 4, COMBINED_RANGES);
+
+    stream.evictRangesStartingIn(0, 8);
+
+    assertThat(cache.isCovered(itemId("object"), 4, 8)).isFalse();
+    assertThat(cache.getReservedBytes()).isEqualTo(0);
+  }
+
+  @Test
+  void evictRangesStartingIn_closedStreamWithSiblingOpen_leavesOwnRangesCached() {
+    PrefetchBufferCache cache = newCache();
+    RegisteredStream stream = cache.registerStream(itemId("object"));
+    RegisteredStream sibling = cache.registerStream(itemId("object"));
+    registerCompleted(stream, 0, FIRST_RANGE);
+    stream.close();
+
+    stream.evictRangesStartingIn(0, 4);
+
+    assertThat(cache.isCovered(itemId("object"), 0, 4)).isTrue();
+    assertThat(cache.getReservedBytes()).isEqualTo(4);
+    sibling.close();
+  }
+
+  @Test
+  void evictRangesStartingIn_lastStreamClosed_isNoOp() {
+    PrefetchBufferCache cache = newCache();
+    RegisteredStream stream = cache.registerStream(itemId("object"));
+    registerCompleted(stream, 0, FIRST_RANGE);
+    stream.close();
+
+    stream.evictRangesStartingIn(0, 4);
+
+    assertThat(cache.getReservedBytes()).isEqualTo(0);
+  }
+
+  @Test
+  void evictRangesStartingIn_emptyWindow_isNoOp() {
+    PrefetchBufferCache cache = newCache();
+    RegisteredStream stream = cache.registerStream(itemId("object"));
+    registerCompleted(stream, 0, FIRST_RANGE);
+
+    stream.evictRangesStartingIn(0, 0);
+
+    assertThat(cache.isCovered(itemId("object"), 0, 4)).isTrue();
+    assertThat(cache.getReservedBytes()).isEqualTo(4);
+  }
+
+  @Test
+  void evictRangesStartingIn_invalidBounds_throwsIllegalArgumentException() {
+    PrefetchBufferCache cache = newCache();
+    RegisteredStream stream = cache.registerStream(itemId("object"));
+
+    assertThrows(IllegalArgumentException.class, () -> stream.evictRangesStartingIn(-1, 4));
+    assertThrows(IllegalArgumentException.class, () -> stream.evictRangesStartingIn(8, 4));
+  }
+
+  @Test
+  void evictRangesStartingIn_vectoredReadWaitsOnTheRange_stillServesItWithoutDoubleRelease()
+      throws Exception {
+    PrefetchBufferCache cache = newCache();
+    RegisteredStream stream = cache.registerStream(itemId("object"));
+    CompletableFuture<ByteBuffer> download = new CompletableFuture<>();
+    stream.registerRange(0, 4, download, NO_PROMOTION);
+    GcsObjectRange request = vectoredRange(0, 4);
+    assertThat(serveVectored(cache, request)).isEmpty();
+
+    stream.evictRangesStartingIn(0, 4);
+    download.complete(bufferOf(FIRST_RANGE));
+
+    assertThat(readBytes(request)).isEqualTo(FIRST_RANGE);
+    assertThat(cache.getReservedBytes()).isEqualTo(0);
   }
 
   private static PrefetchBufferCache newCache() {
