@@ -317,4 +317,39 @@ class OpenTelemetryOptionsTest {
     assertThat(telemetryOptions.get().getExportIntervalSeconds())
         .isEqualTo(Integer.parseInt(interval));
   }
+
+  @Test
+  void createFromOptions_nullOptions_throwsNullPointerException() {
+    NullPointerException exception =
+        assertThrows(
+            NullPointerException.class,
+            () -> OpenTelemetryOptions.createFromOptions(null, "prefix."));
+
+    assertThat(exception).hasMessageThat().isEqualTo("analyticsCoreOptions cannot be null");
+  }
+
+  @Test
+  void createFromOptions_nullPrefix_throwsNullPointerException() {
+    Map<String, String> options = new HashMap<>();
+    options.put("nulltelemetry.opentelemetry.enabled", "true");
+
+    NullPointerException exception =
+        assertThrows(
+            NullPointerException.class,
+            () -> OpenTelemetryOptions.createFromOptions(options, null));
+
+    assertThat(exception).hasMessageThat().isEqualTo("prefix cannot be null");
+  }
+
+  @Test
+  void createFromOptions_emptyPrefix_returnsPresentOptions() {
+    Map<String, String> options = new HashMap<>();
+    options.put("telemetry.opentelemetry.enabled", "true");
+
+    Optional<OpenTelemetryOptions> telemetryOptions =
+        OpenTelemetryOptions.createFromOptions(options, "");
+
+    assertThat(telemetryOptions).isPresent();
+    assertThat(telemetryOptions.get().isEnabled()).isTrue();
+  }
 }

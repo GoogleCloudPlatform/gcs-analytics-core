@@ -16,6 +16,7 @@
 package com.google.cloud.gcs.analyticscore.common.telemetry;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.value.AutoValue;
 import com.google.cloud.gcs.analyticscore.common.ConfigurationUtil;
@@ -70,8 +71,19 @@ public abstract class OpenTelemetryOptions {
         .setProviderType(ProviderType.GLOBAL);
   }
 
+  /**
+   * Creates {@link OpenTelemetryOptions} from the given configuration options map.
+   *
+   * @param analyticsCoreOptions map of configuration properties.
+   * @param prefix key prefix used to look up OpenTelemetry properties.
+   * @return an {@link Optional} containing the parsed options if any OpenTelemetry property is
+   *     present and non-blank, or {@link Optional#empty()} otherwise.
+   * @throws NullPointerException if {@code analyticsCoreOptions} or {@code prefix} is {@code null}.
+   */
   public static Optional<OpenTelemetryOptions> createFromOptions(
       Map<String, String> analyticsCoreOptions, String prefix) {
+    checkNotNull(analyticsCoreOptions, "analyticsCoreOptions cannot be null");
+    checkNotNull(prefix, "prefix cannot be null");
     Optional<String> enabled =
         ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + OPENTELEMETRY_ENABLED_KEY);
     Optional<String> provider =
