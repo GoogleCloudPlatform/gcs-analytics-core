@@ -322,20 +322,41 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
         gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions();
     Optional<PredictivePrefetchOptimizer> prefetchOptimizer =
         createPrefetchOptimizer(gcsFileSystem.getCacheManager(), readOptions);
-    return openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, prefetchOptimizer);
+    return openReadChannel(
+        gcsFileSystem,
+        gcsItemId,
+        gcsFileInfo,
+        readOptions,
+        /* includeSmallObjectOptimizer= */ true,
+        prefetchOptimizer);
   }
 
   /**
    * Opens a short-lived channel for {@link #readFully} and {@link #readTail} without predictive
    * prefetching, because closing the channel immediately cancels prefetches and would record a
-   * single dictionary-page read as a dictionary filter in schema history.
+   * single dictionary-page read as a dictionary filter in schema history. {@link
+   * SmallObjectOptimizer} is also omitted when no positive {@code contentGeneration} is pinned so
+   * one-shot positional reads do not download and discard the whole object.
    */
   private static VectoredSeekableByteChannel openPositionalChannel(
       GcsFileSystem gcsFileSystem, GcsItemId gcsItemId, GcsFileInfo gcsFileInfo)
       throws IOException {
     GcsReadOptions readOptions =
         gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions();
-    return openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, Optional.empty());
+    GcsItemId effectiveItemId =
+        gcsFileInfo != null ? gcsFileInfo.getItemInfo().getItemId() : gcsItemId;
+    return openReadChannel(
+        gcsFileSystem,
+        gcsItemId,
+        gcsFileInfo,
+        readOptions,
+        hasPinnedGeneration(effectiveItemId),
+        Optional.empty());
+  }
+
+  private static boolean hasPinnedGeneration(GcsItemId itemId) {
+    Optional<Long> generation = itemId.getContentGeneration();
+    return generation.isPresent() && generation.get() > 0L;
   }
 
   private static VectoredSeekableByteChannel openReadChannel(
@@ -343,6 +364,7 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
       GcsItemId gcsItemId,
       GcsFileInfo gcsFileInfo,
       GcsReadOptions readOptions,
+      boolean includeSmallObjectOptimizer,
       Optional<PredictivePrefetchOptimizer> prefetchOptimizer)
       throws IOException {
     return gcsFileSystem
@@ -356,14 +378,16 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
                   SmartReadChannel.builder()
                       .setItemId(gcsItemId)
                       .setFileInfo(gcsFileInfo)
-                      .setCacheManager(gcsFileSystem.getCacheManager())
-                      .addOptimizer(
-                          new SmallObjectOptimizer(
-                              gcsFileSystem.getFileSystemOptions().getGcsCacheOptions(),
-                              readOptions,
-                              gcsFileSystem.getTelemetry()))
-                      .addOptimizer(
-                          new GcsFooterOptimizer(readOptions, gcsFileSystem.getTelemetry()));
+                      .setCacheManager(gcsFileSystem.getCacheManager());
+              if (includeSmallObjectOptimizer) {
+                channelBuilder.addOptimizer(
+                    new SmallObjectOptimizer(
+                        gcsFileSystem.getFileSystemOptions().getGcsCacheOptions(),
+                        readOptions,
+                        gcsFileSystem.getTelemetry()));
+              }
+              channelBuilder.addOptimizer(
+                  new GcsFooterOptimizer(readOptions, gcsFileSystem.getTelemetry()));
               // Runs after the footer optimizer, so footer reads it serves are not prefetch misses.
               prefetchOptimizer.ifPresent(channelBuilder::addOptimizer);
               VectoredSeekableByteChannel rawChannel =

@@ -42,6 +42,7 @@ import com.google.cloud.gcs.analyticscore.client.GcsObjectRange;
 import com.google.cloud.gcs.analyticscore.client.GcsPrefetchOptions;
 import com.google.cloud.gcs.analyticscore.client.GcsReadOptions;
 import com.google.cloud.gcs.analyticscore.client.HermeticGcsFileSystem;
+import com.google.cloud.gcs.analyticscore.client.InMemoryStorage;
 import com.google.cloud.gcs.analyticscore.client.VectoredSeekableByteChannel;
 import com.google.cloud.gcs.analyticscore.common.GcsAnalyticsCoreTelemetryConstants;
 import com.google.cloud.gcs.analyticscore.common.telemetry.CustomTelemetryOptions;
@@ -71,6 +72,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockitoAnnotations;
 import org.mockito.stubbing.Answer;
@@ -1412,5 +1416,158 @@ class GoogleCloudStorageInputStreamTest {
             Map.entry(
                 GcsAnalyticsCoreTelemetryConstants.Operation.READ_CLOSE.name(), expectedAttrs))
         .inOrder();
+  }
+
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(longs = {0L})
+  void readFully_unpinnedFileInfo_skipsSmallObjectOptimizerAndReturnsExactBytes(Long generation)
+      throws IOException {
+    int objectSize = 256 * 1024;
+    int readLength = 4096;
+    byte[] objectBytes = createSequentialBytes(objectSize);
+    GcsItemId.Builder itemIdBuilder =
+        GcsItemId.builder().setBucketName("test-bucket").setObjectName("unpinned.parquet");
+    if (generation != null) {
+      itemIdBuilder.setContentGeneration(generation);
+    }
+    GcsItemId unpinnedId = itemIdBuilder.build();
+    GcsFileInfo unpinnedFileInfo =
+        GcsFileInfo.builder()
+            .setItemInfo(GcsItemInfo.builder().setItemId(unpinnedId).setSize(objectSize).build())
+            .setUri(unpinnedId.toUri())
+            .setAttributes(ImmutableMap.of())
+            .build();
+    InMemoryStorage storage = InMemoryStorage.create(ImmutableMap.of(unpinnedId, objectBytes));
+    RecordingOperationListener listener = new RecordingOperationListener();
+
+    try (GcsFileSystem fs =
+            HermeticGcsFileSystem.create(storage, smallObjectCacheOptions(listener));
+        GoogleCloudStorageInputStream stream =
+            GoogleCloudStorageInputStream.create(fs, unpinnedFileInfo)) {
+      int[] offsets = {0, 16 * 1024, 32 * 1024, 48 * 1024};
+      byte[] buffer = new byte[readLength];
+      for (int offset : offsets) {
+        stream.readFully(offset, buffer, 0, readLength);
+        assertThat(buffer).isEqualTo(Arrays.copyOfRange(objectBytes, offset, offset + readLength));
+      }
+      assertThat(storage.bytesServed()).isLessThan(2L * objectSize);
+    }
+
+    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.SMALL_OBJECT_CACHE_MISS))
+        .isEqualTo(0L);
+    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.SMALL_OBJECT_CACHE_HIT))
+        .isEqualTo(0L);
+  }
+
+  @Test
+  void readTail_unpinnedFileInfo_skipsSmallObjectOptimizer() throws IOException {
+    int objectSize = 256 * 1024;
+    int tailLength = 4096;
+    byte[] objectBytes = createSequentialBytes(objectSize);
+    GcsItemId unpinnedId =
+        GcsItemId.builder()
+            .setBucketName("test-bucket")
+            .setObjectName("unpinned-tail.parquet")
+            .build();
+    GcsFileInfo unpinnedFileInfo =
+        GcsFileInfo.builder()
+            .setItemInfo(GcsItemInfo.builder().setItemId(unpinnedId).setSize(objectSize).build())
+            .setUri(unpinnedId.toUri())
+            .setAttributes(ImmutableMap.of())
+            .build();
+    InMemoryStorage storage = InMemoryStorage.create(ImmutableMap.of(unpinnedId, objectBytes));
+    RecordingOperationListener listener = new RecordingOperationListener();
+
+    try (GcsFileSystem fs =
+            HermeticGcsFileSystem.create(storage, smallObjectCacheOptions(listener));
+        GoogleCloudStorageInputStream stream =
+            GoogleCloudStorageInputStream.create(fs, unpinnedFileInfo)) {
+      byte[] tail = new byte[tailLength];
+      int bytesRead = stream.readTail(tail, 0, tailLength);
+      assertThat(bytesRead).isEqualTo(tailLength);
+      assertThat(tail)
+          .isEqualTo(Arrays.copyOfRange(objectBytes, objectSize - tailLength, objectSize));
+      assertThat(storage.bytesServed()).isLessThan((long) objectSize);
+    }
+
+    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.SMALL_OBJECT_CACHE_MISS))
+        .isEqualTo(0L);
+    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.SMALL_OBJECT_CACHE_HIT))
+        .isEqualTo(0L);
+  }
+
+  @Test
+  void readFully_pinnedFileInfo_usesSmallObjectOptimizerAndSharesCachedObject() throws IOException {
+    int objectSize = 256 * 1024;
+    int readLength = 4096;
+    byte[] objectBytes = createSequentialBytes(objectSize);
+    GcsItemId pinnedId =
+        GcsItemId.builder()
+            .setBucketName("test-bucket")
+            .setObjectName("pinned.parquet")
+            .setContentGeneration(1L)
+            .build();
+    GcsFileInfo pinnedFileInfo =
+        GcsFileInfo.builder()
+            .setItemInfo(
+                GcsItemInfo.builder()
+                    .setItemId(pinnedId)
+                    .setSize(objectSize)
+                    .setContentGeneration(1L)
+                    .build())
+            .setUri(pinnedId.toUri())
+            .setAttributes(ImmutableMap.of())
+            .build();
+    InMemoryStorage storage = InMemoryStorage.create(ImmutableMap.of(pinnedId, objectBytes));
+    RecordingOperationListener listener = new RecordingOperationListener();
+
+    try (GcsFileSystem fs =
+            HermeticGcsFileSystem.create(storage, smallObjectCacheOptions(listener));
+        GoogleCloudStorageInputStream stream =
+            GoogleCloudStorageInputStream.create(fs, pinnedFileInfo)) {
+      int[] offsets = {0, 16 * 1024, 32 * 1024, 48 * 1024};
+      byte[] buffer = new byte[readLength];
+      for (int offset : offsets) {
+        stream.readFully(offset, buffer, 0, readLength);
+        assertThat(buffer).isEqualTo(Arrays.copyOfRange(objectBytes, offset, offset + readLength));
+      }
+      assertThat(storage.bytesServed()).isEqualTo(objectSize);
+    }
+
+    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.SMALL_OBJECT_CACHE_MISS))
+        .isEqualTo(1L);
+    assertThat(listener.getTotal(GcsAnalyticsCoreTelemetryConstants.Metric.SMALL_OBJECT_CACHE_HIT))
+        .isAtLeast(1L);
+  }
+
+  private GcsFileSystemOptions smallObjectCacheOptions(OperationListener listener) {
+    return fileSystemOptions.toBuilder()
+        .setGcsClientOptions(
+            clientOptions.toBuilder()
+                .setGcsReadOptions(
+                    GcsReadOptions.builder().setSmallObjectCacheThresholdBytes(1024 * 1024).build())
+                .build())
+        .setGcsCacheOptions(
+            GcsCacheOptions.builder()
+                .setSmallObjectCacheEnabled(true)
+                .setSmallObjectCacheMaxSizeBytes(4 * 1024 * 1024)
+                .build())
+        .setAnalyticsCoreTelemetryOptions(
+            TelemetryOptions.builder()
+                .setCustomTelemetryOptions(
+                    CustomTelemetryOptions.builder()
+                        .setOperationListeners(ImmutableList.of(listener))
+                        .build())
+                .build())
+        .build();
+  }
+
+  private static byte[] createSequentialBytes(int length) {
+    byte[] bytes = new byte[length];
+    for (int i = 0; i < length; i++) {
+      bytes[i] = (byte) ((i * 31) ^ (i >>> 8));
+    }
+    return bytes;
   }
 }
