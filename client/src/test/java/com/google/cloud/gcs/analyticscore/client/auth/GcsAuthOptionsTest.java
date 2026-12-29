@@ -383,6 +383,78 @@ class GcsAuthOptionsTest {
     assertThrows(IllegalArgumentException.class, () -> GcsAuthOptions.createFromOptions(map, ""));
   }
 
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "",
+        "/token",
+        "oauth2.googleapis.com/token",
+        "//oauth2.googleapis.com/token",
+        "not-a-url"
+      })
+  void build_relativeTokenServerUri_throws(String uri) {
+    GcsAuthOptions.Builder builder = GcsAuthOptions.builder().setTokenServerUri(URI.create(uri));
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo(
+            "analytics-core.auth.token-server-uri="
+                + uri
+                + " must be an absolute URI, for example https://oauth2.googleapis.com/token");
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "mailto:tokens@example.com",
+        "urn:isbn:0451450523",
+        "https:///token",
+        "https://:8080/token",
+        "file:///tmp/token"
+      })
+  void build_hostlessTokenServerUri_throws(String uri) {
+    GcsAuthOptions.Builder builder = GcsAuthOptions.builder().setTokenServerUri(URI.create(uri));
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo(
+            "analytics-core.auth.token-server-uri="
+                + uri
+                + " must be an absolute URI, for example https://oauth2.googleapis.com/token");
+  }
+
+  @Test
+  void build_httpTokenServerUri_succeeds() {
+    URI tokenServerUri = URI.create("http://localhost:8080/token");
+
+    GcsAuthOptions options = GcsAuthOptions.builder().setTokenServerUri(tokenServerUri).build();
+
+    assertThat(options.getTokenServerUri()).hasValue(tokenServerUri);
+  }
+
+  @Test
+  void createFromOptions_withPrefix_invalidTokenServerUriReportsPrefixedKey() {
+    Map<String, String> map =
+        ImmutableMap.of(
+            "fs.gs.analytics-core.auth.token-server-uri", "oauth2.googleapis.com/token");
+
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class, () -> GcsAuthOptions.createFromOptions(map, "fs.gs."));
+
+    assertThat(exception)
+        .hasMessageThat()
+        .contains(
+            "fs.gs.analytics-core.auth.token-server-uri=oauth2.googleapis.com/token must be an"
+                + " absolute URI");
+  }
+
   @Test
   void createFromOptions_nullOptions_throwsNullPointerException() {
     assertThrows(NullPointerException.class, () -> GcsAuthOptions.createFromOptions(null, "gcs."));
