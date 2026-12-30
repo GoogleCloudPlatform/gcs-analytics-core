@@ -59,6 +59,8 @@ class GcsClientOptionsTest {
     assertThat(options.getTemporaryPaths()).isEmpty();
     assertThat(options.getBatchThreads()).isEqualTo(15);
     assertThat(options.getMaxRequestsPerBatch()).isEqualTo(15);
+    assertThat(options.getBidiSessionIdleTimeout()).isEqualTo(Duration.ofSeconds(60));
+    assertThat(options.getBidiSessionMaxIdleCount()).isEqualTo(64);
   }
 
   @Test
@@ -79,6 +81,8 @@ class GcsClientOptionsTest {
             .setTemporaryPaths(ImmutableList.of("/tmp/path1", "/tmp/path2"))
             .setBatchThreads(8)
             .setMaxRequestsPerBatch(30)
+            .setBidiSessionIdleTimeout(Duration.ofSeconds(120))
+            .setBidiSessionMaxIdleCount(32)
             .build();
 
     assertThat(options.getProjectId()).hasValue("test-project");
@@ -97,6 +101,8 @@ class GcsClientOptionsTest {
     assertThat(options.getTemporaryPaths()).containsExactly("/tmp/path1", "/tmp/path2").inOrder();
     assertThat(options.getBatchThreads()).isEqualTo(8);
     assertThat(options.getMaxRequestsPerBatch()).isEqualTo(30);
+    assertThat(options.getBidiSessionIdleTimeout()).isEqualTo(Duration.ofSeconds(120));
+    assertThat(options.getBidiSessionMaxIdleCount()).isEqualTo(32);
   }
 
   @Test
@@ -117,6 +123,8 @@ class GcsClientOptionsTest {
             .put("gcs.channel.write.temporary-paths", "/tmp/path1, /tmp/path2")
             .put("gcs.batch.threads", "8")
             .put("gcs.max.requests.per.batch", "30")
+            .put("gcs.analytics-core.read.bidi.session.idle-timeout-seconds", "90")
+            .put("gcs.analytics-core.read.bidi.session.max-idle-count", "16")
             .build();
 
     GcsClientOptions options = GcsClientOptions.createFromOptions(rawOptions, "gcs.");
@@ -137,6 +145,29 @@ class GcsClientOptionsTest {
     assertThat(options.getTemporaryPaths()).containsExactly("/tmp/path1", "/tmp/path2").inOrder();
     assertThat(options.getBatchThreads()).isEqualTo(8);
     assertThat(options.getMaxRequestsPerBatch()).isEqualTo(30);
+    assertThat(options.getBidiSessionIdleTimeout()).isEqualTo(Duration.ofSeconds(90));
+    assertThat(options.getBidiSessionMaxIdleCount()).isEqualTo(16);
+  }
+
+  @Test
+  void builder_negativeBidiSessionOptions_throwsIllegalArgumentException() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> GcsClientOptions.builder().setBidiSessionIdleTimeout(Duration.ofSeconds(-1)).build());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> GcsClientOptions.builder().setBidiSessionMaxIdleCount(-1).build());
+  }
+
+  @Test
+  void builder_zeroBidiSessionOptions_buildsSuccessfully() {
+    GcsClientOptions options =
+        GcsClientOptions.builder()
+            .setBidiSessionIdleTimeout(Duration.ZERO)
+            .setBidiSessionMaxIdleCount(0)
+            .build();
+    assertThat(options.getBidiSessionIdleTimeout()).isEqualTo(Duration.ZERO);
+    assertThat(options.getBidiSessionMaxIdleCount()).isEqualTo(0);
   }
 
   @Test
