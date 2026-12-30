@@ -412,6 +412,26 @@ class RandomReadStrategyTest {
   }
 
   @Test
+  void getReadChannelExact_reuseChannel_failsPerformPendingSeeks_recreatesChannel()
+      throws IOException {
+    StorageTestUtils.createBlobInStorage(storage, itemId, "a".repeat(100));
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setRandomReadMinRequestSize(100).setInplaceSeekLimit(100).build();
+    FakeRandomReadStrategy strategy =
+        new FakeRandomReadStrategy(storage, itemId, readOptions, itemInfo);
+    strategy.getReadChannel(0, 20);
+    TrackingReadChannel trackingChannel = strategy.getCreatedChannels().get(0);
+    trackingChannel.setEofAtCall(1);
+
+    strategy.getReadChannelExact(10, 5);
+
+    assertThat(strategy.getCreatedChannels()).hasSize(2);
+    assertThat(trackingChannel.getCloseCalls()).isEqualTo(1);
+    TrackingReadChannel trackingChannel2 = strategy.getCreatedChannels().get(1);
+    assertThat(trackingChannel2.getLastLimit()).isEqualTo(15L);
+  }
+
+  @Test
   void getReadChannelExact_nonPositiveBytesToRead_throwsIllegalArgumentException() {
     FakeRandomReadStrategy strategy =
         new FakeRandomReadStrategy(storage, itemId, options, itemInfo);
