@@ -1791,6 +1791,92 @@ class GcsBidiReadChannelTest {
     verify(sharedSession, times(1)).close();
   }
 
+  @Test
+  void sessionRegistry_vectoredFailureAndTimeoutAndErrorRetireSharedSession() throws Exception {
+    Storage mockStorage = mock(Storage.class);
+    BlobReadSession s1 = mock(BlobReadSession.class);
+    BlobReadSession s2 = mock(BlobReadSession.class);
+    BlobReadSession s3 = mock(BlobReadSession.class);
+    BlobInfo blobInfo = mock(BlobInfo.class);
+    when(blobInfo.getSize()).thenReturn(32L);
+    when(blobInfo.getGeneration()).thenReturn(99L);
+    when(s1.getBlobInfo()).thenReturn(blobInfo);
+    when(s2.getBlobInfo()).thenReturn(blobInfo);
+    when(s3.getBlobInfo()).thenReturn(blobInfo);
+    when(mockStorage.blobReadSession(BlobId.of("test-bucket", "test-object", 99L)))
+        .thenReturn(ApiFutures.immediateFuture(s1))
+        .thenReturn(ApiFutures.immediateFuture(s2))
+        .thenReturn(ApiFutures.immediateFuture(s3));
+
+    // s1 fails a vectored read -> retired.
+    when(s1.readAs(any())).thenReturn(ApiFutures.immediateFailedFuture(new IOException("boom")));
+    // s2 times out -> retired.
+    @SuppressWarnings("unchecked")
+    ApiFuture<DisposableByteString> timeoutFuture = mock(ApiFuture.class);
+    when(timeoutFuture.get(anyLong(), any())).thenThrow(new TimeoutException("timed out"));
+    when(s2.readAs(any())).thenReturn(timeoutFuture);
+    // s3 throws Error inside ExecutionException -> propagates Error and retires.
+    when(s3.readAs(any()))
+        .thenReturn(ApiFutures.immediateFailedFuture(new OutOfMemoryError("oom")));
+
+    GcsItemId pinnedId =
+        GcsItemId.builder()
+            .setBucketName("test-bucket")
+            .setObjectName("test-object")
+            .setContentGeneration(99L)
+            .build();
+    GcsItemInfo pinnedInfo =
+        GcsItemInfo.builder().setItemId(pinnedId).setSize(32L).setContentGeneration(99L).build();
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
+
+    try (GcsBidiSessionRegistry registry =
+        new GcsBidiSessionRegistry(
+            java.time.Duration.ofSeconds(60),
+            64,
+            java.time.Duration.ofMinutes(10),
+            System::nanoTime,
+            com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService(),
+            null)) {
+      try (GcsBidiReadChannel ch1 =
+          new GcsBidiReadChannel(
+              mockStorage, pinnedInfo, readOptions, executorServiceSupplier, telemetry, registry)) {
+        GcsObjectRange range = newRange(0, 4);
+        ch1.readVectored(Arrays.asList(range), ByteBuffer::allocate);
+        assertThrows(ExecutionException.class, () -> range.getByteBufferFuture().get());
+      }
+      verify(s1, times(1)).close();
+
+      try (GcsBidiReadChannel ch2 =
+          new GcsBidiReadChannel(
+              mockStorage, pinnedInfo, readOptions, executorServiceSupplier, telemetry, registry)) {
+        assertThrows(IOException.class, () -> ch2.read(ByteBuffer.allocate(4)));
+      }
+      verify(s2, times(1)).close();
+
+      try (GcsBidiReadChannel ch3 =
+          new GcsBidiReadChannel(
+              mockStorage, pinnedInfo, readOptions, executorServiceSupplier, telemetry, registry)) {
+        assertThrows(OutOfMemoryError.class, () -> ch3.read(ByteBuffer.allocate(4)));
+      }
+      verify(s3, times(1)).close();
+    }
+  }
+
+  @Test
+  void close_withFailedPendingSessionFuture_doesNotThrow() throws Exception {
+    SettableApiFuture<BlobReadSession> pendingSession = SettableApiFuture.create();
+    Storage pendingStorage = mock(Storage.class);
+    when(pendingStorage.blobReadSession(any(BlobId.class))).thenReturn(pendingSession);
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
+    GcsBidiReadChannel pendingReader =
+        new GcsBidiReadChannel(
+            pendingStorage, itemId, readOptions, executorServiceSupplier, telemetry);
+
+    pendingReader.close();
+    pendingSession.setException(new IOException("open failed"));
+    assertThat(pendingReader.isOpen()).isFalse();
+  }
+
   private GcsBidiReadChannel createChannelWithItemInfo(GcsItemInfo itemInfo) throws IOException {
     GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
     return new GcsBidiReadChannel(

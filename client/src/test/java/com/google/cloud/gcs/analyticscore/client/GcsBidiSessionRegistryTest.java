@@ -286,4 +286,132 @@ class GcsBidiSessionRegistryTest {
       assertThat(registry.getIdleCount()).isEqualTo(0);
     }
   }
+
+  @Test
+  void acquire_afterRegistryClose_returnsNullAndCloseIsIdempotent() throws Exception {
+    BlobReadSession s1 = mock(BlobReadSession.class);
+    GcsBidiSessionRegistry registry =
+        new GcsBidiSessionRegistry(
+            Duration.ofSeconds(60),
+            64,
+            Duration.ofMinutes(10),
+            System::nanoTime,
+            MoreExecutors.newDirectExecutorService(),
+            null);
+    Lease active = registry.acquire(KEY_A, () -> ApiFutures.immediateFuture(s1));
+    registry.close();
+    registry.close();
+
+    assertThat(
+            registry.acquire(KEY_A, () -> ApiFutures.immediateFuture(mock(BlobReadSession.class))))
+        .isNull();
+    // Active lease closes s1 when released after registry shutdown.
+    verify(s1, never()).close();
+    active.close();
+    verify(s1, times(1)).close();
+  }
+
+  @Test
+  void acquire_openerEdgeCases_handleExceptionsNullsAndErrorsCleanly() {
+    try (GcsBidiSessionRegistry registry =
+        new GcsBidiSessionRegistry(
+            Duration.ofSeconds(60),
+            64,
+            Duration.ofMinutes(10),
+            System::nanoTime,
+            MoreExecutors.newDirectExecutorService(),
+            null)) {
+      // Opener returns null future
+      Lease nullFutureLease = registry.acquire(KEY_A, () -> null);
+      assertThrows(ExecutionException.class, () -> nullFutureLease.getSessionFuture().get());
+      nullFutureLease.close();
+
+      // Opener resolves to null session
+      Lease nullResultLease = registry.acquire(KEY_A, () -> ApiFutures.immediateFuture(null));
+      assertThrows(ExecutionException.class, () -> nullResultLease.getSessionFuture().get());
+      nullResultLease.close();
+
+      // Opener throws synchronous RuntimeException
+      Lease throwingLease =
+          registry.acquire(
+              KEY_A,
+              () -> {
+                throw new IllegalStateException("sync fail");
+              });
+      assertThrows(ExecutionException.class, () -> throwingLease.getSessionFuture().get());
+      throwingLease.close();
+
+      // Opener throws Error (rethrows immediately and cleans up)
+      assertThrows(
+          OutOfMemoryError.class,
+          () ->
+              registry.acquire(
+                  KEY_A,
+                  () -> {
+                    throw new OutOfMemoryError("oom");
+                  }));
+      assertThat(registry.getActiveMapSize()).isEqualTo(0);
+    }
+  }
+
+  @Test
+  void retireIdleAndExpiredAcquireAndChildLeaseAfterClose_behaveCleanly() throws Exception {
+    AtomicLong clock = new AtomicLong(0L);
+    BlobReadSession s1 = mock(BlobReadSession.class);
+    BlobReadSession s2 = mock(BlobReadSession.class);
+    BlobReadSession s3 = mock(BlobReadSession.class);
+    org.mockito.Mockito.doThrow(new IOException("close fail")).when(s1).close();
+
+    try (GcsBidiSessionRegistry registry =
+        new GcsBidiSessionRegistry(
+            Duration.ofSeconds(30),
+            64,
+            Duration.ofMinutes(10),
+            clock::get,
+            MoreExecutors.newDirectExecutorService(),
+            null)) {
+      // Retiring an idle session closes it immediately (and swallows close IOException).
+      Lease l1 = registry.acquire(KEY_A, () -> ApiFutures.immediateFuture(s1));
+      l1.close();
+      assertThat(l1.acquireChildLease()).isNull();
+      l1.retire();
+      verify(s1, times(1)).close();
+      assertThat(registry.getIdleCount()).isEqualTo(0);
+
+      // Acquiring after idle expiry evicts the expired session without waiting for sweeper.
+      Lease l2 = registry.acquire(KEY_A, () -> ApiFutures.immediateFuture(s2));
+      l2.close();
+      // Sweeper before expiry keeps it alive.
+      registry.evictExpiredIdleSessions();
+      verify(s2, never()).close();
+
+      clock.addAndGet(Duration.ofSeconds(31).toNanos());
+      Lease l3 = registry.acquire(KEY_A, () -> ApiFutures.immediateFuture(s3));
+      verify(s2, times(1)).close();
+      assertThat(l3.isFromIdle()).isFalse();
+      // Sweeper skips live session.
+      registry.evictExpiredIdleSessions();
+      verify(s3, never()).close();
+      l3.close();
+    }
+    verify(s3, times(1)).close();
+  }
+
+  @Test
+  void defaultConstructorAndSessionKeyHelpers_workCleanly() {
+    assertThat(KEY_A.equals(KEY_A)).isTrue();
+    assertThat(KEY_A.equals("not-a-key")).isFalse();
+    assertThat(KEY_A.toString()).contains("bucket");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new GcsBidiSessionRegistry(Duration.ofSeconds(-1), 10));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new GcsBidiSessionRegistry(Duration.ofSeconds(10), -1));
+
+    try (GcsBidiSessionRegistry defaultRegistry =
+        new GcsBidiSessionRegistry(Duration.ofSeconds(60), 64)) {
+      assertThat(defaultRegistry.getActiveMapSize()).isEqualTo(0);
+    }
+  }
 }
