@@ -364,6 +364,96 @@ class RandomReadStrategyTest {
     assertThat(strategy.getLimit()).isEqualTo(Long.MAX_VALUE);
   }
 
+  @Test
+  void getReadChannelExact_smallerThanMinRequestSize_boundsLimitToExactLength() throws IOException {
+    StorageTestUtils.createBlobInStorage(storage, itemId, "a".repeat(1000));
+    GcsReadOptions readOptions = GcsReadOptions.builder().setRandomReadMinRequestSize(100).build();
+    FakeRandomReadStrategy strategy =
+        new FakeRandomReadStrategy(storage, itemId, readOptions, itemInfo);
+
+    strategy.getReadChannelExact(10, 20);
+
+    TrackingReadChannel trackingChannel = strategy.getCreatedChannels().get(0);
+    assertThat(trackingChannel.getLastLimit()).isEqualTo(30L);
+    assertThat(strategy.getLimit()).isEqualTo(30L);
+    assertThat(trackingChannel.getLastChunkSize()).isEqualTo(0);
+    assertThat(trackingChannel.getSeekCalls()).isEqualTo(1);
+  }
+
+  @Test
+  void getReadChannelExact_largerThanMinRequestSize_boundsLimitToExactLength() throws IOException {
+    StorageTestUtils.createBlobInStorage(storage, itemId, "a".repeat(1000));
+    GcsReadOptions readOptions = GcsReadOptions.builder().setRandomReadMinRequestSize(100).build();
+    FakeRandomReadStrategy strategy =
+        new FakeRandomReadStrategy(storage, itemId, readOptions, itemInfo);
+
+    strategy.getReadChannelExact(10, 250);
+
+    TrackingReadChannel trackingChannel = strategy.getCreatedChannels().get(0);
+    assertThat(trackingChannel.getLastLimit()).isEqualTo(260L);
+    assertThat(strategy.getLimit()).isEqualTo(260L);
+  }
+
+  @Test
+  void getReadChannelExact_reusesOpenChannelWhenWithinLimit() throws IOException {
+    StorageTestUtils.createBlobInStorage(storage, itemId, "a".repeat(1000));
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setRandomReadMinRequestSize(100).setInplaceSeekLimit(100).build();
+    FakeRandomReadStrategy strategy =
+        new FakeRandomReadStrategy(storage, itemId, readOptions, itemInfo);
+    strategy.getReadChannel(10, 20); // opens [10, 110)
+
+    strategy.getReadChannelExact(20, 15); // within [10, 110)
+
+    assertThat(strategy.getCreatedChannels()).hasSize(1);
+    TrackingReadChannel trackingChannel = strategy.getCreatedChannels().get(0);
+    assertThat(trackingChannel.getSeekCalls()).isEqualTo(1);
+    assertThat(trackingChannel.getReadCalls()).isGreaterThan(0);
+  }
+
+  @Test
+  void getReadChannelExact_reuseChannel_failsPerformPendingSeeks_recreatesChannel()
+      throws IOException {
+    StorageTestUtils.createBlobInStorage(storage, itemId, "a".repeat(100));
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setRandomReadMinRequestSize(100).setInplaceSeekLimit(100).build();
+    FakeRandomReadStrategy strategy =
+        new FakeRandomReadStrategy(storage, itemId, readOptions, itemInfo);
+    strategy.getReadChannel(0, 20);
+    TrackingReadChannel trackingChannel = strategy.getCreatedChannels().get(0);
+    trackingChannel.setEofAtCall(1);
+
+    strategy.getReadChannelExact(10, 5);
+
+    assertThat(strategy.getCreatedChannels()).hasSize(2);
+    assertThat(trackingChannel.getCloseCalls()).isEqualTo(1);
+    TrackingReadChannel trackingChannel2 = strategy.getCreatedChannels().get(1);
+    assertThat(trackingChannel2.getLastLimit()).isEqualTo(15L);
+  }
+
+  @Test
+  void getReadChannelExact_nonPositiveBytesToRead_throwsIllegalArgumentException() {
+    FakeRandomReadStrategy strategy =
+        new FakeRandomReadStrategy(storage, itemId, options, itemInfo);
+
+    assertThrows(IllegalArgumentException.class, () -> strategy.getReadChannelExact(10, 0));
+    assertThrows(IllegalArgumentException.class, () -> strategy.getReadChannelExact(10, -5));
+    assertThat(strategy.getCreatedChannels()).isEmpty();
+  }
+
+  @Test
+  void getReadChannelExact_positionNearLongMax_saturatesLimitToLongMax() throws IOException {
+    StorageTestUtils.createBlobInStorage(storage, itemId, "a".repeat(KB));
+    FakeRandomReadStrategy strategy =
+        new FakeRandomReadStrategy(storage, itemId, options, itemInfo);
+
+    strategy.getReadChannelExact(Long.MAX_VALUE - 10, 20);
+
+    TrackingReadChannel trackingChannel = strategy.getCreatedChannels().get(0);
+    assertThat(trackingChannel.getLastLimit()).isEqualTo(Long.MAX_VALUE);
+    assertThat(strategy.getLimit()).isEqualTo(Long.MAX_VALUE);
+  }
+
   private static final class FaultyRandomReadStrategy extends FakeRandomReadStrategy {
     private final List<FaultyTrackingReadChannel> faultyChannels = new ArrayList<>();
     @Nullable private IOException nextOpenException;

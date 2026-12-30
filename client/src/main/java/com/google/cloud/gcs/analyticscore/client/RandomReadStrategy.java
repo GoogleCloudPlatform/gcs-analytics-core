@@ -15,6 +15,8 @@
  */
 package com.google.cloud.gcs.analyticscore.client;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
 import com.google.cloud.ReadChannel;
 import com.google.cloud.storage.Storage;
 import com.google.common.math.LongMath;
@@ -36,21 +38,36 @@ class RandomReadStrategy extends AbstractReadStrategy {
       return channel;
     }
 
-    return openBoundedReadChannel(requestedPosition, bytesToRead);
+    long newLimit =
+        LongMath.saturatedAdd(
+            requestedPosition, Math.max(bytesToRead, options.getRandomReadMinRequestSize()));
+    return openBoundedReadChannel(requestedPosition, newLimit);
+  }
+
+  /**
+   * Returns a read channel bounded to the exact requested byte range, without expanding up to
+   * {@link GcsReadOptions#getRandomReadMinRequestSize()}.
+   */
+  ReadChannel getReadChannelExact(long requestedPosition, int bytesToRead) throws IOException {
+    checkArgument(bytesToRead > 0, "bytesToRead must be positive, but got: %s", bytesToRead);
+    long requestedEndPosition = LongMath.saturatedAdd(requestedPosition, bytesToRead);
+    if (canReuseChannel(requestedPosition, requestedEndPosition)
+        && performPendingSeeks(requestedPosition)) {
+      return channel;
+    }
+
+    return openBoundedReadChannel(requestedPosition, requestedEndPosition);
   }
 
   private boolean canReuseChannel(long requestedPosition, long requestedEndPosition) {
     return channel != null && requestedPosition >= position && requestedEndPosition <= currentLimit;
   }
 
-  private ReadChannel openBoundedReadChannel(long requestedPosition, int bytesToRead)
+  private ReadChannel openBoundedReadChannel(long requestedPosition, long newLimit)
       throws IOException {
     currentLimit = -1;
     close();
 
-    long newLimit =
-        LongMath.saturatedAdd(
-            requestedPosition, Math.max(bytesToRead, options.getRandomReadMinRequestSize()));
     ReadChannel newChannel = openSdkReadChannel();
     try {
       newChannel.setChunkSize(0);

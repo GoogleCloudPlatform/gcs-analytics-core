@@ -419,45 +419,47 @@ class GcsReadChannel implements VectoredSeekableByteChannel {
         recorder -> {
           GcsItemInfo currentItemInfo = itemInfo;
           GcsItemId currentItemId = currentItemInfo != null ? currentItemInfo.getItemId() : itemId;
-          ReadStrategy readStrategy =
+          RandomReadStrategy readStrategy =
               new RandomReadStrategy(storage, currentItemId, readOptions, currentItemInfo);
-          try (ReadChannel channel =
-              readStrategy.getReadChannel(
-                  combinedObjectRange.getOffset(), combinedObjectRange.getLength())) {
+          try {
             validatePosition(combinedObjectRange.getOffset());
-            ByteBuffer dataBuffer = allocate.apply(combinedObjectRange.getLength());
-            if (dataBuffer == null) {
-              throw new IllegalArgumentException(
-                  String.format(
-                      "Buffer allocation returned null for combinedObjectRange: %s",
-                      combinedObjectRange));
-            }
-            int numOfBytesRead = 0;
-            while (dataBuffer.hasRemaining()) {
-              int bytesRead = channel.read(dataBuffer);
-              extractMetadataAfterRead(readStrategy, /* responseReceived= */ true);
-              if (bytesRead < 0) {
-                // EOF reached.
-                break;
+            try (ReadChannel channel =
+                readStrategy.getReadChannelExact(
+                    combinedObjectRange.getOffset(), combinedObjectRange.getLength())) {
+              ByteBuffer dataBuffer = allocate.apply(combinedObjectRange.getLength());
+              if (dataBuffer == null) {
+                throw new IllegalArgumentException(
+                    String.format(
+                        "Buffer allocation returned null for combinedObjectRange: %s",
+                        combinedObjectRange));
               }
-              recorder.record(Metric.READ_BYTES, bytesRead, Collections.emptyMap());
-              numOfBytesRead += bytesRead;
-            }
-            if (numOfBytesRead < combinedObjectRange.getLength()) {
-              throw new EOFException(
-                  String.format(
-                      "EOF reached while reading combinedObjectRange, range: %s, item: "
-                          + "%s, numRead: %d, expected: %d",
-                      combinedObjectRange,
-                      itemId,
-                      numOfBytesRead,
-                      combinedObjectRange.getLength()));
-            }
-            // making it ready for reading
-            dataBuffer.flip();
-            for (GcsObjectRange underlyingRange : combinedObjectRange.getUnderlyingRanges()) {
-              populateGcsObjectRangeFromCombinedObjectRange(
-                  combinedObjectRange, underlyingRange, numOfBytesRead, dataBuffer);
+              int numOfBytesRead = 0;
+              while (dataBuffer.hasRemaining()) {
+                int bytesRead = channel.read(dataBuffer);
+                extractMetadataAfterRead(readStrategy, /* responseReceived= */ true);
+                if (bytesRead < 0) {
+                  // EOF reached.
+                  break;
+                }
+                recorder.record(Metric.READ_BYTES, bytesRead, Collections.emptyMap());
+                numOfBytesRead += bytesRead;
+              }
+              if (numOfBytesRead < combinedObjectRange.getLength()) {
+                throw new EOFException(
+                    String.format(
+                        "EOF reached while reading combinedObjectRange, range: %s, item: "
+                            + "%s, numRead: %d, expected: %d",
+                        combinedObjectRange,
+                        itemId,
+                        numOfBytesRead,
+                        combinedObjectRange.getLength()));
+              }
+              // making it ready for reading
+              dataBuffer.flip();
+              for (GcsObjectRange underlyingRange : combinedObjectRange.getUnderlyingRanges()) {
+                populateGcsObjectRangeFromCombinedObjectRange(
+                    combinedObjectRange, underlyingRange, numOfBytesRead, dataBuffer);
+              }
             }
           } catch (Exception e) {
             completeWithException(
