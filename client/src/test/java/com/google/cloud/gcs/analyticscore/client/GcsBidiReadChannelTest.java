@@ -1547,6 +1547,250 @@ class GcsBidiReadChannelTest {
     verify(mockStorage, never()).blobReadSession(any(BlobId.class));
   }
 
+  @Test
+  void close_withPendingSessionFutureAndNoReaderWaiter_closesSessionWhenResolved()
+      throws Exception {
+    SettableApiFuture<BlobReadSession> pendingSession = SettableApiFuture.create();
+    Storage pendingStorage = mock(Storage.class);
+    when(pendingStorage.blobReadSession(any(BlobId.class))).thenReturn(pendingSession);
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
+    GcsBidiReadChannel pendingReader =
+        new GcsBidiReadChannel(
+            pendingStorage, itemId, readOptions, executorServiceSupplier, telemetry);
+
+    pendingReader.close();
+    verify(blobReadSession, never()).close();
+
+    pendingSession.set(blobReadSession);
+    verify(blobReadSession, times(1)).close();
+  }
+
+  @Test
+  void close_cancelsInFlightVectoredReadFuture() throws Exception {
+    SettableApiFuture<DisposableByteString> inFlight = SettableApiFuture.create();
+    when(blobReadSession.readAs(any())).thenReturn(inFlight);
+    GcsObjectRange range = newRange(0, 10);
+
+    reader.readVectored(Arrays.asList(range), ByteBuffer::allocate);
+    assertThat(inFlight.isCancelled()).isFalse();
+
+    reader.close();
+    assertThat(inFlight.isCancelled()).isTrue();
+  }
+
+  @Test
+  void sessionRegistry_pinnedChannelsShareSessionAndUnpinnedOrCsekBypassRegistry()
+      throws Exception {
+    Storage mockStorage = mock(Storage.class);
+    BlobReadSession sharedSession = mock(BlobReadSession.class);
+    BlobReadSession unpinnedSession = mock(BlobReadSession.class);
+    BlobReadSession csekSession = mock(BlobReadSession.class);
+    when(mockStorage.blobReadSession(BlobId.of("test-bucket", "test-object", 42L)))
+        .thenReturn(ApiFutures.immediateFuture(sharedSession))
+        .thenReturn(ApiFutures.immediateFuture(csekSession));
+    when(mockStorage.blobReadSession(BlobId.of("test-bucket", "test-object")))
+        .thenReturn(ApiFutures.immediateFuture(unpinnedSession));
+
+    GcsItemId pinnedId =
+        GcsItemId.builder()
+            .setBucketName("test-bucket")
+            .setObjectName("test-object")
+            .setContentGeneration(42L)
+            .build();
+    GcsItemInfo pinnedInfo =
+        GcsItemInfo.builder().setItemId(pinnedId).setSize(100L).setContentGeneration(42L).build();
+    GcsReadOptions defaultOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
+    GcsReadOptions csekOptions =
+        GcsReadOptions.builder()
+            .setBidiTimeout(10)
+            .setDecryptionKey("MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=")
+            .build();
+
+    try (GcsBidiSessionRegistry registry =
+        new GcsBidiSessionRegistry(
+            java.time.Duration.ofSeconds(60),
+            64,
+            java.time.Duration.ofMinutes(10),
+            System::nanoTime,
+            com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService(),
+            null)) {
+      try (GcsBidiReadChannel ch1 =
+              new GcsBidiReadChannel(
+                  mockStorage,
+                  pinnedInfo,
+                  defaultOptions,
+                  executorServiceSupplier,
+                  telemetry,
+                  registry);
+          GcsBidiReadChannel ch2 =
+              new GcsBidiReadChannel(
+                  mockStorage,
+                  pinnedInfo,
+                  defaultOptions,
+                  executorServiceSupplier,
+                  telemetry,
+                  registry)) {
+        assertThat(ch1.isOpen()).isTrue();
+        assertThat(ch2.isOpen()).isTrue();
+      }
+      // Sequential open reuses idle sharedSession without another blobReadSession call.
+      try (GcsBidiReadChannel ch3 =
+          new GcsBidiReadChannel(
+              mockStorage,
+              pinnedInfo,
+              defaultOptions,
+              executorServiceSupplier,
+              telemetry,
+              registry)) {
+        assertThat(ch3.isOpen()).isTrue();
+      }
+      verify(mockStorage, times(1)).blobReadSession(BlobId.of("test-bucket", "test-object", 42L));
+
+      // Unpinned channel bypasses registry and closes privately.
+      try (GcsBidiReadChannel unpinned =
+          new GcsBidiReadChannel(
+              mockStorage,
+              itemId,
+              defaultOptions,
+              executorServiceSupplier,
+              telemetry,
+              null,
+              registry)) {
+        assertThat(unpinned.isOpen()).isTrue();
+      }
+      verify(unpinnedSession, times(1)).close();
+
+      // CSEK channel bypasses registry and closes privately.
+      try (GcsBidiReadChannel csek =
+          new GcsBidiReadChannel(
+              mockStorage, pinnedInfo, csekOptions, executorServiceSupplier, telemetry, registry)) {
+        assertThat(csek.isOpen()).isTrue();
+      }
+      verify(csekSession, times(1)).close();
+    }
+    verify(sharedSession, times(1)).close();
+  }
+
+  @Test
+  void sessionRegistry_staleIdleSessionTriggersFirstUseRetryOnFreshSession() throws Exception {
+    Storage mockStorage = mock(Storage.class);
+    BlobReadSession staleSession = mock(BlobReadSession.class);
+    BlobReadSession freshSession = mock(BlobReadSession.class);
+    BlobInfo blobInfo = mock(BlobInfo.class);
+    when(blobInfo.getSize()).thenReturn(32L);
+    when(blobInfo.getGeneration()).thenReturn(77L);
+    when(staleSession.getBlobInfo()).thenReturn(blobInfo);
+    when(freshSession.getBlobInfo()).thenReturn(blobInfo);
+
+    when(mockStorage.blobReadSession(BlobId.of("test-bucket", "test-object", 77L)))
+        .thenReturn(ApiFutures.immediateFuture(staleSession))
+        .thenReturn(ApiFutures.immediateFuture(freshSession));
+
+    DisposableByteString okBytes = mock(DisposableByteString.class);
+    when(okBytes.byteString()).thenReturn(sequentialBytes(0, 4));
+    when(staleSession.readAs(any()))
+        .thenReturn(ApiFutures.immediateFailedFuture(new IOException("idle stream dead")));
+    when(freshSession.readAs(any())).thenReturn(ApiFutures.immediateFuture(okBytes));
+
+    GcsItemId pinnedId =
+        GcsItemId.builder()
+            .setBucketName("test-bucket")
+            .setObjectName("test-object")
+            .setContentGeneration(77L)
+            .build();
+    GcsItemInfo pinnedInfo =
+        GcsItemInfo.builder().setItemId(pinnedId).setSize(32L).setContentGeneration(77L).build();
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
+
+    try (GcsBidiSessionRegistry registry =
+        new GcsBidiSessionRegistry(
+            java.time.Duration.ofSeconds(60),
+            64,
+            java.time.Duration.ofMinutes(10),
+            System::nanoTime,
+            com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService(),
+            null)) {
+      // Populate idle session.
+      try (GcsBidiReadChannel ch1 =
+          new GcsBidiReadChannel(
+              mockStorage, pinnedInfo, readOptions, executorServiceSupplier, telemetry, registry)) {
+        assertThat(ch1.size()).isEqualTo(32L);
+      }
+
+      // Second channel gets staleSession from idle; first read transparently retries on
+      // freshSession.
+      try (GcsBidiReadChannel ch2 =
+          new GcsBidiReadChannel(
+              mockStorage, pinnedInfo, readOptions, executorServiceSupplier, telemetry, registry)) {
+        ByteBuffer dst = ByteBuffer.allocate(4);
+        assertThat(ch2.read(dst)).isEqualTo(4);
+        assertThat(dst.array()).isEqualTo(sequentialBytes(0, 4).toByteArray());
+      }
+    }
+    verify(staleSession, times(1)).close();
+    verify(freshSession, times(1)).close();
+  }
+
+  @Test
+  void sessionRegistry_interruptedReadDoesNotRetireSharedSession() throws Exception {
+    Storage mockStorage = mock(Storage.class);
+    BlobReadSession sharedSession = mock(BlobReadSession.class);
+    BlobInfo blobInfo = mock(BlobInfo.class);
+    when(blobInfo.getSize()).thenReturn(32L);
+    when(blobInfo.getGeneration()).thenReturn(88L);
+    when(sharedSession.getBlobInfo()).thenReturn(blobInfo);
+    when(mockStorage.blobReadSession(BlobId.of("test-bucket", "test-object", 88L)))
+        .thenReturn(ApiFutures.immediateFuture(sharedSession));
+
+    @SuppressWarnings("unchecked")
+    ApiFuture<DisposableByteString> interruptedFuture = mock(ApiFuture.class);
+    when(interruptedFuture.get(anyLong(), any()))
+        .thenThrow(new InterruptedException("caller cancelled"));
+    DisposableByteString okBytes = mock(DisposableByteString.class);
+    when(okBytes.byteString()).thenReturn(sequentialBytes(0, 4));
+    when(sharedSession.readAs(any()))
+        .thenReturn(interruptedFuture)
+        .thenReturn(ApiFutures.immediateFuture(okBytes));
+
+    GcsItemId pinnedId =
+        GcsItemId.builder()
+            .setBucketName("test-bucket")
+            .setObjectName("test-object")
+            .setContentGeneration(88L)
+            .build();
+    GcsItemInfo pinnedInfo =
+        GcsItemInfo.builder().setItemId(pinnedId).setSize(32L).setContentGeneration(88L).build();
+    GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
+
+    try (GcsBidiSessionRegistry registry =
+        new GcsBidiSessionRegistry(
+            java.time.Duration.ofSeconds(60),
+            64,
+            java.time.Duration.ofMinutes(10),
+            System::nanoTime,
+            com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService(),
+            null)) {
+      try (GcsBidiReadChannel ch1 =
+          new GcsBidiReadChannel(
+              mockStorage, pinnedInfo, readOptions, executorServiceSupplier, telemetry, registry)) {
+        assertThrows(IOException.class, () -> ch1.read(ByteBuffer.allocate(4)));
+        assertThat(Thread.interrupted()).isTrue();
+      }
+      verify(interruptedFuture).cancel(true);
+      verify(sharedSession, never()).close();
+
+      // Next channel still reuses the healthy sharedSession.
+      try (GcsBidiReadChannel ch2 =
+          new GcsBidiReadChannel(
+              mockStorage, pinnedInfo, readOptions, executorServiceSupplier, telemetry, registry)) {
+        ByteBuffer dst = ByteBuffer.allocate(4);
+        assertThat(ch2.read(dst)).isEqualTo(4);
+      }
+      verify(mockStorage, times(1)).blobReadSession(BlobId.of("test-bucket", "test-object", 88L));
+    }
+    verify(sharedSession, times(1)).close();
+  }
+
   private GcsBidiReadChannel createChannelWithItemInfo(GcsItemInfo itemInfo) throws IOException {
     GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
     return new GcsBidiReadChannel(

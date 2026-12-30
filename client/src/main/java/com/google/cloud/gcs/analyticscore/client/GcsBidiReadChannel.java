@@ -34,6 +34,7 @@ import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.ZeroCopySupport.DisposableByteString;
 import com.google.common.base.Supplier;
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.protobuf.ByteString;
 import java.io.EOFException;
 import java.io.FileNotFoundException;
@@ -41,11 +42,16 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.SeekableByteChannel;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntFunction;
 import javax.annotation.Nullable;
 import org.slf4j.Logger;
@@ -56,14 +62,20 @@ class GcsBidiReadChannel extends GcsReadChannel {
 
   private final long bidiClientTimeoutSeconds;
   private final BlobId blobId;
-  // Guards closed, publishing or clearing blobReadSession, sessionCloseClaimed, and starting
-  // session.readAs. Never acquired together with `this` or held across blocking I/O.
+  // Guards closed, publishing or clearing blobReadSession, sessionLease, sessionFuture,
+  // sessionCloseClaimed, and starting session.readAs. Never acquired together with `this` or held
+  // across blocking I/O.
   private final Object sessionLock = new Object();
+  private final Set<ApiFuture<?>> inFlightReadFutures = ConcurrentHashMap.newKeySet();
+  private final AtomicBoolean idleRetryAttempted = new AtomicBoolean(false);
+  @Nullable private volatile GcsBidiSessionRegistry.Lease sessionLease;
+  private boolean ownsPrivateSession = true;
   private volatile BlobReadSession blobReadSession;
   private boolean sessionCloseClaimed;
   private volatile boolean closed = false;
+  private volatile boolean deliveredBytes = false;
   private volatile long position = 0;
-  private final ApiFuture<BlobReadSession> sessionFuture;
+  private volatile ApiFuture<BlobReadSession> sessionFuture;
 
   private volatile long objectSize = -1;
   private volatile boolean metadataInitialized = false;
@@ -75,10 +87,21 @@ class GcsBidiReadChannel extends GcsReadChannel {
       Supplier<ExecutorService> executorServiceSupplier,
       Telemetry telemetry)
       throws IOException {
+    this(storage, itemInfo, readOptions, executorServiceSupplier, telemetry, null);
+  }
+
+  GcsBidiReadChannel(
+      Storage storage,
+      GcsItemInfo itemInfo,
+      GcsReadOptions readOptions,
+      Supplier<ExecutorService> executorServiceSupplier,
+      Telemetry telemetry,
+      @Nullable GcsBidiSessionRegistry sessionRegistry)
+      throws IOException {
     super(storage, itemInfo, readOptions, executorServiceSupplier, telemetry);
     this.bidiClientTimeoutSeconds = readOptions.getBidiTimeout();
     this.blobId = initBlobId();
-    this.sessionFuture = storage.blobReadSession(blobId);
+    initSession(sessionRegistry);
   }
 
   GcsBidiReadChannel(
@@ -88,7 +111,7 @@ class GcsBidiReadChannel extends GcsReadChannel {
       Supplier<ExecutorService> executorServiceSupplier,
       Telemetry telemetry)
       throws IOException {
-    this(storage, itemId, readOptions, executorServiceSupplier, telemetry, null);
+    this(storage, itemId, readOptions, executorServiceSupplier, telemetry, null, null);
   }
 
   GcsBidiReadChannel(
@@ -99,9 +122,46 @@ class GcsBidiReadChannel extends GcsReadChannel {
       Telemetry telemetry,
       ItemInfoProvider itemInfoProvider)
       throws IOException {
+    this(storage, itemId, readOptions, executorServiceSupplier, telemetry, itemInfoProvider, null);
+  }
+
+  GcsBidiReadChannel(
+      Storage storage,
+      GcsItemId itemId,
+      GcsReadOptions readOptions,
+      Supplier<ExecutorService> executorServiceSupplier,
+      Telemetry telemetry,
+      @Nullable ItemInfoProvider itemInfoProvider,
+      @Nullable GcsBidiSessionRegistry sessionRegistry)
+      throws IOException {
     super(storage, itemId, readOptions, executorServiceSupplier, telemetry, itemInfoProvider);
     this.bidiClientTimeoutSeconds = readOptions.getBidiTimeout();
     this.blobId = initBlobId();
+    initSession(sessionRegistry);
+  }
+
+  private void initSession(@Nullable GcsBidiSessionRegistry sessionRegistry) {
+    if (sessionRegistry != null
+        && readOptions.getDecryptionKey().isEmpty()
+        && blobId.getGeneration() != null
+        && blobId.getGeneration() > 0L) {
+      GcsBidiSessionRegistry.SessionKey key =
+          new GcsBidiSessionRegistry.SessionKey(
+              blobId.getBucket(),
+              blobId.getName(),
+              blobId.getGeneration(),
+              readOptions.getUserProjectId().orElse(null));
+      GcsBidiSessionRegistry.Lease lease =
+          sessionRegistry.acquire(key, () -> storage.blobReadSession(blobId));
+      if (lease != null) {
+        this.sessionLease = lease;
+        this.ownsPrivateSession = false;
+        this.sessionFuture = lease.getSessionFuture();
+        return;
+      }
+    }
+    this.sessionLease = null;
+    this.ownsPrivateSession = true;
     this.sessionFuture = storage.blobReadSession(blobId);
   }
 
@@ -259,18 +319,30 @@ class GcsBidiReadChannel extends GcsReadChannel {
     GcsVectoredReadOptions vectoredReadOptions = readOptions.getGcsVectoredReadOptions();
     ImmutableList<GcsObjectCombinedRange> combinedRanges =
         buildCombinedRanges(pendingRanges, prefetch, vectoredReadOptions);
+    GcsBidiSessionRegistry.Lease channelLease = this.sessionLease;
     for (int i = 0; i < combinedRanges.size(); i++) {
       GcsObjectCombinedRange combinedRange = combinedRanges.get(i);
+      GcsBidiSessionRegistry.Lease readLease =
+          channelLease != null ? channelLease.acquireChildLease() : null;
       try {
         ApiFuture<DisposableByteString> futureBytes =
             startRead(session, combinedRange.getOffset(), combinedRange.getLength());
-        attachReadCallback(futureBytes, combinedRange, allocate);
+        attachReadCallback(futureBytes, combinedRange, allocate, channelLease, readLease);
       } catch (ClosedChannelException e) {
+        if (readLease != null) {
+          readLease.close();
+        }
         for (int j = i; j < combinedRanges.size(); j++) {
           completeWithException(combinedRanges.get(j), e);
         }
         throw e;
       } catch (RuntimeException e) {
+        if (readLease != null) {
+          readLease.close();
+        }
+        if (channelLease != null) {
+          channelLease.retire();
+        }
         completeWithException(combinedRange, e);
       }
     }
@@ -286,25 +358,84 @@ class GcsBidiReadChannel extends GcsReadChannel {
     if (closed) {
       return;
     }
-    BlobReadSession sessionToClose;
+    GcsBidiSessionRegistry.Lease leaseToRelease;
+    BlobReadSession sessionToClose = null;
+    ApiFuture<BlobReadSession> pendingPrivateFuture = null;
     synchronized (sessionLock) {
       if (closed) {
         return;
       }
       closed = true;
-      sessionToClose = blobReadSession;
-      blobReadSession = null;
-      if (sessionToClose != null) {
-        sessionCloseClaimed = true;
+      leaseToRelease = sessionLease;
+      sessionLease = null;
+      if (leaseToRelease == null) {
+        sessionToClose = blobReadSession;
+        blobReadSession = null;
+        if (sessionToClose != null) {
+          sessionCloseClaimed = true;
+        } else {
+          pendingPrivateFuture = sessionFuture;
+        }
+      } else {
+        blobReadSession = null;
       }
     }
+    cancelInFlightReads();
     try {
       super.close();
     } finally {
-      if (sessionToClose != null) {
+      if (leaseToRelease != null) {
+        leaseToRelease.close();
+      } else if (sessionToClose != null) {
         sessionToClose.close();
+      } else if (pendingPrivateFuture != null) {
+        closePendingPrivateSession(pendingPrivateFuture);
       }
     }
+  }
+
+  private void cancelInFlightReads() {
+    if (inFlightReadFutures.isEmpty()) {
+      return;
+    }
+    List<ApiFuture<?>> snapshot = new ArrayList<>(inFlightReadFutures);
+    inFlightReadFutures.clear();
+    for (ApiFuture<?> future : snapshot) {
+      future.cancel(true);
+    }
+  }
+
+  private void closePendingPrivateSession(ApiFuture<BlobReadSession> pendingFuture) {
+    ApiFutures.addCallback(
+        pendingFuture,
+        new ApiFutureCallback<BlobReadSession>() {
+          @Override
+          public void onSuccess(BlobReadSession resolved) {
+            if (resolved == null) {
+              return;
+            }
+            boolean shouldClose;
+            synchronized (sessionLock) {
+              shouldClose = !sessionCloseClaimed;
+              if (shouldClose) {
+                sessionCloseClaimed = true;
+              }
+            }
+            if (shouldClose) {
+              try {
+                resolved.close();
+              } catch (IOException | RuntimeException e) {
+                logger.debug("Exception closing pending BlobReadSession after channel close", e);
+              }
+            }
+          }
+
+          @Override
+          public void onFailure(Throwable t) {
+            // Session creation failed; nothing to close.
+          }
+        },
+        MoreExecutors.directExecutor());
   }
 
   private BlobId initBlobId() {
@@ -313,31 +444,108 @@ class GcsBidiReadChannel extends GcsReadChannel {
   }
 
   private int readBytesFromSession(ByteBuffer dst, long offset, long length) throws IOException {
-    BlobReadSession session = getBlobReadSession();
-    ApiFuture<DisposableByteString> futureBytes = startRead(session, offset, length);
-    try (DisposableByteString dbs = futureBytes.get(bidiClientTimeoutSeconds, TimeUnit.SECONDS)) {
-      ByteString byteString = dbs.byteString();
-      int bytesRead = byteString.size();
-      if (bytesRead > 0) {
-        byteString.copyTo(dst);
+    return readBytesFromSessionOnce(dst, offset, length, /* allowIdleRetry= */ true);
+  }
+
+  private int readBytesFromSessionOnce(
+      ByteBuffer dst, long offset, long length, boolean allowIdleRetry) throws IOException {
+    GcsBidiSessionRegistry.Lease activeLease = this.sessionLease;
+    GcsBidiSessionRegistry.Lease readLease =
+        activeLease != null ? activeLease.acquireChildLease() : null;
+    ApiFuture<DisposableByteString> futureBytes = null;
+    try {
+      BlobReadSession session = getBlobReadSession();
+      futureBytes = startRead(session, offset, length);
+      try (DisposableByteString dbs = futureBytes.get(bidiClientTimeoutSeconds, TimeUnit.SECONDS)) {
+        ByteString byteString = dbs.byteString();
+        int bytesRead = byteString.size();
+        if (bytesRead > 0) {
+          byteString.copyTo(dst);
+          deliveredBytes = true;
+        }
+        return bytesRead;
+      } catch (InterruptedException e) {
+        futureBytes.cancel(true);
+        Thread.currentThread().interrupt();
+        // Caller-thread interruption cancels only this read; do not retire a shared session.
+        throw new IOException("Thread interrupted while reading from stream", e);
+      } catch (ExecutionException e) {
+        Throwable cause = e.getCause();
+        if (cause instanceof StorageException && ((StorageException) cause).getCode() == 404) {
+          throw new FileNotFoundException("Object not found during read: " + blobId);
+        }
+        if (allowIdleRetry && canRetryStaleIdleSession(activeLease)) {
+          replaceWithFreshPrivateSession(activeLease);
+          return readBytesFromSessionOnce(dst, offset, length, /* allowIdleRetry= */ false);
+        }
+        if (activeLease != null) {
+          activeLease.retire();
+        }
+        if (cause instanceof RuntimeException) {
+          throw (RuntimeException) cause;
+        }
+        if (cause instanceof Error) {
+          throw (Error) cause;
+        }
+        throw new IOException("Failed to read bytes from bidirectional session", e);
+      } catch (TimeoutException e) {
+        futureBytes.cancel(true);
+        if (allowIdleRetry && canRetryStaleIdleSession(activeLease)) {
+          replaceWithFreshPrivateSession(activeLease);
+          return readBytesFromSessionOnce(dst, offset, length, /* allowIdleRetry= */ false);
+        }
+        if (activeLease != null) {
+          activeLease.retire();
+        }
+        throw new IOException("Timed out waiting for bytes from bidirectional stream", e);
       }
-      return bytesRead;
-    } catch (InterruptedException e) {
-      futureBytes.cancel(true);
-      Thread.currentThread().interrupt();
-      throw new IOException("Thread interrupted while reading from stream", e);
-    } catch (ExecutionException e) {
-      Throwable cause = e.getCause();
-      if (cause instanceof StorageException && ((StorageException) cause).getCode() == 404) {
-        throw new FileNotFoundException("Object not found during read: " + blobId);
+    } catch (RuntimeException | Error e) {
+      if (activeLease != null && !(e instanceof CancellationException)) {
+        activeLease.retire();
       }
-      if (cause instanceof RuntimeException) {
-        throw (RuntimeException) cause;
+      throw e;
+    } finally {
+      if (futureBytes != null) {
+        inFlightReadFutures.remove(futureBytes);
       }
-      throw new IOException("Failed to read bytes from bidirectional session", e);
-    } catch (TimeoutException e) {
-      futureBytes.cancel(true);
-      throw new IOException("Timed out waiting for bytes from bidirectional stream", e);
+      if (readLease != null) {
+        readLease.close();
+      }
+    }
+  }
+
+  private boolean canRetryStaleIdleSession(@Nullable GcsBidiSessionRegistry.Lease activeLease) {
+    return activeLease != null
+        && activeLease.isFromIdle()
+        && !deliveredBytes
+        && !closed
+        && idleRetryAttempted.compareAndSet(false, true);
+  }
+
+  private void replaceWithFreshPrivateSession(GcsBidiSessionRegistry.Lease staleLease)
+      throws ClosedChannelException {
+    staleLease.retire();
+    ApiFuture<BlobReadSession> freshFuture = storage.blobReadSession(blobId);
+    boolean closedDuringSwap = false;
+    synchronized (sessionLock) {
+      if (closed) {
+        closedDuringSwap = true;
+      } else if (this.sessionLease == staleLease) {
+        this.sessionLease = null;
+        this.ownsPrivateSession = true;
+        this.blobReadSession = null;
+        this.sessionCloseClaimed = false;
+        this.sessionFuture = freshFuture;
+      } else {
+        closedDuringSwap = true;
+      }
+    }
+    staleLease.close();
+    if (closedDuringSwap) {
+      closePendingPrivateSession(freshFuture);
+      if (closed) {
+        throw newClosedChannelException();
+      }
     }
   }
 
@@ -414,7 +622,7 @@ class GcsBidiReadChannel extends GcsReadChannel {
         }
         return blobReadSession;
       }
-      if (resolved != null && !sessionCloseClaimed) {
+      if (resolved != null && ownsPrivateSession && !sessionCloseClaimed) {
         sessionCloseClaimed = true;
         resolvedAfterClose = resolved;
       }
@@ -453,8 +661,14 @@ class GcsBidiReadChannel extends GcsReadChannel {
       if (closed) {
         throw newClosedChannelException();
       }
-      return session.readAs(
-          ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(offset, length)));
+      ApiFuture<DisposableByteString> future =
+          session.readAs(
+              ReadProjectionConfigs.asFutureByteString()
+                  .withRangeSpec(RangeSpec.of(offset, length)));
+      if (future != null) {
+        inFlightReadFutures.add(future);
+      }
+      return future;
     }
   }
 
@@ -470,28 +684,46 @@ class GcsBidiReadChannel extends GcsReadChannel {
   private void attachReadCallback(
       ApiFuture<DisposableByteString> futureBytes,
       GcsObjectCombinedRange combinedRange,
-      IntFunction<ByteBuffer> allocate) {
+      IntFunction<ByteBuffer> allocate,
+      @Nullable GcsBidiSessionRegistry.Lease channelLease,
+      @Nullable GcsBidiSessionRegistry.Lease readLease) {
 
     ApiFutures.addCallback(
         futureBytes,
         new ApiFutureCallback<DisposableByteString>() {
           @Override
           public void onFailure(Throwable t) {
-            completeWithException(combinedRange, t);
-            logger.debug(
-                "Vectored Read failed for combined range starting from {} with length {} "
-                    + "({} underlying ranges)",
-                combinedRange.getOffset(),
-                combinedRange.getLength(),
-                combinedRange.getUnderlyingRanges().size());
+            inFlightReadFutures.remove(futureBytes);
+            try {
+              if (channelLease != null && !(t instanceof CancellationException)) {
+                channelLease.retire();
+              }
+              completeWithException(combinedRange, t);
+              logger.debug(
+                  "Vectored Read failed for combined range starting from {} with length {} "
+                      + "({} underlying ranges)",
+                  combinedRange.getOffset(),
+                  combinedRange.getLength(),
+                  combinedRange.getUnderlyingRanges().size());
+            } finally {
+              if (readLease != null) {
+                readLease.close();
+              }
+            }
           }
 
           @Override
           public void onSuccess(DisposableByteString disposableByteString) {
+            inFlightReadFutures.remove(futureBytes);
             try {
+              deliveredBytes = true;
               processBytesAndCompleteRanges(disposableByteString, combinedRange, allocate);
             } catch (Throwable t) {
               completeWithException(combinedRange, t);
+            } finally {
+              if (readLease != null) {
+                readLease.close();
+              }
             }
           }
         },

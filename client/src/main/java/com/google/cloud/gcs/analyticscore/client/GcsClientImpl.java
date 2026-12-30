@@ -167,6 +167,7 @@ class GcsClientImpl implements GcsClient {
   private Supplier<ExecutorService> executorServiceSupplier;
   private final Telemetry telemetry;
   private final AnalyticsCache<String, BucketProperties> bucketPropertiesCache;
+  @Nullable private final GcsBidiSessionRegistry bidiSessionRegistry;
   @VisibleForTesting volatile StorageControlClient storageControlClient;
   private volatile boolean isClosed = false;
 
@@ -236,6 +237,12 @@ class GcsClientImpl implements GcsClient {
         resolveUniverseDomain(
             clientOptions.getUniverseDomain(), System.getenv(UNIVERSE_DOMAIN_ENV_VAR));
     this.storage = createStorage(credentials);
+    this.bidiSessionRegistry =
+        clientOptions.isBidiEnabled()
+            ? new GcsBidiSessionRegistry(
+                clientOptions.getBidiSessionIdleTimeout(),
+                clientOptions.getBidiSessionMaxIdleCount())
+            : null;
   }
 
   /**
@@ -264,7 +271,12 @@ class GcsClientImpl implements GcsClient {
 
     if (clientOptions.isBidiEnabled()) {
       return new GcsBidiReadChannel(
-          storage, gcsItemInfo, readOptions, executorServiceSupplier, telemetry);
+          storage,
+          gcsItemInfo,
+          readOptions,
+          executorServiceSupplier,
+          telemetry,
+          bidiSessionRegistry);
     }
 
     return new GcsReadChannel(
@@ -279,7 +291,13 @@ class GcsClientImpl implements GcsClient {
     ItemInfoProvider itemInfoProvider = this::getGcsItemInfo;
     if (clientOptions.isBidiEnabled()) {
       return new GcsBidiReadChannel(
-          storage, gcsItemId, readOptions, executorServiceSupplier, telemetry, itemInfoProvider);
+          storage,
+          gcsItemId,
+          readOptions,
+          executorServiceSupplier,
+          telemetry,
+          itemInfoProvider,
+          bidiSessionRegistry);
     } else {
       return new GcsReadChannel(
           storage, gcsItemId, readOptions, executorServiceSupplier, telemetry, itemInfoProvider);
@@ -945,6 +963,13 @@ class GcsClientImpl implements GcsClient {
 
   @Override
   public void close() {
+    if (bidiSessionRegistry != null) {
+      try {
+        bidiSessionRegistry.close();
+      } catch (Exception e) {
+        LOG.debug("Exception while closing bidiSessionRegistry", e);
+      }
+    }
     try {
       storage.close();
     } catch (Exception e) {

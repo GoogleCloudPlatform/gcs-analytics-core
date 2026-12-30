@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -63,12 +64,18 @@ public abstract class GcsClientOptions {
   private static final String TEMPORARY_PATHS_KEY = "channel.write.temporary-paths";
   static final String BATCH_THREADS_KEY = "batch.threads";
   static final String MAX_REQUESTS_PER_BATCH_KEY = "max.requests.per.batch";
+  static final String BIDI_SESSION_IDLE_TIMEOUT_SECONDS_KEY =
+      "analytics-core.read.bidi.session.idle-timeout-seconds";
+  static final String BIDI_SESSION_MAX_IDLE_COUNT_KEY =
+      "analytics-core.read.bidi.session.max-idle-count";
 
   // TODO: Benchmark and determine the optimal default batch executor configuration; currently
   // mirrors hadoop-connectors defaults.
   private static final int DEFAULT_BATCH_THREADS = 15;
   static final int MAX_BATCH_THREADS = 1024;
   private static final int DEFAULT_MAX_REQUESTS_PER_BATCH = 15;
+  private static final Duration DEFAULT_BIDI_SESSION_IDLE_TIMEOUT = Duration.ofSeconds(60);
+  private static final int DEFAULT_BIDI_SESSION_MAX_IDLE_COUNT = 64;
 
   /** GCS accepts at most 100 calls in one batch request. */
   static final int MAX_REQUESTS_PER_BATCH_LIMIT = 100;
@@ -180,6 +187,20 @@ public abstract class GcsClientOptions {
    */
   public abstract int getMaxRequestsPerBatch();
 
+  /**
+   * Returns how long an idle generation-pinned BiDi {@link
+   * com.google.cloud.storage.BlobReadSession} may linger in the client session registry before
+   * being closed (default 60 seconds; {@link Duration#ZERO} disables idle retention while keeping
+   * live session multiplexing active).
+   */
+  public abstract Duration getBidiSessionIdleTimeout();
+
+  /**
+   * Returns the maximum number of idle BiDi {@link com.google.cloud.storage.BlobReadSession}
+   * instances retained by this client (default {@code 64}; {@code 0} disables idle retention).
+   */
+  public abstract int getBidiSessionMaxIdleCount();
+
   public abstract Builder toBuilder();
 
   // TODO: Benchmark and determine the optimal default values for write options.
@@ -197,7 +218,9 @@ public abstract class GcsClientOptions {
         .setPcuPartFileNamePrefix("")
         .setTemporaryPaths(ImmutableSet.of())
         .setBatchThreads(DEFAULT_BATCH_THREADS)
-        .setMaxRequestsPerBatch(DEFAULT_MAX_REQUESTS_PER_BATCH);
+        .setMaxRequestsPerBatch(DEFAULT_MAX_REQUESTS_PER_BATCH)
+        .setBidiSessionIdleTimeout(DEFAULT_BIDI_SESSION_IDLE_TIMEOUT)
+        .setBidiSessionMaxIdleCount(DEFAULT_BIDI_SESSION_MAX_IDLE_COUNT);
   }
 
   public static GcsClientOptions createFromOptions(
@@ -254,6 +277,20 @@ public abstract class GcsClientOptions {
     ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, prefix + MAX_REQUESTS_PER_BATCH_KEY)
         .map(val -> ConfigurationUtil.safeParseInteger(prefix + MAX_REQUESTS_PER_BATCH_KEY, val))
         .ifPresent(optionsBuilder::setMaxRequestsPerBatch);
+    ConfigurationUtil.getTrimmedValue(
+            analyticsCoreOptions, prefix + BIDI_SESSION_IDLE_TIMEOUT_SECONDS_KEY)
+        .map(
+            val ->
+                Duration.ofSeconds(
+                    ConfigurationUtil.safeParseInteger(
+                        prefix + BIDI_SESSION_IDLE_TIMEOUT_SECONDS_KEY, val)))
+        .ifPresent(optionsBuilder::setBidiSessionIdleTimeout);
+    ConfigurationUtil.getTrimmedValue(
+            analyticsCoreOptions, prefix + BIDI_SESSION_MAX_IDLE_COUNT_KEY)
+        .map(
+            val ->
+                ConfigurationUtil.safeParseInteger(prefix + BIDI_SESSION_MAX_IDLE_COUNT_KEY, val))
+        .ifPresent(optionsBuilder::setBidiSessionMaxIdleCount);
 
     optionsBuilder.setGcsReadOptions(
         GcsReadOptions.createFromOptions(analyticsCoreOptions, prefix));
@@ -320,6 +357,10 @@ public abstract class GcsClientOptions {
      */
     public abstract Builder setMaxRequestsPerBatch(int maxRequestsPerBatch);
 
+    public abstract Builder setBidiSessionIdleTimeout(Duration idleTimeout);
+
+    public abstract Builder setBidiSessionMaxIdleCount(int maxIdleCount);
+
     abstract GcsClientOptions autoBuild();
 
     public GcsClientOptions build() {
@@ -346,6 +387,16 @@ public abstract class GcsClientOptions {
           "%s must be positive, but was %s",
           MAX_REQUESTS_PER_BATCH_KEY,
           options.getMaxRequestsPerBatch());
+      checkArgument(
+          !options.getBidiSessionIdleTimeout().isNegative(),
+          "%s must be non-negative, but was %s",
+          BIDI_SESSION_IDLE_TIMEOUT_SECONDS_KEY,
+          options.getBidiSessionIdleTimeout());
+      checkArgument(
+          options.getBidiSessionMaxIdleCount() >= 0,
+          "%s must be non-negative, but was %s",
+          BIDI_SESSION_MAX_IDLE_COUNT_KEY,
+          options.getBidiSessionMaxIdleCount());
       if (options.getMaxRequestsPerBatch() > MAX_REQUESTS_PER_BATCH_LIMIT) {
         LOG.warn(
             "{} value {} exceeds GCS batch limit {}; clamping to {}",
