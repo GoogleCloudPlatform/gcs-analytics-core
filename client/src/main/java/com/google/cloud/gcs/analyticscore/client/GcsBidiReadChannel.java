@@ -46,6 +46,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
 import javax.annotation.Nullable;
 import org.slf4j.Logger;
@@ -55,14 +56,20 @@ class GcsBidiReadChannel extends GcsReadChannel {
   private static final Logger logger = LoggerFactory.getLogger(GcsBidiReadChannel.class);
 
   private final long bidiClientTimeoutSeconds;
+  private final int readAheadBufferSize;
   private final BlobId blobId;
   // Guards closed, publishing or clearing blobReadSession, sessionCloseClaimed, and starting
   // session.readAs. Never acquired together with `this` or held across blocking I/O.
   private final Object sessionLock = new Object();
+  // Guards sequential read(), position(long), lastReadEndPosition, and ReadAheadBuffer mutations.
+  // Never acquired by close() so close() does not block behind in-flight network reads.
+  private final Object readLock = new Object();
+  private final AtomicReference<ReadAheadBuffer> readAheadBufferRef = new AtomicReference<>();
   private volatile BlobReadSession blobReadSession;
   private boolean sessionCloseClaimed;
   private volatile boolean closed = false;
   private volatile long position = 0;
+  private long lastReadEndPosition = -1L;
   private final ApiFuture<BlobReadSession> sessionFuture;
 
   private volatile long objectSize = -1;
@@ -77,6 +84,7 @@ class GcsBidiReadChannel extends GcsReadChannel {
       throws IOException {
     super(storage, itemInfo, readOptions, executorServiceSupplier, telemetry);
     this.bidiClientTimeoutSeconds = readOptions.getBidiTimeout();
+    this.readAheadBufferSize = readOptions.getBidiReadAheadBufferSize();
     this.blobId = initBlobId();
     this.sessionFuture = storage.blobReadSession(blobId);
   }
@@ -101,6 +109,7 @@ class GcsBidiReadChannel extends GcsReadChannel {
       throws IOException {
     super(storage, itemId, readOptions, executorServiceSupplier, telemetry, itemInfoProvider);
     this.bidiClientTimeoutSeconds = readOptions.getBidiTimeout();
+    this.readAheadBufferSize = readOptions.getBidiReadAheadBufferSize();
     this.blobId = initBlobId();
     this.sessionFuture = storage.blobReadSession(blobId);
   }
@@ -151,16 +160,60 @@ class GcsBidiReadChannel extends GcsReadChannel {
     if (!dst.hasRemaining()) {
       return 0;
     }
-    long objectSize = size();
-    if (position >= objectSize) {
-      return -1;
+    // Resolve object metadata/session outside readLock so concurrent cold callers do not serialize
+    // on readLock while waiting for the initial BlobReadSession handshake.
+    long currentObjectSize = size();
+    synchronized (readLock) {
+      if (!isOpen()) {
+        throw new ClosedChannelException();
+      }
+      long currentPosition = this.position;
+      ReadAheadBuffer cached = readAheadBufferRef.get();
+      if (cached != null && cached.contains(currentPosition)) {
+        int copied = cached.readInto(currentPosition, dst);
+        this.position = currentPosition + copied;
+        this.lastReadEndPosition = this.position;
+        return copied;
+      }
+
+      if (currentPosition >= currentObjectSize) {
+        return -1;
+      }
+
+      long remainingInObject = currentObjectSize - currentPosition;
+      boolean contiguousSequential =
+          lastReadEndPosition >= 0L && currentPosition == lastReadEndPosition;
+      if (readAheadBufferSize > 0
+          && contiguousSequential
+          && dst.remaining() < readAheadBufferSize) {
+        ReadAheadBuffer buffer = cached != null ? cached : new ReadAheadBuffer(readAheadBufferSize);
+        int bytesToFetch = (int) Math.min(readAheadBufferSize, remainingInObject);
+        ByteBuffer refillDst = buffer.prepareForRefill(bytesToFetch);
+        int fetched = readBytesFromSession(refillDst, currentPosition, bytesToFetch);
+        if (fetched <= 0) {
+          buffer.invalidate();
+          return fetched;
+        }
+        buffer.commitRefill(currentPosition, fetched);
+        readAheadBufferRef.set(buffer);
+        if (closed) {
+          readAheadBufferRef.set(null);
+          throw newClosedChannelException();
+        }
+        int copied = buffer.readInto(currentPosition, dst);
+        this.position = currentPosition + copied;
+        this.lastReadEndPosition = this.position;
+        return copied;
+      }
+
+      long bytesToRequest = Math.min((long) dst.remaining(), remainingInObject);
+      int bytesRead = readBytesFromSession(dst, currentPosition, bytesToRequest);
+      if (bytesRead > 0) {
+        this.position = currentPosition + bytesRead;
+        this.lastReadEndPosition = this.position;
+      }
+      return bytesRead;
     }
-    long bytesToRequest = Math.min((long) dst.remaining(), objectSize - position);
-    int bytesRead = readBytesFromSession(dst, position, bytesToRequest);
-    if (bytesRead > 0) {
-      position += bytesRead;
-    }
-    return bytesRead;
   }
 
   @Override
@@ -182,7 +235,12 @@ class GcsBidiReadChannel extends GcsReadChannel {
               "Invalid seek offset: position value (%d) must be >= 0 for '%s'",
               newPosition, itemId));
     }
-    this.position = newPosition;
+    synchronized (readLock) {
+      if (!isOpen()) {
+        throw new ClosedChannelException();
+      }
+      this.position = newPosition;
+    }
     return this;
   }
 
@@ -298,6 +356,7 @@ class GcsBidiReadChannel extends GcsReadChannel {
         sessionCloseClaimed = true;
       }
     }
+    readAheadBufferRef.set(null);
     try {
       super.close();
     } finally {

@@ -15,6 +15,8 @@
  */
 package com.google.cloud.gcs.analyticscore.client;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
 import com.google.auto.value.AutoValue;
 import com.google.cloud.gcs.analyticscore.common.ConfigurationUtil;
 import java.util.Locale;
@@ -37,6 +39,8 @@ public abstract class GcsReadOptions {
   private static final String USER_PROJECT_KEY = "user-project";
   private static final String BIDI_READ_ENABLED_KEY = "analytics-core.read.bidi.enabled";
   private static final String BIDI_TIMEOUT_SECONDS = "analytics-core.read.bidi.timeout-seconds";
+  static final String BIDI_READ_AHEAD_BUFFER_SIZE_KEY =
+      "analytics-core.read.bidi.read-ahead-buffer-size-bytes";
   private static final String INPLACE_SEEK_LIMIT_KEY =
       "analytics-core.read.inplace-seek-limit-bytes";
   private static final String FILE_ACCESS_PATTERN_KEY = "analytics-core.read.file-access-pattern";
@@ -52,6 +56,7 @@ public abstract class GcsReadOptions {
 
   private static final boolean DEFAULT_BIDI_READ_ENABLED = false;
   private static final int DEFAULT_BIDI_TIMEOUT_SECONDS = 10;
+  private static final int DEFAULT_BIDI_READ_AHEAD_BUFFER_SIZE = 256 * KB;
 
   private static final int DEFAULT_INPLACE_SEEK_LIMIT = 128 * KB;
   private static final int DEFAULT_SMALL_FILE_FOOTER_PREFETCH_SIZE = 50 * KB;
@@ -84,6 +89,12 @@ public abstract class GcsReadOptions {
 
   public abstract int getBidiTimeout();
 
+  /**
+   * Size in bytes of the internal sequential read-ahead buffer used by {@link GcsBidiReadChannel}.
+   * {@code 0} disables read-ahead buffering.
+   */
+  public abstract int getBidiReadAheadBufferSize();
+
   public abstract GcsVectoredReadOptions getGcsVectoredReadOptions();
 
   public abstract Builder toBuilder();
@@ -109,7 +120,8 @@ public abstract class GcsReadOptions {
         .setAdaptiveReadSequentialReadThreshold(DEFAULT_ADAPTIVE_READ_SEQUENTIAL_READ_THRESHOLD)
         .setRandomReadMinRequestSize(DEFAULT_RANDOM_READ_MIN_REQUEST_SIZE)
         .setBidiReadEnabled(DEFAULT_BIDI_READ_ENABLED)
-        .setBidiTimeout(DEFAULT_BIDI_TIMEOUT_SECONDS);
+        .setBidiTimeout(DEFAULT_BIDI_TIMEOUT_SECONDS)
+        .setBidiReadAheadBufferSize(DEFAULT_BIDI_READ_AHEAD_BUFFER_SIZE);
   }
 
   @SuppressWarnings("deprecation")
@@ -174,6 +186,14 @@ public abstract class GcsReadOptions {
     if (bidiTimeout.isPresent()) {
       optionsBuilder.setBidiTimeout(
           ConfigurationUtil.safeParseInteger(bidiTimeoutKey, bidiTimeout.get()));
+    }
+    String bidiReadAheadBufferSizeKey = prefix + BIDI_READ_AHEAD_BUFFER_SIZE_KEY;
+    Optional<String> bidiReadAheadBufferSize =
+        ConfigurationUtil.getTrimmedValue(analyticsCoreOptions, bidiReadAheadBufferSizeKey);
+    if (bidiReadAheadBufferSize.isPresent()) {
+      optionsBuilder.setBidiReadAheadBufferSize(
+          ConfigurationUtil.safeParseInteger(
+              bidiReadAheadBufferSizeKey, bidiReadAheadBufferSize.get()));
     }
     String inplaceSeekLimitKey = prefix + INPLACE_SEEK_LIMIT_KEY;
     Optional<String> inplaceSeekLimit =
@@ -240,6 +260,8 @@ public abstract class GcsReadOptions {
 
     public abstract Builder setBidiTimeout(int bidiTimeout);
 
+    public abstract Builder setBidiReadAheadBufferSize(int bidiReadAheadBufferSize);
+
     public abstract Builder setInplaceSeekLimit(int inplaceSeekLimit);
 
     public abstract Builder setFileAccessPattern(FileAccessPattern fileAccessPattern);
@@ -248,6 +270,16 @@ public abstract class GcsReadOptions {
 
     public abstract Builder setRandomReadMinRequestSize(int minRequestSize);
 
-    public abstract GcsReadOptions build();
+    abstract GcsReadOptions autoBuild();
+
+    public GcsReadOptions build() {
+      GcsReadOptions options = autoBuild();
+      checkArgument(
+          options.getBidiReadAheadBufferSize() >= 0,
+          "%s must be non-negative, but was %s",
+          BIDI_READ_AHEAD_BUFFER_SIZE_KEY,
+          options.getBidiReadAheadBufferSize());
+      return options;
+    }
   }
 }

@@ -334,7 +334,9 @@ public class GoogleCloudStorageInputStream extends SeekableInputStream {
       GcsFileSystem gcsFileSystem, GcsItemId gcsItemId, GcsFileInfo gcsFileInfo)
       throws IOException {
     GcsReadOptions readOptions =
-        gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions();
+        gcsFileSystem.getFileSystemOptions().getGcsClientOptions().getGcsReadOptions().toBuilder()
+            .setBidiReadAheadBufferSize(0)
+            .build();
     return openReadChannel(gcsFileSystem, gcsItemId, gcsFileInfo, readOptions, Optional.empty());
   }
 
