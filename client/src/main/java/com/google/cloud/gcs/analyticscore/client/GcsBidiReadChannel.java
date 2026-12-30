@@ -226,10 +226,10 @@ class GcsBidiReadChannel extends GcsReadChannel {
 
   @Override
   public SeekableByteChannel position(long newPosition) throws IOException {
-    if (!isOpen()) {
-      throw new ClosedChannelException();
-    }
     if (newPosition < 0) {
+      if (!isOpen()) {
+        throw new ClosedChannelException();
+      }
       throw new EOFException(
           String.format(
               "Invalid seek offset: position value (%d) must be >= 0 for '%s'",

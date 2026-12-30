@@ -1588,12 +1588,44 @@ class GcsBidiReadChannelTest {
       assertThat(channel.read(b4)).isEqualTo(8);
       assertThat(b4.array()).isEqualTo(sequentialBytes(12, 8).toByteArray());
 
-      assertThat(channel.position()).isEqualTo(20L);
-      verify(blobReadSession, times(2)).readAs(any());
+      // Fifth contiguous read triggers a second refill reusing the existing ReadAheadBuffer.
+      ByteBuffer b5 = ByteBuffer.allocate(4);
+      assertThat(channel.read(b5)).isEqualTo(4);
+      assertThat(b5.array()).isEqualTo(sequentialBytes(20, 4).toByteArray());
+
+      assertThat(channel.position()).isEqualTo(24L);
+      verify(blobReadSession, times(3)).readAs(any());
       verify(blobReadSession)
           .readAs(ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(0L, 4L)));
       verify(blobReadSession)
           .readAs(ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(4L, 16L)));
+      verify(blobReadSession)
+          .readAs(ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(20L, 16L)));
+    }
+  }
+
+  @Test
+  void read_emptyRefillResponse_invalidatesBufferAndReturnsZero() throws Exception {
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(64L).build();
+    BlobInfo mockBlobInfo = mock(BlobInfo.class);
+    when(mockBlobInfo.getSize()).thenReturn(64L);
+    when(blobReadSession.getBlobInfo()).thenReturn(mockBlobInfo);
+    DisposableByteString first = mock(DisposableByteString.class);
+    when(first.byteString()).thenReturn(sequentialBytes(0, 4));
+    DisposableByteString empty = mock(DisposableByteString.class);
+    when(empty.byteString()).thenReturn(ByteString.EMPTY);
+    when(blobReadSession.readAs(any()))
+        .thenReturn(ApiFutures.immediateFuture(first))
+        .thenReturn(ApiFutures.immediateFuture(empty));
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setBidiTimeout(10).setBidiReadAheadBufferSize(16).build();
+
+    try (GcsBidiReadChannel channel =
+        new GcsBidiReadChannel(
+            storage, itemInfo, readOptions, executorServiceSupplier, telemetry)) {
+      assertThat(channel.read(ByteBuffer.allocate(4))).isEqualTo(4);
+      assertThat(channel.read(ByteBuffer.allocate(4))).isEqualTo(0);
+      assertThat(channel.position()).isEqualTo(4L);
     }
   }
 
