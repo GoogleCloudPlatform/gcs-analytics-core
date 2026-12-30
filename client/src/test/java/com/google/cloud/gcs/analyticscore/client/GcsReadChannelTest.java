@@ -3198,6 +3198,158 @@ class GcsReadChannelTest {
     return mockStorage;
   }
 
+  @Test
+  void readVectored_smallRangeBelowMinRequestSize_requestsExactRangeLimit() throws Exception {
+    String objectData = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    Storage realStorage = LocalStorageHelper.getOptions().getService();
+    GcsItemId itemId =
+        GcsItemId.builder()
+            .setBucketName("test-bucket")
+            .setObjectName("exact-vectored-object")
+            .setContentGeneration(1L)
+            .build();
+    StorageTestUtils.createBlobInStorage(realStorage, itemId, objectData);
+    GcsItemInfo itemInfo =
+        GcsItemInfo.builder()
+            .setItemId(itemId)
+            .setSize(objectData.length())
+            .setContentGeneration(1L)
+            .build();
+    List<TrackingReadChannel> createdChannels = new ArrayList<>();
+    Storage mockStorage = Mockito.mock(Storage.class);
+    Mockito.when(
+            mockStorage.reader(
+                Mockito.any(BlobId.class), Mockito.any(Storage.BlobSourceOption[].class)))
+        .thenAnswer(
+            invocation -> {
+              BlobId blobId = invocation.getArgument(0);
+              TrackingReadChannel tracking = new TrackingReadChannel(realStorage.reader(blobId));
+              createdChannels.add(tracking);
+              return tracking;
+            });
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder()
+            .setFileAccessPattern(FileAccessPattern.RANDOM)
+            .setRandomReadMinRequestSize(2 * 1024 * 1024)
+            .setGcsVectoredReadOptions(GcsVectoredReadOptions.builder().setMaxMergeGap(0).build())
+            .build();
+    try (GcsReadChannel gcsReadChannel =
+        new GcsReadChannel(
+            mockStorage,
+            itemInfo,
+            readOptions,
+            MoreExecutors::newDirectExecutorService,
+            telemetry)) {
+      ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(5L, 8, 30L, 12));
+
+      gcsReadChannel.readVectored(ranges, ByteBuffer::allocate);
+
+      assertThat(getGcsObjectRangeData(ranges.get(0))).isEqualTo("56789abc");
+      assertThat(getGcsObjectRangeData(ranges.get(1))).isEqualTo("uvwxyzABCDEF");
+      assertThat(createdChannels).hasSize(2);
+      assertThat(createdChannels.get(0).getLastLimit()).isEqualTo(13L);
+      assertThat(createdChannels.get(1).getLastLimit()).isEqualTo(42L);
+    }
+  }
+
+  @Test
+  void prefetchVectored_smallRangeBelowMinRequestSize_requestsExactRangeLimit() throws Exception {
+    String objectData = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    Storage realStorage = LocalStorageHelper.getOptions().getService();
+    GcsItemId itemId =
+        GcsItemId.builder()
+            .setBucketName("test-bucket")
+            .setObjectName("exact-prefetch-object")
+            .setContentGeneration(1L)
+            .build();
+    StorageTestUtils.createBlobInStorage(realStorage, itemId, objectData);
+    GcsItemInfo itemInfo =
+        GcsItemInfo.builder()
+            .setItemId(itemId)
+            .setSize(objectData.length())
+            .setContentGeneration(1L)
+            .build();
+    List<TrackingReadChannel> createdChannels = new ArrayList<>();
+    Storage mockStorage = Mockito.mock(Storage.class);
+    Mockito.when(
+            mockStorage.reader(
+                Mockito.any(BlobId.class), Mockito.any(Storage.BlobSourceOption[].class)))
+        .thenAnswer(
+            invocation -> {
+              BlobId blobId = invocation.getArgument(0);
+              TrackingReadChannel tracking = new TrackingReadChannel(realStorage.reader(blobId));
+              createdChannels.add(tracking);
+              return tracking;
+            });
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder()
+            .setFileAccessPattern(FileAccessPattern.RANDOM)
+            .setRandomReadMinRequestSize(2 * 1024 * 1024)
+            .build();
+    try (GcsReadChannel gcsReadChannel =
+        new GcsReadChannel(
+            mockStorage,
+            itemInfo,
+            readOptions,
+            MoreExecutors::newDirectExecutorService,
+            telemetry)) {
+      ImmutableList<GcsObjectRange> ranges = createRanges(ImmutableMap.of(10L, 6));
+
+      gcsReadChannel.prefetchVectored(ranges, ByteBuffer::allocate);
+
+      assertThat(getGcsObjectRangeData(ranges.get(0))).isEqualTo("abcdef");
+      assertThat(createdChannels).hasSize(1);
+      assertThat(createdChannels.get(0).getLastLimit()).isEqualTo(16L);
+    }
+  }
+
+  @Test
+  void readCombinedRange_negativeOffset_failsWithoutOpeningReadChannel() throws Exception {
+    GcsItemId itemId =
+        GcsItemId.builder()
+            .setBucketName("test-bucket")
+            .setObjectName("negative-offset-object")
+            .build();
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(100L).build();
+    Storage mockStorage = Mockito.mock(Storage.class);
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setFileAccessPattern(FileAccessPattern.RANDOM).build();
+    try (GcsReadChannel gcsReadChannel =
+        new GcsReadChannel(
+            mockStorage,
+            itemInfo,
+            readOptions,
+            MoreExecutors::newDirectExecutorService,
+            telemetry)) {
+      GcsObjectRange child =
+          GcsObjectRange.builder()
+              .setOffset(-5L)
+              .setLength(10)
+              .setByteBufferFuture(new CompletableFuture<>())
+              .build();
+      GcsObjectCombinedRange combinedRange =
+          GcsObjectCombinedRange.builder()
+              .setOffset(-5L)
+              .setLength(10)
+              .setUnderlyingRanges(ImmutableList.of(child))
+              .build();
+      Operation op =
+          Operation.builder()
+              .setName("VECTORED_READ")
+              .setDurationMetric(Metric.READ_DURATION)
+              .build();
+
+      gcsReadChannel.readCombinedRange(combinedRange, ByteBuffer::allocate, op);
+
+      ExecutionException thrown =
+          assertThrows(ExecutionException.class, () -> child.getByteBufferFuture().get());
+      assertThat(thrown.getCause()).isInstanceOf(IOException.class);
+      assertThat(thrown.getCause().getCause()).isInstanceOf(EOFException.class);
+      Mockito.verify(mockStorage, Mockito.never())
+          .reader(Mockito.any(BlobId.class), Mockito.any(Storage.BlobSourceOption[].class));
+    }
+  }
+
   private String getGcsObjectRangeData(GcsObjectRange range)
       throws ExecutionException, InterruptedException {
     return StandardCharsets.UTF_8.decode(range.getByteBufferFuture().get()).toString();
