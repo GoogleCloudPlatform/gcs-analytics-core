@@ -54,6 +54,7 @@ class GcsReadOptionsTest {
             .put("gcs.analytics-core.adaptive-read.sequential-read-threshold", "5")
             .put("gcs.analytics-core.random-read.min-request-size", "65536")
             .put("gcs.analytics-core.read.bidi.timeout-seconds", "30")
+            .put("gcs.analytics-core.read.bidi.read-ahead-buffer-size-bytes", "131072")
             .build();
     String prefix = "gcs.";
 
@@ -68,6 +69,7 @@ class GcsReadOptionsTest {
     assertThat(readOptions.getFooterPrefetchSizeLargeFile()).isEqualTo(4194304);
     assertThat(readOptions.getSmallObjectCacheThresholdBytes()).isEqualTo(102400);
     assertThat(readOptions.getBidiTimeout()).isEqualTo(30);
+    assertThat(readOptions.getBidiReadAheadBufferSize()).isEqualTo(131072);
     assertThat(readOptions.getInplaceSeekLimit()).isEqualTo(16777216);
     assertThat(readOptions.getFileAccessPattern()).isEqualTo(FileAccessPattern.RANDOM);
     assertThat(readOptions.getAdaptiveReadSequentialReadThreshold()).isEqualTo(5);
@@ -99,6 +101,7 @@ class GcsReadOptionsTest {
     assertThat(readOptions.getFooterPrefetchSizeLargeFile()).isEqualTo(MB);
     assertThat(readOptions.getSmallObjectCacheThresholdBytes()).isEqualTo(MB);
     assertThat(readOptions.getBidiTimeout()).isEqualTo(10);
+    assertThat(readOptions.getBidiReadAheadBufferSize()).isEqualTo(256 * KB);
     assertThat(readOptions.getInplaceSeekLimit()).isEqualTo(128 * KB);
     assertThat(readOptions.getFileAccessPattern()).isEqualTo(FileAccessPattern.AUTO_SEQUENTIAL);
     assertThat(readOptions.getAdaptiveReadSequentialReadThreshold()).isEqualTo(3);
@@ -117,7 +120,8 @@ class GcsReadOptionsTest {
         "gcs.analytics-core.read.inplace-seek-limit-bytes",
         "gcs.analytics-core.adaptive-read.sequential-read-threshold",
         "gcs.analytics-core.random-read.min-request-size",
-        "gcs.analytics-core.read.bidi.timeout-seconds"
+        "gcs.analytics-core.read.bidi.timeout-seconds",
+        "gcs.analytics-core.read.bidi.read-ahead-buffer-size-bytes"
       })
   void createFromOptions_integerValuesGreaterThanIntegerMax_throwsIllegalArgumentException(
       String propertyKey) {
@@ -202,6 +206,7 @@ class GcsReadOptionsTest {
             .put("gcs.analytics-core.small-file.cache.threshold-bytes", "  102400  ")
             .put("gcs.analytics-core.read.bidi.enabled", "  true  ")
             .put("gcs.analytics-core.read.bidi.timeout-seconds", "  30  ")
+            .put("gcs.analytics-core.read.bidi.read-ahead-buffer-size-bytes", "  131072  ")
             .put("gcs.analytics-core.read.inplace-seek-limit-bytes", "  16777216  ")
             .put("gcs.analytics-core.read.file-access-pattern", "  random  ")
             .put("gcs.analytics-core.adaptive-read.sequential-read-threshold", "  5  ")
@@ -219,6 +224,7 @@ class GcsReadOptionsTest {
     assertThat(readOptions.getSmallObjectCacheThresholdBytes()).isEqualTo(102400);
     assertThat(readOptions.isBidiReadEnabled()).isTrue();
     assertThat(readOptions.getBidiTimeout()).isEqualTo(30);
+    assertThat(readOptions.getBidiReadAheadBufferSize()).isEqualTo(131072);
     assertThat(readOptions.getInplaceSeekLimit()).isEqualTo(16777216);
     assertThat(readOptions.getFileAccessPattern()).isEqualTo(FileAccessPattern.RANDOM);
     assertThat(readOptions.getAdaptiveReadSequentialReadThreshold()).isEqualTo(5);
@@ -239,6 +245,7 @@ class GcsReadOptionsTest {
             .put("gcs.analytics-core.small-file.cache.threshold-bytes", blankValue)
             .put("gcs.analytics-core.read.bidi.enabled", blankValue)
             .put("gcs.analytics-core.read.bidi.timeout-seconds", blankValue)
+            .put("gcs.analytics-core.read.bidi.read-ahead-buffer-size-bytes", blankValue)
             .put("gcs.analytics-core.read.inplace-seek-limit-bytes", blankValue)
             .put("gcs.analytics-core.read.file-access-pattern", blankValue)
             .put("gcs.analytics-core.adaptive-read.sequential-read-threshold", blankValue)
@@ -262,6 +269,7 @@ class GcsReadOptionsTest {
     properties.put("gcs.analytics-core.small-file.cache.threshold-bytes", null);
     properties.put("gcs.analytics-core.read.bidi.enabled", null);
     properties.put("gcs.analytics-core.read.bidi.timeout-seconds", null);
+    properties.put("gcs.analytics-core.read.bidi.read-ahead-buffer-size-bytes", null);
     properties.put("gcs.analytics-core.read.inplace-seek-limit-bytes", null);
     properties.put("gcs.analytics-core.read.file-access-pattern", null);
     properties.put("gcs.analytics-core.adaptive-read.sequential-read-threshold", null);
@@ -270,6 +278,25 @@ class GcsReadOptionsTest {
     GcsReadOptions readOptions = GcsReadOptions.createFromOptions(properties, "gcs.");
 
     assertDefaultOptions(readOptions);
+  }
+
+  @Test
+  void builder_withZeroBidiReadAheadBufferSize_buildsSuccessfully() {
+    GcsReadOptions options = GcsReadOptions.builder().setBidiReadAheadBufferSize(0).build();
+
+    assertThat(options.getBidiReadAheadBufferSize()).isEqualTo(0);
+  }
+
+  @Test
+  void builder_withNegativeBidiReadAheadBufferSize_throwsIllegalArgumentException() {
+    GcsReadOptions.Builder builder = GcsReadOptions.builder().setBidiReadAheadBufferSize(-1);
+
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+
+    assertThat(exception)
+        .hasMessageThat()
+        .contains("analytics-core.read.bidi.read-ahead-buffer-size-bytes must be non-negative");
   }
 
   private static void assertDefaultOptions(GcsReadOptions readOptions) {
@@ -282,6 +309,7 @@ class GcsReadOptionsTest {
     assertThat(readOptions.getSmallObjectCacheThresholdBytes()).isEqualTo(MB);
     assertThat(readOptions.isBidiReadEnabled()).isFalse();
     assertThat(readOptions.getBidiTimeout()).isEqualTo(10);
+    assertThat(readOptions.getBidiReadAheadBufferSize()).isEqualTo(256 * KB);
     assertThat(readOptions.getInplaceSeekLimit()).isEqualTo(128 * KB);
     assertThat(readOptions.getFileAccessPattern()).isEqualTo(FileAccessPattern.AUTO_SEQUENTIAL);
     assertThat(readOptions.getAdaptiveReadSequentialReadThreshold()).isEqualTo(3);

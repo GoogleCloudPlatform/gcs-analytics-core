@@ -1547,6 +1547,289 @@ class GcsBidiReadChannelTest {
     verify(mockStorage, never()).blobReadSession(any(BlobId.class));
   }
 
+  @Test
+  void read_sequentialSmallReads_coalescesIntoReadAheadBuffer() throws Exception {
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(64L).build();
+    BlobInfo mockBlobInfo = mock(BlobInfo.class);
+    when(mockBlobInfo.getSize()).thenReturn(64L);
+    when(blobReadSession.getBlobInfo()).thenReturn(mockBlobInfo);
+    when(blobReadSession.readAs(any()))
+        .thenAnswer(
+            invocation -> {
+              com.google.cloud.storage.ReadAsFutureByteString config = invocation.getArgument(0);
+              long begin = config.getRange().begin();
+              int length = Math.toIntExact(config.getRange().maxLength().getAsLong());
+              DisposableByteString dbs = mock(DisposableByteString.class);
+              when(dbs.byteString()).thenReturn(sequentialBytes((int) begin, length));
+              return ApiFutures.immediateFuture(dbs);
+            });
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setBidiTimeout(10).setBidiReadAheadBufferSize(16).build();
+
+    try (GcsBidiReadChannel channel =
+        new GcsBidiReadChannel(
+            storage, itemInfo, readOptions, executorServiceSupplier, telemetry)) {
+      // First read: non-contiguous initial read fetches exact 4 bytes.
+      ByteBuffer b1 = ByteBuffer.allocate(4);
+      assertThat(channel.read(b1)).isEqualTo(4);
+      assertThat(b1.array()).isEqualTo(sequentialBytes(0, 4).toByteArray());
+
+      // Second contiguous read triggers 16-byte read-ahead [4, 20).
+      ByteBuffer b2 = ByteBuffer.allocate(4);
+      assertThat(channel.read(b2)).isEqualTo(4);
+      assertThat(b2.array()).isEqualTo(sequentialBytes(4, 4).toByteArray());
+
+      // Third and fourth reads are served entirely from the buffer (no extra readAs RPCs).
+      ByteBuffer b3 = ByteBuffer.allocate(4);
+      assertThat(channel.read(b3)).isEqualTo(4);
+      assertThat(b3.array()).isEqualTo(sequentialBytes(8, 4).toByteArray());
+
+      ByteBuffer b4 = ByteBuffer.allocate(8);
+      assertThat(channel.read(b4)).isEqualTo(8);
+      assertThat(b4.array()).isEqualTo(sequentialBytes(12, 8).toByteArray());
+
+      // Fifth contiguous read triggers a second refill reusing the existing ReadAheadBuffer.
+      ByteBuffer b5 = ByteBuffer.allocate(4);
+      assertThat(channel.read(b5)).isEqualTo(4);
+      assertThat(b5.array()).isEqualTo(sequentialBytes(20, 4).toByteArray());
+
+      assertThat(channel.position()).isEqualTo(24L);
+      verify(blobReadSession, times(3)).readAs(any());
+      verify(blobReadSession)
+          .readAs(ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(0L, 4L)));
+      verify(blobReadSession)
+          .readAs(ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(4L, 16L)));
+      verify(blobReadSession)
+          .readAs(ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(20L, 16L)));
+    }
+  }
+
+  @Test
+  void read_emptyRefillResponse_invalidatesBufferAndReturnsZero() throws Exception {
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(64L).build();
+    BlobInfo mockBlobInfo = mock(BlobInfo.class);
+    when(mockBlobInfo.getSize()).thenReturn(64L);
+    when(blobReadSession.getBlobInfo()).thenReturn(mockBlobInfo);
+    DisposableByteString first = mock(DisposableByteString.class);
+    when(first.byteString()).thenReturn(sequentialBytes(0, 4));
+    DisposableByteString empty = mock(DisposableByteString.class);
+    when(empty.byteString()).thenReturn(ByteString.EMPTY);
+    when(blobReadSession.readAs(any()))
+        .thenReturn(ApiFutures.immediateFuture(first))
+        .thenReturn(ApiFutures.immediateFuture(empty));
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setBidiTimeout(10).setBidiReadAheadBufferSize(16).build();
+
+    try (GcsBidiReadChannel channel =
+        new GcsBidiReadChannel(
+            storage, itemInfo, readOptions, executorServiceSupplier, telemetry)) {
+      assertThat(channel.read(ByteBuffer.allocate(4))).isEqualTo(4);
+      assertThat(channel.read(ByteBuffer.allocate(4))).isEqualTo(0);
+      assertThat(channel.position()).isEqualTo(4L);
+    }
+  }
+
+  @Test
+  void read_inWindowSeekReusesBufferAndOutOfWindowSeekFetchesExact() throws Exception {
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(100L).build();
+    BlobInfo mockBlobInfo = mock(BlobInfo.class);
+    when(mockBlobInfo.getSize()).thenReturn(100L);
+    when(blobReadSession.getBlobInfo()).thenReturn(mockBlobInfo);
+    when(blobReadSession.readAs(any()))
+        .thenAnswer(
+            invocation -> {
+              com.google.cloud.storage.ReadAsFutureByteString config = invocation.getArgument(0);
+              long begin = config.getRange().begin();
+              int length = Math.toIntExact(config.getRange().maxLength().getAsLong());
+              DisposableByteString dbs = mock(DisposableByteString.class);
+              when(dbs.byteString()).thenReturn(sequentialBytes((int) begin, length));
+              return ApiFutures.immediateFuture(dbs);
+            });
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setBidiTimeout(10).setBidiReadAheadBufferSize(16).build();
+
+    try (GcsBidiReadChannel channel =
+        new GcsBidiReadChannel(
+            storage, itemInfo, readOptions, executorServiceSupplier, telemetry)) {
+      channel.read(ByteBuffer.allocate(4)); // [0, 4) exact
+      channel.read(ByteBuffer.allocate(4)); // refills [4, 20)
+
+      // Backward seek inside [4, 20) reuses buffer with no RPC.
+      channel.position(6L);
+      ByteBuffer inWindow = ByteBuffer.allocate(4);
+      assertThat(channel.read(inWindow)).isEqualTo(4);
+      assertThat(inWindow.array()).isEqualTo(sequentialBytes(6, 4).toByteArray());
+      verify(blobReadSession, times(2)).readAs(any());
+
+      // Out-of-window seek to 50 fetches exact 4 bytes (no read-ahead amplification).
+      channel.position(50L);
+      ByteBuffer outWindow = ByteBuffer.allocate(4);
+      assertThat(channel.read(outWindow)).isEqualTo(4);
+      assertThat(outWindow.array()).isEqualTo(sequentialBytes(50, 4).toByteArray());
+      verify(blobReadSession, times(3)).readAs(any());
+      verify(blobReadSession)
+          .readAs(ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(50L, 4L)));
+    }
+  }
+
+  @Test
+  void read_largeReadOrDisabledReadAhead_bypassesBuffer() throws Exception {
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(100L).build();
+    BlobInfo mockBlobInfo = mock(BlobInfo.class);
+    when(mockBlobInfo.getSize()).thenReturn(100L);
+    when(blobReadSession.getBlobInfo()).thenReturn(mockBlobInfo);
+    when(blobReadSession.readAs(any()))
+        .thenAnswer(
+            invocation -> {
+              com.google.cloud.storage.ReadAsFutureByteString config = invocation.getArgument(0);
+              long begin = config.getRange().begin();
+              int length = Math.toIntExact(config.getRange().maxLength().getAsLong());
+              DisposableByteString dbs = mock(DisposableByteString.class);
+              when(dbs.byteString()).thenReturn(sequentialBytes((int) begin, length));
+              return ApiFutures.immediateFuture(dbs);
+            });
+    GcsReadOptions largeReadOptions =
+        GcsReadOptions.builder().setBidiTimeout(10).setBidiReadAheadBufferSize(16).build();
+
+    try (GcsBidiReadChannel channel =
+        new GcsBidiReadChannel(
+            storage, itemInfo, largeReadOptions, executorServiceSupplier, telemetry)) {
+      channel.read(ByteBuffer.allocate(4)); // [0, 4)
+      ByteBuffer large = ByteBuffer.allocate(20); // >= 16 -> bypass
+      assertThat(channel.read(large)).isEqualTo(20);
+      assertThat(large.array()).isEqualTo(sequentialBytes(4, 20).toByteArray());
+      verify(blobReadSession)
+          .readAs(ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(4L, 20L)));
+    }
+
+    reset(blobReadSession);
+    when(blobReadSession.getBlobInfo()).thenReturn(mockBlobInfo);
+    when(blobReadSession.readAs(any()))
+        .thenAnswer(
+            invocation -> {
+              com.google.cloud.storage.ReadAsFutureByteString config = invocation.getArgument(0);
+              long begin = config.getRange().begin();
+              int length = Math.toIntExact(config.getRange().maxLength().getAsLong());
+              DisposableByteString dbs = mock(DisposableByteString.class);
+              when(dbs.byteString()).thenReturn(sequentialBytes((int) begin, length));
+              return ApiFutures.immediateFuture(dbs);
+            });
+    GcsReadOptions disabledOptions =
+        GcsReadOptions.builder().setBidiTimeout(10).setBidiReadAheadBufferSize(0).build();
+    try (GcsBidiReadChannel channel =
+        new GcsBidiReadChannel(
+            storage, itemInfo, disabledOptions, executorServiceSupplier, telemetry)) {
+      channel.read(ByteBuffer.allocate(4));
+      channel.read(ByteBuffer.allocate(4));
+      verify(blobReadSession)
+          .readAs(ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(0L, 4L)));
+      verify(blobReadSession)
+          .readAs(ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(4L, 4L)));
+    }
+  }
+
+  @Test
+  void read_sequentialNearEof_clampsRefillAndReturnsEof() throws Exception {
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(10L).build();
+    BlobInfo mockBlobInfo = mock(BlobInfo.class);
+    when(mockBlobInfo.getSize()).thenReturn(10L);
+    when(blobReadSession.getBlobInfo()).thenReturn(mockBlobInfo);
+    when(blobReadSession.readAs(any()))
+        .thenAnswer(
+            invocation -> {
+              com.google.cloud.storage.ReadAsFutureByteString config = invocation.getArgument(0);
+              long begin = config.getRange().begin();
+              int length = Math.toIntExact(config.getRange().maxLength().getAsLong());
+              DisposableByteString dbs = mock(DisposableByteString.class);
+              when(dbs.byteString()).thenReturn(sequentialBytes((int) begin, length));
+              return ApiFutures.immediateFuture(dbs);
+            });
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setBidiTimeout(10).setBidiReadAheadBufferSize(32).build();
+
+    try (GcsBidiReadChannel channel =
+        new GcsBidiReadChannel(
+            storage, itemInfo, readOptions, executorServiceSupplier, telemetry)) {
+      assertThat(channel.read(ByteBuffer.allocate(4))).isEqualTo(4);
+      ByteBuffer b2 = ByteBuffer.allocate(4);
+      assertThat(channel.read(b2)).isEqualTo(4);
+      assertThat(b2.array()).isEqualTo(sequentialBytes(4, 4).toByteArray());
+      ByteBuffer b3 = ByteBuffer.allocate(4);
+      assertThat(channel.read(b3)).isEqualTo(2);
+      assertThat(channel.read(ByteBuffer.allocate(4))).isEqualTo(-1);
+
+      verify(blobReadSession)
+          .readAs(ReadProjectionConfigs.asFutureByteString().withRangeSpec(RangeSpec.of(4L, 6L)));
+    }
+  }
+
+  @Test
+  void read_refillFailure_invalidatesBufferAndLeavesPositionUnchanged() throws Exception {
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(64L).build();
+    BlobInfo mockBlobInfo = mock(BlobInfo.class);
+    when(mockBlobInfo.getSize()).thenReturn(64L);
+    when(blobReadSession.getBlobInfo()).thenReturn(mockBlobInfo);
+    DisposableByteString first = mock(DisposableByteString.class);
+    when(first.byteString()).thenReturn(sequentialBytes(0, 4));
+    when(blobReadSession.readAs(any()))
+        .thenReturn(ApiFutures.immediateFuture(first))
+        .thenReturn(ApiFutures.immediateFailedFuture(new IOException("network boom")));
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setBidiTimeout(10).setBidiReadAheadBufferSize(16).build();
+
+    try (GcsBidiReadChannel channel =
+        new GcsBidiReadChannel(
+            storage, itemInfo, readOptions, executorServiceSupplier, telemetry)) {
+      assertThat(channel.read(ByteBuffer.allocate(4))).isEqualTo(4);
+      assertThrows(IOException.class, () -> channel.read(ByteBuffer.allocate(4)));
+      assertThat(channel.position()).isEqualTo(4L);
+    }
+  }
+
+  @Test
+  void close_whileReadBlockedInRefill_completesWithoutBlockingAndRejectsRead() throws Exception {
+    GcsItemInfo itemInfo = GcsItemInfo.builder().setItemId(itemId).setSize(64L).build();
+    BlobInfo mockBlobInfo = mock(BlobInfo.class);
+    when(mockBlobInfo.getSize()).thenReturn(64L);
+    when(blobReadSession.getBlobInfo()).thenReturn(mockBlobInfo);
+    DisposableByteString first = mock(DisposableByteString.class);
+    when(first.byteString()).thenReturn(sequentialBytes(0, 4));
+    SettableApiFuture<DisposableByteString> blockedRefill = SettableApiFuture.create();
+    CountDownLatch refillStarted = new CountDownLatch(1);
+    when(blobReadSession.readAs(any()))
+        .thenReturn(ApiFutures.immediateFuture(first))
+        .thenAnswer(
+            invocation -> {
+              refillStarted.countDown();
+              return blockedRefill;
+            });
+    GcsReadOptions readOptions =
+        GcsReadOptions.builder().setBidiTimeout(10).setBidiReadAheadBufferSize(16).build();
+    GcsBidiReadChannel channel =
+        new GcsBidiReadChannel(storage, itemInfo, readOptions, executorServiceSupplier, telemetry);
+    assertThat(channel.read(ByteBuffer.allocate(4))).isEqualTo(4);
+
+    ExecutorService bg = Executors.newSingleThreadExecutor();
+    try {
+      Future<Integer> readFuture = bg.submit(() -> channel.read(ByteBuffer.allocate(4)));
+      assertThat(refillStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+      // close() must not block behind the in-flight refill.
+      channel.close();
+      assertThat(channel.isOpen()).isFalse();
+
+      DisposableByteString lateResponse = mock(DisposableByteString.class);
+      when(lateResponse.byteString()).thenReturn(sequentialBytes(4, 16));
+      blockedRefill.set(lateResponse);
+
+      ExecutionException thrown =
+          assertThrows(ExecutionException.class, () -> readFuture.get(5, TimeUnit.SECONDS));
+      assertThat(thrown).hasCauseThat().isInstanceOf(ClosedChannelException.class);
+    } finally {
+      bg.shutdownNow();
+    }
+  }
+
   private GcsBidiReadChannel createChannelWithItemInfo(GcsItemInfo itemInfo) throws IOException {
     GcsReadOptions readOptions = GcsReadOptions.builder().setBidiTimeout(10).build();
     return new GcsBidiReadChannel(
